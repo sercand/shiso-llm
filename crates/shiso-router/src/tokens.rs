@@ -49,8 +49,10 @@ pub fn synthetic_key_name(token_id: &str) -> Option<&'static str> {
 /// full URL overrides (`model_targets.url`); version 12 added per-target
 /// OpenAI image API conversion (`model_targets.convert_to_openai_image_api`);
 /// version 13 replaced that flag with `model_targets.image_api`
-/// (`none`/`openai`/`fal`) and added `model_targets.edit_url` for fal.
-const SCHEMA_VERSION: i64 = 13;
+/// (`none`/`openai`/`fal`) and added `model_targets.edit_url` for fal;
+/// version 14 added `models.upstream_timeout_ms`, the bound on waiting for a
+/// streaming target's response head.
+const SCHEMA_VERSION: i64 = 14;
 
 /// A client API key as stored — everything except the secret, which exists
 /// only as a SHA-256 hash. Records are immutable snapshots: admin updates
@@ -1516,5 +1518,40 @@ mod tests {
         assert_eq!(model_type, None);
         assert_eq!(tags, None);
         assert_eq!(url, None);
+    }
+
+    #[test]
+    fn v13_to_v14_migration_adds_the_upstream_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        {
+            let db = Db::open(&path).unwrap();
+            db.with_write(|conn| {
+                conn.execute(
+                    "INSERT INTO models (name, private, on_shed_without_fallback)
+                     VALUES ('pre-model', 0, 'wait')",
+                    [],
+                )?;
+                conn.execute("ALTER TABLE models DROP COLUMN upstream_timeout_ms", [])?;
+                conn.pragma_update(None, "user_version", 13i64)?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let (version, timeout): (i64, Option<i64>) = db
+            .with_read(|conn| {
+                Ok((
+                    conn.query_row("PRAGMA user_version", [], |r| r.get(0))?,
+                    conn.query_row(
+                        "SELECT upstream_timeout_ms FROM models WHERE name = 'pre-model'",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(timeout, None);
     }
 }
