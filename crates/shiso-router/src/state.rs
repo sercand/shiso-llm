@@ -129,7 +129,10 @@ impl Routing {
                         .map(Url::parse)
                         .transpose()
                         .with_context(|| {
-                            format!("model {:?}: target {:?}: invalid edit_url", m.name, t.backend)
+                            format!(
+                                "model {:?}: target {:?}: invalid edit_url",
+                                m.name, t.backend
+                            )
                         })?,
                 });
             }
@@ -343,7 +346,7 @@ mod tests {
                 pricing: None,
                 fallback_only: false,
                 image_api: catalog::ImageApi::None,
-                    edit_url: None,
+                edit_url: None,
             }],
         }
     }

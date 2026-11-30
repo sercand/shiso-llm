@@ -1362,7 +1362,7 @@ mod tests {
                 pricing: None,
                 fallback_only: false,
                 image_api: ImageApi::None,
-            edit_url: None,
+                edit_url: None,
             }],
         }
     }
@@ -1822,7 +1822,8 @@ mod tests {
         insert_backend(&db, &backend("fal")).unwrap();
         let mut m = model("gpt-image", "fal");
         m.targets[0].image_api = ImageApi::Fal;
-        m.targets[0].url = Some("https://fal.run/openai/gpt-image-2.6/sunburst/text-to-image".into());
+        m.targets[0].url =
+            Some("https://fal.run/openai/gpt-image-2.6/sunburst/text-to-image".into());
         m.targets[0].edit_url = Some("https://fal.run/openai/gpt-image-2.6/sunburst/edit".into());
         assert!(insert_model(&db, &m).unwrap());
         assert_eq!(load_models(&db).unwrap()[0], m);

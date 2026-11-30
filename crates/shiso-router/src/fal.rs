@@ -71,7 +71,9 @@ pub(crate) fn convert_request(inbound_path: &str, body: &Bytes) -> Result<FalReq
                 .enumerate()
                 .map(|(i, r)| {
                     extract_content_part_image_url(r).ok_or_else(|| {
-                        AppError::BadRequest(format!("input_references[{i}] must have image_url.url"))
+                        AppError::BadRequest(format!(
+                            "input_references[{i}] must have image_url.url"
+                        ))
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?,
@@ -242,7 +244,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(op, FalOp::Generate);
-        assert_eq!(body, json!({"prompt":"p","aspect_ratio":"16:9","sync_mode":true}));
+        assert_eq!(
+            body,
+            json!({"prompt":"p","aspect_ratio":"16:9","sync_mode":true})
+        );
         assert!(b64);
     }
 
@@ -308,7 +313,10 @@ mod tests {
             "/v1/images/edits",
             json!({"prompt":"p","images":[]})
         )));
-        assert!(is_bad_request(conv("/v1/images/edits", json!({"prompt":"p"}))));
+        assert!(is_bad_request(conv(
+            "/v1/images/edits",
+            json!({"prompt":"p"})
+        )));
     }
 
     #[test]
@@ -353,7 +361,11 @@ mod tests {
 
     #[test]
     fn b64_mode_rejects_https_url() {
-        let r = convert_response(br#"{"images":[{"url":"https://fal.media/a.png"}]}"#, true, 0);
+        let r = convert_response(
+            br#"{"images":[{"url":"https://fal.media/a.png"}]}"#,
+            true,
+            0,
+        );
         assert!(matches!(r, Err(AppError::BadGateway(_))));
     }
 

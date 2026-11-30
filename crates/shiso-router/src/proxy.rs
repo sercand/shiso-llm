@@ -9,12 +9,14 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, he
 use axum::response::Response;
 use bytes::Bytes;
 use serde::Deserialize;
+use url::Url;
 
 use crate::active::ActiveGuard;
 use crate::balancer::{Backend, RouteQos, Target};
-use crate::catalog::OnShedWithoutFallback;
+use crate::catalog::{ImageApi, OnShedWithoutFallback};
 use crate::config::BackendKind;
 use crate::error::AppError;
+use crate::fal::{self, FalOp};
 use crate::logging::{LogRow, LogSink};
 use crate::multipart;
 use crate::sched::SlotGuard;
@@ -413,36 +415,78 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
             .is_grouped()
             .then_some(backend.max_tokens_cap)
             .flatten();
-        let (upstream_path, out_body) =
-            if path == "/v1/images" && target.image_api == crate::catalog::ImageApi::Openai {
-                match convert_openrouter_image_to_openai(&body, rename) {
-                    Ok((converted_path, converted_body)) => (converted_path, converted_body),
-                    Err(e) => return Err(reject(&state, row, started, e, tracer.as_deref())),
-                }
-            } else {
-                let edits = BodyEdits {
-                    rename,
-                    inject_usage: inject,
-                    clamp_tokens,
-                    force_flex,
-                    dialect,
-                    form_model: form_model.clone(),
-                };
-                let b = match prepare_body(&body, &edits) {
-                    Ok(b) => b,
-                    Err(e) => return Err(reject(&state, row, started, e, tracer.as_deref())),
-                };
-                (path.as_str(), b)
+        // A fal target answers in its own shape; `fal_b64` records that the
+        // response must be converted back, and how.
+        let mut fal_b64: Option<bool> = None;
+        let mut fal_url: Option<Url> = None;
+        let (upstream_path, out_body) = if target.image_api == ImageApi::Fal
+            && matches!(
+                path.as_str(),
+                "/v1/images" | "/v1/images/generations" | "/v1/images/edits"
+            ) {
+            if form_model.is_some() {
+                let e = AppError::BadRequest(
+                    "this model takes JSON image requests, not multipart; send images as image_url"
+                        .into(),
+                );
+                return Err(reject(&state, row, started, e, tracer.as_deref()));
+            }
+            let fal = match fal::convert_request(&path, &body) {
+                Ok(f) => f,
+                Err(e) => return Err(reject(&state, row, started, e, tracer.as_deref())),
             };
+            let endpoint = match fal.op {
+                FalOp::Generate => target.url.clone(),
+                FalOp::Edit => target.edit_url.clone(),
+            };
+            let Some(endpoint) = endpoint else {
+                let e = AppError::BadRequest(format!(
+                    "model {:?} has no edit endpoint on backend {:?}; send a request without input images",
+                    probe.model, backend.name
+                ));
+                return Err(reject(&state, row, started, e, tracer.as_deref()));
+            };
+            fal_b64 = Some(fal.want_b64);
+            fal_url = Some(endpoint);
+            (path.as_str(), fal.body)
+        } else if path == "/v1/images" && target.image_api == ImageApi::Openai {
+            match convert_openrouter_image_to_openai(&body, rename) {
+                Ok((converted_path, converted_body)) => (converted_path, converted_body),
+                Err(e) => return Err(reject(&state, row, started, e, tracer.as_deref())),
+            }
+        } else {
+            let edits = BodyEdits {
+                rename,
+                inject_usage: inject,
+                clamp_tokens,
+                force_flex,
+                dialect,
+                form_model: form_model.clone(),
+            };
+            let b = match prepare_body(&body, &edits) {
+                Ok(b) => b,
+                Err(e) => return Err(reject(&state, row, started, e, tracer.as_deref())),
+            };
+            (path.as_str(), b)
+        };
 
-        let url = match &target.url {
+        let url = match fal_url.as_ref().or(target.url.as_ref()) {
             Some(u) => u.clone(),
             None => match join_url(backend.base_url_for(kind), upstream_path) {
                 Ok(u) => u,
                 Err(e) => return Err(reject(&state, row, started, e, tracer.as_deref())),
             },
         };
-        let out_headers = upstream_headers(&headers, backend, kind, force_flex);
+        let mut out_headers = upstream_headers(&headers, backend, kind, force_flex);
+        if fal_b64.is_some() {
+            // fal authenticates with `Key <secret>`, not a bearer token.
+            out_headers.remove(header::AUTHORIZATION);
+            if let Some(key) = &backend.api_key {
+                let mut value = HeaderValue::try_from(format!("Key {key}")).expect("valid key");
+                value.set_sensitive(true);
+                out_headers.insert(header::AUTHORIZATION, value);
+            }
+        }
         if let Some(t) = &tracer {
             t.upstream_request(
                 &backend.name,
@@ -497,6 +541,21 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
             // client errors are deterministic and not worth retrying.
             Ok(resp) => {
                 tracing::debug!(backend = %backend.name, model = %probe.model, status = %resp.status(), "proxied");
+                // fal's success body is rewritten to the OpenAI image shape
+                // before the tee sees it, so image counting and billing read
+                // what the client receives. Errors pass through untouched.
+                let resp = match fal_b64 {
+                    Some(want_b64) if resp.status().is_success() => {
+                        match fal_to_openai_response(resp, want_b64).await {
+                            Ok(r) => r,
+                            Err(e) => {
+                                drop(slot);
+                                return Err(reject(&state, row, started, e, tracer.as_deref()));
+                            }
+                        }
+                    }
+                    _ => resp,
+                };
                 return Ok(relay(RelayDesc {
                     state: &state,
                     row,
@@ -744,7 +803,7 @@ fn canonical_path(path: &str) -> &str {
     }
 }
 
-fn join_url(base: &url::Url, path: &str) -> Result<url::Url, AppError> {
+fn join_url(base: &Url, path: &str) -> Result<Url, AppError> {
     // Preserve any path prefix on the base URL (e.g. http://host/proxy).
     let base = base.as_str().trim_end_matches('/');
     let mut path = path.trim_start_matches('/');
@@ -754,7 +813,7 @@ fn join_url(base: &url::Url, path: &str) -> Result<url::Url, AppError> {
         path = path.strip_prefix("v1/").unwrap_or(path);
     }
     let joined = format!("{base}/{path}");
-    url::Url::parse(&joined).map_err(|e| AppError::Internal(format!("bad upstream url: {e}")))
+    Url::parse(&joined).map_err(|e| AppError::Internal(format!("bad upstream url: {e}")))
 }
 
 /// Everything one candidate needs rewritten into the outbound body. All of
@@ -846,6 +905,30 @@ fn prepare_body(body: &Bytes, edits: &BodyEdits<'_>) -> Result<Bytes, AppError> 
     Ok(Bytes::from(
         serde_json::to_vec(&value).expect("serializing a Value cannot fail"),
     ))
+}
+
+/// Buffers a successful fal response and rebuilds it as the OpenAI image
+/// response the client asked for.
+async fn fal_to_openai_response(
+    resp: reqwest::Response,
+    want_b64: bool,
+) -> Result<reqwest::Response, AppError> {
+    let status = resp.status();
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| AppError::BadGateway(format!("reading fal response: {e}")))?;
+    let converted = fal::convert_response(
+        &body,
+        want_b64,
+        time::OffsetDateTime::now_utc().unix_timestamp(),
+    )?;
+    let rebuilt = axum::http::Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(converted)
+        .map_err(|e| AppError::Internal(format!("rebuilding fal response: {e}")))?;
+    Ok(reqwest::Response::from(rebuilt))
 }
 
 /// Translates an OpenRouter `POST /v1/images` JSON body into OpenAI's
@@ -1666,12 +1749,12 @@ mod tests {
 
     #[test]
     fn join_url_preserves_base_path() {
-        let base = url::Url::parse("http://host:1234/prefix").unwrap();
+        let base = Url::parse("http://host:1234/prefix").unwrap();
         assert_eq!(
             join_url(&base, "/v1/chat/completions").unwrap().as_str(),
             "http://host:1234/prefix/v1/chat/completions"
         );
-        let base = url::Url::parse("https://api.openai.com").unwrap();
+        let base = Url::parse("https://api.openai.com").unwrap();
         assert_eq!(
             join_url(&base, "/v1/responses").unwrap().as_str(),
             "https://api.openai.com/v1/responses"
@@ -1681,7 +1764,7 @@ mod tests {
     #[test]
     fn join_url_does_not_double_the_v1_prefix() {
         for base in ["https://api.openai.com/v1", "https://api.openai.com/v1/"] {
-            let base = url::Url::parse(base).unwrap();
+            let base = Url::parse(base).unwrap();
             assert_eq!(
                 join_url(&base, "/v1/responses").unwrap().as_str(),
                 "https://api.openai.com/v1/responses"
@@ -1696,7 +1779,7 @@ mod tests {
             );
         }
         // Only an exact trailing /v1 segment counts.
-        let base = url::Url::parse("http://host/v10").unwrap();
+        let base = Url::parse("http://host/v10").unwrap();
         assert_eq!(
             join_url(&base, "/v1/responses").unwrap().as_str(),
             "http://host/v10/v1/responses"
@@ -1721,7 +1804,7 @@ mod tests {
         Backend {
             name: "b".into(),
             kinds,
-            base_url: url::Url::parse("http://example.com").unwrap(),
+            base_url: Url::parse("http://example.com").unwrap(),
             anthropic_base_url: None,
             api_key: Some("sk-secret".into()),
             anthropic_version: "2023-06-01".into(),

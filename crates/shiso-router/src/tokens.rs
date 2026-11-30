@@ -592,7 +592,10 @@ fn migrate(conn: &Connection) -> Result<()> {
             "image_api",
             "ALTER TABLE model_targets ADD COLUMN image_api TEXT NOT NULL DEFAULT 'none'",
         ),
-        ("edit_url", "ALTER TABLE model_targets ADD COLUMN edit_url TEXT"),
+        (
+            "edit_url",
+            "ALTER TABLE model_targets ADD COLUMN edit_url TEXT",
+        ),
     ] {
         if !target_cols.contains(col) {
             conn.execute(ddl, [])?;
