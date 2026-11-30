@@ -34,8 +34,12 @@ pub fn open_background_remover(
 ) -> Result<Arc<dyn BackgroundRemover>, ImageGenError> {
     let weights = weights_file(path)?;
     let ops = Arc::new(Ops::new(backend)?);
+    // The image route's pictures are any shape, which the dynamic checkpoint
+    // was trained on: read at their own, not squashed to a square.
     Ok(Arc::new(crate::idol::birefnet::BiRefNet::load(
-        &weights, ops,
+        &weights,
+        ops,
+        crate::idol::birefnet::InputSize::Native,
     )?))
 }
 

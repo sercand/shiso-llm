@@ -666,7 +666,12 @@ fn the_background_remover_matches_the_reference_matte() {
         std::fs::read(need!(case, fixture("matte_alpha.u8"))).expect("the reference matte");
     let backend = need!(case, device());
     let ops = Arc::new(Ops::new(&backend).expect("the diffusion kernel set"));
-    let net = BiRefNet::load(&dir.join("birefnet.safetensors"), ops).expect("the remover loads");
+    let net = BiRefNet::load(
+        &dir.join("birefnet.safetensors"),
+        ops,
+        crate::idol::birefnet::InputSize::Fixed(crate::idol::birefnet::FIXED_SIDE),
+    )
+    .expect("the remover loads");
     let rgb = image::open(&png).expect("the fixture picture").to_rgb8();
     let alpha = net.alpha(&rgb).expect("the remover runs");
     assert_eq!(
