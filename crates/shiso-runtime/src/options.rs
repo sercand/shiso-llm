@@ -711,6 +711,13 @@ pub struct ServeOptions {
     /// recipe, it replaces the recipe's.
     #[cfg_attr(feature = "clap", arg(long, env = "SHISO_IMAGE_MATTE"))]
     pub image_matte: Option<PathBuf>,
+    /// The model name the background remover answers to on the image route:
+    /// a request naming it gets the remover's cut-out of its one picture
+    /// instead of a generation. Without it the remover only post-processes
+    /// the image model's own pictures. Given with a recipe, it replaces the
+    /// recipe's `serve_as`.
+    #[cfg_attr(feature = "clap", arg(long, env = "SHISO_IMAGE_MATTE_ID"))]
+    pub image_matte_id: Option<String>,
     /// Image requests that may wait in the queue beyond the one generating;
     /// the next is refused with a 503 a retry can fix.
     #[cfg_attr(
@@ -939,6 +946,9 @@ pub enum ConfigError {
         /// The flag, spelled as it is typed.
         flag: &'static str,
     },
+    /// A name for the background remover with no remover to serve under it.
+    #[error("--image-matte-id needs --image-matte (or a recipe that ships a background remover)")]
+    MatteIdWithoutMatte,
     /// A diarizer was named with no recognizer to attribute speech from.
     #[error("--diarization-model needs --asr-model: a diarizer labels a transcript")]
     DiarizerWithoutRecognizer,
@@ -1162,6 +1172,7 @@ impl Default for ServeOptions {
             image_vae: None,
             image_tokenizer: None,
             image_matte: None,
+            image_matte_id: None,
             image_max_queue: 16,
             splat_model: None,
             splat_model_id: None,
@@ -1202,6 +1213,8 @@ impl ServeOptions {
     /// [`ConfigError::ProfileNeedsOneSequence`] and
     /// [`ConfigError::ProfileWithAudio`] when `--profile-dir` is given where a
     /// report could not be one request's kernels.
+    /// [`ConfigError::MatteIdWithoutMatte`] when the remover is named but not
+    /// given.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.ctx == 0 {
             return Err(ConfigError::Zero { flag: "ctx" });
@@ -1258,6 +1271,7 @@ impl ServeOptions {
                 path: model.display().to_string(),
             });
         }
+        self.validate_matte()?;
         if self.diarization_model.is_some() && self.asr_model.is_none() {
             return Err(ConfigError::DiarizerWithoutRecognizer);
         }
@@ -1329,6 +1343,14 @@ impl ServeOptions {
         }
         self.validate_speculation()?;
         self.validate_profile()
+    }
+
+    /// A name for the background remover needs a remover to serve under it.
+    fn validate_matte(&self) -> Result<(), ConfigError> {
+        if self.image_matte_id.is_some() && self.image_matte.is_none() {
+            return Err(ConfigError::MatteIdWithoutMatte);
+        }
+        Ok(())
     }
 
     /// `--spec-confidence` is a probability, and it stops a chain that only
@@ -1975,6 +1997,24 @@ mod tests {
         };
         options.validate().expect("the defaults are valid");
         assert!(ExplicitlySet::default().is_empty());
+    }
+
+    #[test]
+    fn a_matte_id_without_a_matte_is_refused() {
+        let options = ServeOptions {
+            image_model: Some(PathBuf::from("/models/image")),
+            image_matte_id: Some("birefnet-dynamic".to_owned()),
+            ..ServeOptions::default()
+        };
+        assert!(matches!(
+            options.validate(),
+            Err(ConfigError::MatteIdWithoutMatte)
+        ));
+        let served = ServeOptions {
+            image_matte: Some(PathBuf::from("/models/matte")),
+            ..options
+        };
+        served.validate().expect("a named remover");
     }
 
     fn splat_options() -> ServeOptions {

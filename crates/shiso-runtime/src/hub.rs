@@ -1171,6 +1171,14 @@ fn fill_options_from_variant(
     if options.image_model.is_some() && options.image_model_id.is_none() {
         options.image_model_id = Some(recipe_name.to_string());
     }
+    // The remover's wire name rides on its component; an operator's own
+    // `--image-matte-id` wins, as their `--image-matte` does.
+    if options.image_matte_id.is_none() {
+        options.image_matte_id = variant
+            .components
+            .get(&Role::ImageMatte)
+            .and_then(|matte| matte.serve_as.clone());
+    }
     if options.splat_model.is_some() && options.splat_model_id.is_none() {
         options.splat_model_id = Some(recipe_name.to_string());
     }
