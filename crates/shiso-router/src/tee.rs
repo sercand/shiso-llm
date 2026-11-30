@@ -59,7 +59,10 @@ impl Dialect {
             Dialect::OpenAiTranscriptions
         } else if path.ends_with("/v1/decisions") || path.ends_with("/v1/systemone") {
             Dialect::Scoring
-        } else if path.ends_with("/v1/images/generations") || path.ends_with("/v1/images/edits") {
+        } else if path.ends_with("/v1/images")
+            || path.ends_with("/v1/images/generations")
+            || path.ends_with("/v1/images/edits")
+        {
             Dialect::Images
         } else if path.ends_with("/v1/3d/generations") {
             Dialect::Splat

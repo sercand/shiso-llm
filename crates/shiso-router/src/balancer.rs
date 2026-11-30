@@ -133,6 +133,9 @@ pub struct Target {
     /// Kept out of normal weighted selection; reached only when a request
     /// is shed for missing its QoS deadline.
     pub fallback_only: bool,
+    /// When true, translates OpenRouter `/v1/images` requests to OpenAI's
+    /// `/v1/images/generations` or `/v1/images/edits` format.
+    pub convert_to_openai_image_api: bool,
 }
 
 /// The route's deadline policy, compiled from its `ModelDef`.
@@ -277,6 +280,7 @@ mod tests {
                     weight: *w,
                     pricing: None,
                     fallback_only: false,
+                    convert_to_openai_image_api: false,
                 })
                 .collect(),
             RouteQos::default(),
@@ -495,6 +499,7 @@ mod tests {
                     weight: *w,
                     pricing: None,
                     fallback_only: *fb,
+                    convert_to_openai_image_api: false,
                 })
                 .collect(),
             RouteQos::default(),

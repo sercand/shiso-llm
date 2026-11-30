@@ -413,22 +413,31 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
             .is_grouped()
             .then_some(backend.max_tokens_cap)
             .flatten();
-        let edits = BodyEdits {
-            rename,
-            inject_usage: inject,
-            clamp_tokens,
-            force_flex,
-            dialect,
-            form_model: form_model.clone(),
-        };
-        let out_body = match prepare_body(&body, &edits) {
-            Ok(b) => b,
-            Err(e) => return Err(reject(&state, row, started, e, tracer.as_deref())),
-        };
+        let (upstream_path, out_body) =
+            if path == "/v1/images" && target.convert_to_openai_image_api {
+                match convert_openrouter_image_to_openai(&body, rename) {
+                    Ok((converted_path, converted_body)) => (converted_path, converted_body),
+                    Err(e) => return Err(reject(&state, row, started, e, tracer.as_deref())),
+                }
+            } else {
+                let edits = BodyEdits {
+                    rename,
+                    inject_usage: inject,
+                    clamp_tokens,
+                    force_flex,
+                    dialect,
+                    form_model: form_model.clone(),
+                };
+                let b = match prepare_body(&body, &edits) {
+                    Ok(b) => b,
+                    Err(e) => return Err(reject(&state, row, started, e, tracer.as_deref())),
+                };
+                (path.as_str(), b)
+            };
 
         let url = match &target.url {
             Some(u) => u.clone(),
-            None => match join_url(backend.base_url_for(kind), &path) {
+            None => match join_url(backend.base_url_for(kind), upstream_path) {
                 Ok(u) => u,
                 Err(e) => return Err(reject(&state, row, started, e, tracer.as_deref())),
             },
@@ -717,10 +726,12 @@ fn canonical_path(path: &str) -> &str {
         "/v1/v1/messages" => "/v1/messages",
         "/decisions" => "/v1/decisions",
         "/systemone" => "/v1/systemone",
-        // `/v1/images/generations` is the OpenAI spelling; `/images` (the
-        // OpenRouter one) and `/v1/images` are the shorthands clients reach
-        // for. All of them go upstream as the OpenAI path.
-        "/images" | "/v1/images" | "/images/generations" => "/v1/images/generations",
+        // `/v1/images` is the canonical unified OpenRouter image path (both
+        // generation and editing); `/images` is its unprefixed alias. Legacy
+        // OpenAI paths `/images/generations` and `/images/edits` stay on their
+        // own `/v1/` spellings for direct callers.
+        "/images" => "/v1/images",
+        "/images/generations" => "/v1/images/generations",
         "/images/edits" => "/v1/images/edits",
         // The 3D surface has one spelling upstream; the unprefixed form is
         // the convenience alias, as it is for every other endpoint here.
@@ -831,6 +842,129 @@ fn prepare_body(body: &Bytes, edits: &BodyEdits<'_>) -> Result<Bytes, AppError> 
     Ok(Bytes::from(
         serde_json::to_vec(&value).expect("serializing a Value cannot fail"),
     ))
+}
+
+/// Translates an OpenRouter `POST /v1/images` JSON body into OpenAI's
+/// `POST /v1/images/generations` (when `input_references` is absent or empty)
+/// or `POST /v1/images/edits` (when `input_references` is non-empty).
+fn convert_openrouter_image_to_openai(
+    body: &Bytes,
+    rename: Option<&str>,
+) -> Result<(&'static str, Bytes), AppError> {
+    let mut value: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|_| AppError::BadRequest("request body must be valid JSON".into()))?;
+    let obj = value
+        .as_object_mut()
+        .ok_or_else(|| AppError::BadRequest("request body must be a JSON object".into()))?;
+
+    if let Some(new_model) = rename {
+        obj.insert(
+            "model".to_string(),
+            serde_json::Value::String(new_model.to_string()),
+        );
+    }
+
+    let upstream_path = match obj.remove("input_references") {
+        Some(serde_json::Value::Array(refs)) if !refs.is_empty() => {
+            let mut images = Vec::with_capacity(refs.len());
+            for (idx, item) in refs.into_iter().enumerate() {
+                let url = extract_content_part_image_url(&item).ok_or_else(|| {
+                    AppError::BadRequest(format!("input_references[{idx}] must have image_url.url"))
+                })?;
+                images.push(serde_json::json!({ "image_url": url }));
+            }
+            obj.insert("images".to_string(), serde_json::Value::Array(images));
+            if let Some(markup) = obj.remove("markup")
+                && let Some(url) = extract_content_part_image_url(&markup)
+            {
+                obj.insert(
+                    "markup".to_string(),
+                    serde_json::json!({ "image_url": url }),
+                );
+            }
+            "/v1/images/edits"
+        }
+        _ => {
+            obj.remove("markup");
+            "/v1/images/generations"
+        }
+    };
+
+    // Map OpenRouter aspect_ratio to an OpenAI pixel size when size is unset.
+    if let Some(ar) = obj.remove("aspect_ratio") {
+        let has_size = obj
+            .get("size")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty());
+        if !has_size
+            && let Some(ar_str) = ar.as_str()
+            && let Some(mapped) = map_aspect_ratio_to_openai_size(ar_str)
+        {
+            obj.insert(
+                "size".to_string(),
+                serde_json::Value::String(mapped.to_string()),
+            );
+        }
+    }
+
+    // Clamp OpenRouter-only quality tiers to OpenAI's maximum ("high").
+    if let Some(q) = obj.get("quality").and_then(|v| v.as_str())
+        && matches!(q, "xhigh" | "max")
+    {
+        obj.insert(
+            "quality".to_string(),
+            serde_json::Value::String("high".to_string()),
+        );
+    }
+
+    // OpenAI's GPT Image models always return b64_json and reject
+    // response_format on the wire; strip default "b64_json" for them.
+    let is_gpt_image = obj
+        .get("model")
+        .and_then(|v| v.as_str())
+        .is_some_and(|m| m.contains("gpt-image"));
+    if is_gpt_image
+        && obj
+            .get("response_format")
+            .and_then(|v| v.as_str())
+            .is_some_and(|rf| rf.eq_ignore_ascii_case("b64_json"))
+    {
+        obj.remove("response_format");
+    }
+
+    // Drop OpenRouter-only routing/metadata fields that OpenAI rejects.
+    for key in ["resolution", "provider", "session_id", "trace", "seed"] {
+        obj.remove(key);
+    }
+
+    Ok((
+        upstream_path,
+        Bytes::from(serde_json::to_vec(&value).expect("serializing a Value cannot fail")),
+    ))
+}
+
+fn extract_content_part_image_url(value: &serde_json::Value) -> Option<String> {
+    let obj = value.as_object()?;
+    if let Some(url) = obj
+        .get("image_url")
+        .and_then(|v| v.as_object())
+        .and_then(|m| m.get("url"))
+        .and_then(|v| v.as_str())
+    {
+        return Some(url.to_string());
+    }
+    obj.get("image_url")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
+}
+
+fn map_aspect_ratio_to_openai_size(ar: &str) -> Option<&'static str> {
+    match ar {
+        "1:1" => Some("1024x1024"),
+        "3:2" | "16:9" | "4:3" | "5:4" | "21:9" => Some("1536x1024"),
+        "2:3" | "9:16" | "3:4" | "4:5" => Some("1024x1536"),
+        _ => None,
+    }
 }
 
 /// The request field that caps generated tokens on each endpoint. `None`
@@ -1237,17 +1371,17 @@ mod tests {
 
     #[test]
     fn canonical_paths_fold_the_image_spellings() {
-        for p in [
-            "/images",
-            "/v1/images",
-            "/images/generations",
-            "/v1/images/generations",
-        ] {
+        for p in ["/images", "/v1/images"] {
+            assert_eq!(canonical_path(p), "/v1/images");
+        }
+        for p in ["/images/generations", "/v1/images/generations"] {
             assert_eq!(canonical_path(p), "/v1/images/generations");
         }
+        assert_eq!(Dialect::for_path("/v1/images"), Dialect::Images);
         assert_eq!(Dialect::for_path("/v1/images/generations"), Dialect::Images);
         assert_eq!(Dialect::for_path("/v1/images/edits"), Dialect::Images);
         assert_eq!(canonical_path("/images/edits"), "/v1/images/edits");
+        assert_eq!(required_kind("/v1/images"), BackendKind::Openai);
         assert_eq!(required_kind("/v1/images/generations"), BackendKind::Openai);
     }
 

@@ -446,6 +446,11 @@ pub struct TargetDef {
     /// request is shed off a local backend for missing its QoS deadline.
     #[serde(default)]
     pub fallback_only: bool,
+    /// When true, converts inbound OpenRouter `/v1/images` requests to OpenAI's
+    /// `/v1/images/generations` (no `input_references`) or `/v1/images/edits`
+    /// (with `input_references`) format before forwarding to this target.
+    #[serde(default)]
+    pub convert_to_openai_image_api: bool,
 }
 
 // ---- validation ---------------------------------------------------------
@@ -1004,8 +1009,8 @@ fn write_model(conn: &Connection, def: &ModelDef) -> Result<()> {
     for (i, t) in def.targets.iter().enumerate() {
         conn.execute(
             "INSERT INTO model_targets (model, position, backend, rename, url, weight, pricing,
-                                        fallback_only)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                        fallback_only, convert_to_openai_image_api)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             rusqlite::params![
                 def.name,
                 i as i64,
@@ -1015,6 +1020,7 @@ fn write_model(conn: &Connection, def: &ModelDef) -> Result<()> {
                 t.weight,
                 pricing_to_sql(&t.pricing)?,
                 t.fallback_only,
+                t.convert_to_openai_image_api,
             ],
         )?;
     }
@@ -1134,7 +1140,8 @@ fn read_models(conn: &Connection) -> Result<Vec<ModelDef>> {
     drop(stmt);
 
     let mut stmt = conn.prepare(
-        "SELECT model, backend, rename, url, weight, pricing, fallback_only
+        "SELECT model, backend, rename, url, weight, pricing, fallback_only,
+                convert_to_openai_image_api
          FROM model_targets ORDER BY model, position, id",
     )?;
     let targets = stmt
@@ -1148,6 +1155,7 @@ fn read_models(conn: &Connection) -> Result<Vec<ModelDef>> {
                     weight: row.get(4)?,
                     pricing: pricing_from_sql(row.get::<_, Option<String>>(5)?, 5)?,
                     fallback_only: row.get(6)?,
+                    convert_to_openai_image_api: row.get(7)?,
                 },
             ))
         })?
@@ -1281,6 +1289,7 @@ mod tests {
                 weight: 3,
                 pricing: None,
                 fallback_only: false,
+                convert_to_openai_image_api: false,
             }],
         }
     }
@@ -1338,6 +1347,7 @@ mod tests {
                 ..PricingCfg::default()
             }),
             fallback_only: false,
+            convert_to_openai_image_api: false,
         });
         assert!(insert_model(&db, &m).unwrap());
         assert!(!insert_model(&db, &m).unwrap());
@@ -1440,6 +1450,7 @@ mod tests {
             weight: 1,
             pricing: None,
             fallback_only: true,
+            convert_to_openai_image_api: false,
         });
         insert_model(&db, &m).unwrap();
         assert_eq!(load_models(&db).unwrap()[0], m);
@@ -1651,6 +1662,7 @@ mod tests {
             weight: 1,
             pricing: None,
             fallback_only: only,
+            convert_to_openai_image_api: false,
         };
 
         // A fallback alongside a normal target is the intended shape.
