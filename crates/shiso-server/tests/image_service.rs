@@ -183,6 +183,7 @@ async fn image_service_submits_and_completes_job() {
         model_id: "mock-flux".to_string(),
         max_queue: 4,
         profile: None,
+        cutout: None,
     })
     .expect("starts image service");
 
@@ -210,6 +211,7 @@ async fn image_service_streams_step_events() {
         model_id: "mock-flux".to_string(),
         max_queue: 4,
         profile: None,
+        cutout: None,
     })
     .expect("starts image service");
 
@@ -240,6 +242,7 @@ async fn image_service_refuses_when_the_queue_is_full() {
             model_id: "mock-flux".to_string(),
             max_queue: 1,
             profile: None,
+            cutout: None,
         })
         .expect("starts image service"),
     );
@@ -317,6 +320,7 @@ async fn image_service_refuses_an_invalid_job_before_queueing_it() {
         model_id: "mock-flux".to_string(),
         max_queue: 4,
         profile: None,
+        cutout: None,
     })
     .expect("starts image service");
 
@@ -341,6 +345,7 @@ async fn image_service_refuses_a_zero_step_job_as_a_bad_request() {
         model_id: "mock-flux".to_string(),
         max_queue: 4,
         profile: None,
+        cutout: None,
     })
     .expect("starts image service");
 
@@ -365,6 +370,7 @@ async fn image_service_admits_synchronously_and_answers_through_the_future() {
         model_id: "mock-flux".to_string(),
         max_queue: 4,
         profile: None,
+        cutout: None,
     })
     .expect("starts image service");
 
@@ -420,6 +426,7 @@ async fn under_profile_dir_each_generation_writes_its_own_report() {
         model_id: "mock-flux".to_string(),
         max_queue: 4,
         profile: Some(ProfileSink::new(dir.path(), device).expect("the fake profiles")),
+        cutout: None,
     })
     .expect("starts image service");
 
@@ -451,4 +458,142 @@ async fn under_profile_dir_each_generation_writes_its_own_report() {
         "the region wraps the generation"
     );
     assert_eq!(body["report"]["kernels"][0]["entry"], "kernel_denoise");
+}
+
+/// A remover for any size: the left half kept, the right half cut away.
+#[derive(Debug)]
+struct HalfRemover {
+    fail: bool,
+}
+
+impl shiso_vision::matte::BackgroundRemover for HalfRemover {
+    fn alpha(&self, rgb: &image::RgbImage) -> Result<Vec<u8>, String> {
+        if self.fail {
+            return Err("the device went away".to_owned());
+        }
+        let (w, h) = rgb.dimensions();
+        Ok((0..h)
+            .flat_map(|_| (0..w).map(move |x| if x < w / 2 { 255 } else { 0 }))
+            .collect())
+    }
+}
+
+fn cutout_service(
+    generator: Arc<dyn ImageGenerator>,
+    fail: bool,
+    max_queue: usize,
+) -> ImageService {
+    ImageService::start(ImageServiceDesc {
+        generator,
+        model_id: "mock-flux".to_string(),
+        max_queue,
+        profile: None,
+        cutout: Some(shiso_server::image::CutoutDesc {
+            remover: Arc::new(HalfRemover { fail }),
+            model_id: "remover".to_string(),
+        }),
+    })
+    .expect("starts image service")
+}
+
+fn jpeg(width: u32, height: u32) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        width,
+        height,
+        image::Rgb([200, 120, 40]),
+    ))
+    .write_to(&mut out, image::ImageFormat::Jpeg)
+    .expect("encode");
+    out.into_inner()
+}
+
+#[tokio::test]
+async fn a_cutout_runs_on_the_worker_and_answers_a_png() {
+    let service = cutout_service(Arc::new(MockGenerator), false, 4);
+    assert_eq!(service.cutout_model_id(), Some("remover"));
+    let made = service.cutout(jpeg(40, 20)).await.expect("cuts out");
+    assert_eq!((made.width, made.height), (40, 20));
+    assert!(made.transparent);
+    let back = image::load_from_memory(&made.bytes)
+        .expect("png")
+        .to_rgba8();
+    assert_eq!(back.get_pixel(5, 5)[3], 255);
+    assert_eq!(back.get_pixel(35, 5)[3], 0);
+}
+
+#[tokio::test]
+async fn a_service_without_a_named_remover_serves_no_cutout() {
+    let service = ImageService::start(ImageServiceDesc {
+        generator: Arc::new(MockGenerator),
+        model_id: "mock-flux".to_string(),
+        max_queue: 4,
+        profile: None,
+        cutout: None,
+    })
+    .expect("starts image service");
+    assert_eq!(service.cutout_model_id(), None);
+    let error = service
+        .cutout(jpeg(8, 8))
+        .await
+        .expect_err("nothing to cut out with");
+    assert_eq!(
+        error.status(),
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
+
+#[tokio::test]
+async fn a_failing_remover_is_an_internal_error_and_the_worker_goes_on() {
+    let service = cutout_service(Arc::new(MockGenerator), true, 4);
+    let error = service
+        .cutout(jpeg(8, 8))
+        .await
+        .expect_err("the remover fails");
+    assert_eq!(
+        error.status(),
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let next = service
+        .generate(job("after", 4))
+        .await
+        .expect("the worker goes on");
+    assert_eq!(next.width, 512);
+}
+
+#[tokio::test]
+async fn an_unreadable_picture_is_the_callers_fault() {
+    let service = cutout_service(Arc::new(MockGenerator), false, 4);
+    let error = service.cutout(b"nope".to_vec()).await.expect_err("refused");
+    assert_eq!(error.status(), axum::http::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_cutout_on_a_full_queue_is_overloaded() {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let service = Arc::new(cutout_service(
+        Arc::new(BlockingGenerator::new(started_tx, release_rx)),
+        false,
+        1,
+    ));
+    // The worker holds a generation; the queue's one slot takes a cut-out;
+    // the next cut-out meets a full queue.
+    let first = {
+        let service = Arc::clone(&service);
+        tokio::spawn(async move { service.generate(job("first", 4)).await })
+    };
+    started_rx.await.expect("the worker started the first job");
+    let queued = service.admit_cutout(jpeg(8, 8)).expect("the slot is free");
+    let refused = service
+        .admit_cutout(jpeg(8, 8))
+        .err()
+        .expect("the queue is full");
+    assert!(
+        matches!(refused, AppError::Overloaded { .. }),
+        "{refused:?}"
+    );
+    release_tx.send(()).expect("the generator is waiting");
+    first.await.expect("runs").expect("the generation finishes");
+    queued.await.expect("the queued cut-out is served");
 }

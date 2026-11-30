@@ -94,6 +94,7 @@ fn state(max_references: usize) -> (Arc<AppState>, Arc<EditMock>) {
         model_id: "mock-editor".to_owned(),
         max_queue: 4,
         profile: None,
+        cutout: None,
     })
     .expect("starts image service");
     (
