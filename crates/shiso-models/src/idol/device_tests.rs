@@ -704,6 +704,80 @@ fn the_background_remover_matches_the_reference_matte() {
     assert!(worst <= 16, "a pixel is {worst} levels off");
 }
 
+/// A fixture of the dynamic remover's reference, captured by
+/// `scripts/reference/birefnet_dynamic_reference.py`.
+fn dynamic_fixture(name: &str) -> Result<PathBuf, String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/references/birefnet_dynamic")
+        .join(name);
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(format!(
+            "{} is missing; run scripts/reference/birefnet_dynamic_reference.py",
+            path.display()
+        ))
+    }
+}
+
+#[test]
+#[ignore = "needs BiRefNet_dynamic (SHISO_TEST_MODEL_BIREFNET), its reference fixtures and a Metal device"]
+fn the_native_remover_matches_the_upstream_dynamic_reference() {
+    use crate::idol::birefnet::{BiRefNet, InputSize, native_working_size};
+    use shiso_vision::matte::BackgroundRemover;
+
+    let case = "native background remover";
+    let dir = need!(case, checkpoint("SHISO_TEST_MODEL_BIREFNET"));
+    let png = need!(case, dynamic_fixture("input.png"));
+    let alpha_ref =
+        std::fs::read(need!(case, dynamic_fixture("alpha.u8"))).expect("the reference matte");
+    let meta: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(need!(case, dynamic_fixture("meta.json"))).expect("the reference meta"),
+    )
+    .expect("the meta is JSON");
+    let backend = need!(case, device());
+    let ops = Arc::new(Ops::new(&backend).expect("the diffusion kernel set"));
+    let net = BiRefNet::load(&dir.join("model.safetensors"), ops, InputSize::Native)
+        .expect("the remover loads");
+    let rgb = image::open(&png).expect("the fixture picture").to_rgb8();
+    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+    let field = |key: &str| meta[key].as_u64().expect("a meta field") as usize;
+    assert_eq!(
+        native_working_size(w, h),
+        (field("work_width"), field("work_height")),
+        "the reference read the picture at the port's working size"
+    );
+    assert_ne!(w, h, "the case is about a non-square picture");
+    let alpha = net.alpha(&rgb).expect("the remover runs");
+    assert_eq!(
+        alpha.len(),
+        alpha_ref.len(),
+        "the matte is the picture's size"
+    );
+    let mut off_by_more_than_one = 0usize;
+    let mut worst = 0u8;
+    for (got, want) in alpha.iter().zip(&alpha_ref) {
+        let diff = got.abs_diff(*want);
+        worst = worst.max(diff);
+        if diff > 1 {
+            off_by_more_than_one += 1;
+        }
+    }
+    let share = off_by_more_than_one as f64 / alpha.len() as f64;
+    #[expect(
+        clippy::print_stderr,
+        reason = "the measured agreement is the case's report"
+    )]
+    {
+        eprintln!("native matte: worst {worst} levels, {share:.3e} of pixels off by more than one");
+    }
+    assert!(
+        share < 1e-3,
+        "{share} of the matte is off by more than one level"
+    );
+    assert!(worst <= 16, "a pixel is {worst} levels off");
+}
+
 /// The image route's remover, opened through the family-neutral door from
 /// the hub's `model.safetensors` layout: a dark disc on white is kept and the
 /// white around it cut away. Against the splat checkpoint's reference matte
@@ -1065,4 +1139,91 @@ fn the_denoiser_pass_profile() {
         "batched pass (lower median of 4) {batched:.3}s\n{}",
         report.table(40)
     );
+}
+
+#[test]
+#[ignore = "needs BiRefNet_dynamic (SHISO_TEST_MODEL_BIREFNET) and a Metal device"]
+fn the_native_remover_peak_at_the_trained_ceiling_fits_the_reservation() {
+    use crate::idol::birefnet::{BiRefNet, InputSize};
+    use shiso_vision::matte::BackgroundRemover;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let case = "native remover peak";
+    let dir = need!(case, checkpoint("SHISO_TEST_MODEL_BIREFNET"));
+    let backend = need!(case, device());
+    let used = |b: &Arc<dyn Backend>| {
+        b.memory_info()
+            .map(|m| m.total.saturating_sub(m.free))
+            .expect("the device reports its memory")
+    };
+    let ops = Arc::new(Ops::new(&backend).expect("the diffusion kernel set"));
+    let net = BiRefNet::load(&dir.join("model.safetensors"), ops, InputSize::Native)
+        .expect("the remover loads");
+    // Larger than the ceiling, so the working size is the ceiling itself.
+    let rgb = image::RgbImage::from_fn(3000, 3000, |x, y| {
+        image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8])
+    });
+    let baseline = used(&backend);
+    let peak = AtomicU64::new(baseline);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // The scratch pool only grows until the forward trims it at the
+            // end, so a sample every millisecond sees its high-water mark.
+            while !done.load(Ordering::Relaxed) {
+                peak.fetch_max(used(&backend), Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        net.alpha(&rgb).expect("the remover runs");
+        done.store(true, Ordering::Relaxed);
+    });
+    let taken = peak.load(Ordering::Relaxed).saturating_sub(baseline);
+    #[expect(
+        clippy::print_stderr,
+        reason = "the measured peak is the case's report"
+    )]
+    {
+        eprintln!(
+            "native remover peak at 2304x2304: {} MiB beyond the weights",
+            taken >> 20
+        );
+    }
+    assert!(
+        taken <= crate::matte_registry::NATIVE_PEAK_BYTES,
+        "the forward took {taken} bytes; the reservation holds {}",
+        crate::matte_registry::NATIVE_PEAK_BYTES
+    );
+}
+
+#[test]
+#[ignore = "needs BiRefNet_dynamic (SHISO_TEST_MODEL_BIREFNET) and a Metal device"]
+fn the_native_remover_runs_at_the_trained_extremes() {
+    use crate::idol::birefnet::{BiRefNet, InputSize};
+    use shiso_vision::matte::BackgroundRemover;
+
+    let case = "native remover extremes";
+    let dir = need!(case, checkpoint("SHISO_TEST_MODEL_BIREFNET"));
+    let backend = need!(case, device());
+    let ops = Arc::new(Ops::new(&backend).expect("the diffusion kernel set"));
+    let net = BiRefNet::load(&dir.join("model.safetensors"), ops, InputSize::Native)
+        .expect("the remover loads");
+    // The floor's half-scale pass ends on a 4 x 4 token grid, smaller than
+    // the 12-token window; the long thin shapes put the floor on one side.
+    for (w, h) in [(256u32, 256u32), (2304, 256), (256, 2304), (100, 40)] {
+        let rgb = image::RgbImage::from_fn(w, h, |x, y| {
+            let inside = x > w / 4 && x < 3 * w / 4 && y > h / 4 && y < 3 * h / 4;
+            if inside {
+                image::Rgb([220, 60, 60])
+            } else {
+                image::Rgb([(x % 97) as u8, (y % 89) as u8, 200])
+            }
+        });
+        let alpha = net.alpha(&rgb).expect("the remover runs");
+        assert_eq!(
+            alpha.len(),
+            (w * h) as usize,
+            "{w}x{h}: the matte is the picture's size"
+        );
+    }
 }

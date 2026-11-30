@@ -43,8 +43,20 @@ pub fn open_background_remover(
     )?))
 }
 
-/// The device bytes the remover at `path` holds once loaded: its weights
-/// ship in fp16 and run widened to f32, so twice the file. Known before it
+/// The most device memory one native-size picture's forward takes beyond the
+/// weights, at the trained ceiling (2304 x 2304).
+///
+/// Measured on an M1 Max (64 GB), 2026-11-30, by sampling the device's
+/// allocated size every millisecond through one forward
+/// (`the_native_remover_peak_at_the_trained_ceiling_fits_the_reservation`):
+/// 5481 to 7222 MiB over five runs, the spread being the pool and the
+/// driver's deferred frees. The largest reading plus headroom. For scale,
+/// 1024 x 1024 takes about 1.3 GiB and 1536 x 1536 about 3.3 GiB.
+pub(crate) const NATIVE_PEAK_BYTES: u64 = 8 << 30;
+
+/// The device bytes the remover at `path` holds once loaded and running: its
+/// weights ship in fp16 and run widened to f32, so twice the file, plus the
+/// most one picture's forward takes ([`NATIVE_PEAK_BYTES`]). Known before it
 /// loads, so an image model sharing the device can leave the room.
 ///
 /// # Errors
@@ -55,7 +67,7 @@ pub fn resident_bytes(path: &Path) -> Result<u64, ImageGenError> {
     let len = std::fs::metadata(&weights)
         .map_err(|e| ImageGenError::Checkpoint(format!("{}: {e}", weights.display())))?
         .len();
-    Ok(len.saturating_mul(2))
+    Ok(len.saturating_mul(2).saturating_add(NATIVE_PEAK_BYTES))
 }
 
 /// The weights file `path` names: itself when it is a file, else the first
@@ -83,10 +95,13 @@ mod tests {
     use super::{resident_bytes, weights_file};
 
     #[test]
-    fn the_resident_size_is_the_weights_widened_to_f32() {
+    fn the_resident_size_is_the_weights_widened_to_f32_and_one_forward() {
         let root = tempfile::tempdir().expect("a temp dir");
         std::fs::write(root.path().join("model.safetensors"), [0u8; 1000]).expect("write");
-        assert_eq!(resident_bytes(root.path()).expect("sized"), 2000);
+        assert_eq!(
+            resident_bytes(root.path()).expect("sized"),
+            2000 + super::NATIVE_PEAK_BYTES
+        );
     }
 
     #[test]

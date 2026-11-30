@@ -160,6 +160,67 @@ fn load_conv(
     })
 }
 
+/// The 1x1 read-out convolution at `name`, split by input channel into the
+/// part over the first `in_c - tail` channels (keeping the bias) and the part
+/// over the last `tail` (no bias).
+///
+/// Its input is the concatenation of two fields, so it is the sum of the two
+/// parts over each; the decoder uses that to run the first part before the
+/// field it reads is resampled to the picture's size.
+fn split_readout(
+    store: &StStore,
+    ops: &Ops,
+    name: &str,
+    tail: usize,
+) -> Result<(Conv, Conv), ImageGenError> {
+    let wname = format!("{name}.weight");
+    let shape = store.require(&wname)?.shape.clone();
+    let [out_c, in_c, 1, 1] = shape.as_slice() else {
+        return Err(ImageGenError::Checkpoint(format!(
+            "{wname} is {shape:?}, not a 1x1 read-out"
+        )));
+    };
+    let (out_c, in_c) = (
+        usize::try_from(*out_c).map_err(|e| ImageGenError::Checkpoint(e.to_string()))?,
+        usize::try_from(*in_c).map_err(|e| ImageGenError::Checkpoint(e.to_string()))?,
+    );
+    let head = in_c.checked_sub(tail).filter(|&h| h > 0).ok_or_else(|| {
+        ImageGenError::Checkpoint(format!(
+            "{wname} reads {in_c} channels, too few to split off {tail}"
+        ))
+    })?;
+    let w = store.f32_vec(&wname)?;
+    let bname = format!("{name}.bias");
+    let b = if store.contains(&bname) {
+        store.f32_vec(&bname)?
+    } else {
+        vec![0.0; out_c]
+    };
+    let (mut first, mut second) = (
+        Vec::with_capacity(out_c * head),
+        Vec::with_capacity(out_c * tail),
+    );
+    for row in w.chunks_exact(in_c) {
+        first.extend_from_slice(&row[..head]);
+        second.extend_from_slice(&row[head..]);
+    }
+    let conv = |w: &[f32], b: &[f32], in_c: usize| -> Result<Conv, ImageGenError> {
+        Ok(Conv {
+            w: ops.upload_f32("birefnet conv", w)?,
+            bias: ops.upload_f32("birefnet conv", b)?,
+            out_c,
+            in_c,
+            k: 1,
+            stride: 1,
+            pad: 0,
+        })
+    };
+    Ok((
+        conv(&first, &b, head)?,
+        conv(&second, &vec![0.0; out_c], tail)?,
+    ))
+}
+
 /// One modulated deformable convolution with its `BatchNorm` folded in.
 #[derive(Debug)]
 struct Deform {
@@ -229,7 +290,10 @@ pub struct BiRefNet {
     blocks: [DecBlock; 4],
     lateral: [Conv; 3],
     gdt: [(Conv, Conv); 3],
-    conv_out: Conv,
+    /// The read-out 1x1 convolution split by its input channels: the half
+    /// that reads the decoder's last level (with the bias) and the half that
+    /// reads the picture's own features. See [`BiRefNet::decoder`].
+    readout: (Conv, Conv),
 }
 
 /// The size the network reads a picture at.
@@ -486,18 +550,20 @@ impl BiRefNet {
                 (1, 0, 1.0),
             )
         };
+        let ipt = [
+            simple("ipt_blk1")?,
+            simple("ipt_blk2")?,
+            simple("ipt_blk3")?,
+            simple("ipt_blk4")?,
+            simple("ipt_blk5")?,
+        ];
+        let img_c = ipt[0].conv_out.out_c;
         Ok(Self {
             patch_embed: load_conv(&store, o, "bb.patch_embed.proj", None, (4, 0, 1.0))?,
             patch_norm: Affine::load(&store, o, "bb.patch_embed.norm")?,
             layers,
             squeeze: load_dec_block(&store, o, "squeeze_module.0")?,
-            ipt: [
-                simple("ipt_blk1")?,
-                simple("ipt_blk2")?,
-                simple("ipt_blk3")?,
-                simple("ipt_blk4")?,
-                simple("ipt_blk5")?,
-            ],
+            ipt,
             blocks: [
                 load_dec_block(&store, o, "decoder.decoder_block1")?,
                 load_dec_block(&store, o, "decoder.decoder_block2")?,
@@ -506,7 +572,7 @@ impl BiRefNet {
             ],
             lateral: [lateral(2)?, lateral(3)?, lateral(4)?],
             gdt: [gdt(2)?, gdt(3)?, gdt(4)?],
-            conv_out: load_conv(&store, o, "decoder.conv_out1.0", None, (1, 0, 1.0))?,
+            readout: split_readout(&store, o, "decoder.conv_out1.0", img_c)?,
             ops: SplatOps::new(ops)?,
             input,
         })
@@ -626,6 +692,10 @@ impl BiRefNet {
         drop(ups);
         let (p4, p4s) = self.dec_block(&self.squeeze, x4.view(), x4_shape)?;
         drop(x4);
+        // The pool keeps every freed buffer for a later one of the same
+        // size, and the stages' sizes barely repeat: handed back between
+        // stages, the dead ones stop counting against the device.
+        self.ops().trim_pool();
         self.decoder(host, work, &levels, (p4, p4s))
     }
 
@@ -650,15 +720,7 @@ impl BiRefNet {
             let (out, os) = self.dec_block(&self.blocks[level - 1], joined.view(), js)?;
             drop(joined);
             if level == 1 {
-                // The finest level is resampled to the picture's side, joined
-                // by the picture itself, and read out.
-                let side = Shape { c: os.c, ..work };
-                let up = self.resize(out.view(), os, side)?;
-                let (patches, pshape) = self.patches(host, work, side)?;
-                let (img, imgs) = self.simple(&self.ipt[0], patches.view(), pshape)?;
-                let (joined, js) = self.concat(&[(up.view(), side), (img.view(), imgs)])?;
-                let (logits, _) = self.conv(&self.conv_out, joined.view(), js)?;
-                return Ok(logits);
+                return self.read_out(host, work, &out, os);
             }
             let (gdt_conv, gdt_head) = &self.gdt[level - 2];
             let (g, gs) = self.conv(gdt_conv, out.view(), os)?;
@@ -698,6 +760,7 @@ impl BiRefNet {
                 lat_s.c * lat_s.plane(),
             )?;
             p = summed;
+            self.ops().trim_pool();
             ps = Shape {
                 c: lat_s.c,
                 ..*lat_s
@@ -706,6 +769,49 @@ impl BiRefNet {
         Err(ImageGenError::Backend(
             "the decoder ended without a read-out".to_owned(),
         ))
+    }
+
+    /// The finest level's read-out: one logit per pixel of `work`.
+    ///
+    /// The reference resamples the level (`os.c` channels, a quarter of the
+    /// side) to the picture's size, joins the picture's own features, and
+    /// reads both out with a 1x1 convolution. A 1x1 convolution over a join
+    /// is the sum of its two halves over each part, and the half over the
+    /// level commutes with the bilinear resample (both are linear, and the
+    /// resample's weights sum to one, so the bias passes through), so the
+    /// level is read out at its own size and only its single channel is
+    /// resampled. The same logits to rounding, without the `os.c + 48 +
+    /// os.c + 48` channels at the picture's size the join would hold: about
+    /// 10 GiB at 2304 x 2304.
+    fn read_out(
+        &self,
+        host: &[f32],
+        work: Shape,
+        out: &Scratch<'_>,
+        os: Shape,
+    ) -> Result<Scratch<'_>, ImageGenError> {
+        self.ops().trim_pool();
+        let (head, tail) = &self.readout;
+        let (level, level_s) = self.conv(head, out.view(), os)?;
+        let side = Shape {
+            c: level_s.c,
+            ..work
+        };
+        let up = self.resize(level.view(), level_s, side)?;
+        drop(level);
+        let (patches, pshape) = self.patches(host, work, work)?;
+        let (img, imgs) = self.simple(&self.ipt[0], patches.view(), pshape)?;
+        drop(patches);
+        let (picture, _) = self.conv(tail, img.view(), imgs)?;
+        drop(img);
+        self.ops().add(
+            "birefnet read-out",
+            up.view(),
+            up.view(),
+            picture.view(),
+            side.len(),
+        )?;
+        Ok(up)
     }
 
     /// The picture (`host`, at the working size `work`) cut into patches the
