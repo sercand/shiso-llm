@@ -798,6 +798,11 @@ pub struct Component {
     pub entry: Option<String>,
     /// List of all files making up this component.
     pub files: Vec<FileEntry>,
+    /// The model name this component answers to on the wire, beside the
+    /// recipe's own. Only an `image_matte` component may carry one: the
+    /// background remover is then served on the image route by this name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serve_as: Option<String>,
 }
 
 impl Component {

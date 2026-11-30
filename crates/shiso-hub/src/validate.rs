@@ -35,6 +35,7 @@ pub enum ValidationMode {
 pub fn validate_recipe(recipe: &Recipe, mode: ValidationMode) -> Result<(), HubError> {
     validate_metadata(recipe)?;
     validate_variants(recipe, mode)?;
+    validate_served_names(recipe)?;
     let uses_hub = recipe
         .variants
         .iter()
@@ -236,6 +237,40 @@ fn validate_family_facts(recipe: &Recipe) -> Result<(), HubError> {
         });
     }
 
+    Ok(())
+}
+
+/// A component's `serve_as`: only on a background remover, never blank, and
+/// never one of the recipe's own names, which would make two models answer to
+/// one name on the wire.
+fn validate_served_names(recipe: &Recipe) -> Result<(), HubError> {
+    for variant in &recipe.variants {
+        for (role, comp) in &variant.components {
+            let Some(name) = comp.serve_as.as_deref() else {
+                continue;
+            };
+            if *role != Role::ImageMatte {
+                return Err(component_error(
+                    variant,
+                    *role,
+                    "carries serve_as, which only an image_matte component may",
+                ));
+            }
+            if name.trim().is_empty() {
+                return Err(component_error(variant, *role, "has a blank serve_as"));
+            }
+            let own = std::iter::once(&recipe.name)
+                .chain(&recipe.aliases)
+                .any(|n| n.as_str() == name);
+            if own {
+                return Err(component_error(
+                    variant,
+                    *role,
+                    &format!("serve_as '{name}' is one of the recipe's own names"),
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
