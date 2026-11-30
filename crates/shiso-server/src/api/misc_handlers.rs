@@ -467,6 +467,26 @@ pub fn model_listing(state: &AppState) -> ModelListResponse {
                 height: image.defaults().height,
             }),
         });
+        // The background remover, when served by a name of its own, is a
+        // model a client names in `model` too. It has no steps or default
+        // size: it answers at the size of the picture it is sent.
+        if let Some(cutout) = image.cutout_model_id() {
+            data.push(ModelInfo {
+                id: cutout.to_owned(),
+                object: "model",
+                created,
+                owned_by: "shiso",
+                name: cutout.to_owned(),
+                context_length: 0,
+                top_provider: TopProvider {
+                    context_length: 0,
+                    max_completion_tokens: 0,
+                    is_moderated: false,
+                },
+                supported_parameters: Vec::new(),
+                image: None,
+            });
+        }
     }
     ModelListResponse {
         object: "list",

@@ -54,7 +54,10 @@ use axum::response::{IntoResponse as _, Response};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use futures::StreamExt as _;
-use shiso_ir::image::{Edit, Generate, Image, Images, ProducedBackground, Quality, Step, Usage};
+use shiso_ir::image::{
+    Cutout, Edit, Generate, Image, Images, ProducedBackground, Quality, Step, Usage,
+};
+use shiso_runtime::image::ImageRoute;
 use tokio::sync::mpsc;
 
 use crate::api::sse::Frame;
@@ -87,6 +90,17 @@ async fn answer(state: &Arc<AppState>, body: &Bytes) -> Result<Response, AppErro
             "invalid_request",
         )
     })?;
+    if shiso_runtime::image::route(state, parsed.model.as_deref()) == ImageRoute::Cutout {
+        let pictures = parsed.decode_input_references()?;
+        return run_cutout(
+            state,
+            &parsed,
+            pictures,
+            "input_references",
+            "image_generation",
+        )
+        .await;
+    }
     // Refused before the image-model question: a body this server will never
     // act on is the caller's fault whether or not a generator is loaded. The
     // core judges the size and the output format in the same position for the
@@ -135,6 +149,47 @@ pub(crate) async fn run_edit(
     }
 }
 
+/// Answers a request that names the background remover: its one picture cut
+/// out, the prompt and every generation knob ignored. `picture_field` is the
+/// route's own spelling of the pictures, which a refusal names, and `events`
+/// the prefix of the route's stream event names.
+pub(crate) async fn run_cutout(
+    state: &Arc<AppState>,
+    parsed: &ImageGenerationRequest,
+    pictures: Vec<Vec<u8>>,
+    picture_field: &'static str,
+    events: &'static str,
+) -> Result<Response, AppError> {
+    // The one wire rule a cut-out shares with a generation: the answer is
+    // base64 in the body, never a URL.
+    if let Some(format) = parsed.response_format.as_deref()
+        && !format.eq_ignore_ascii_case("b64_json")
+    {
+        return Err(AppError::bad_request(
+            format!("response_format '{format}' is not supported; only 'b64_json' is supported"),
+            Some("response_format"),
+            "unsupported_parameter",
+        ));
+    }
+    let request = parsed.to_cutout(pictures)?;
+    if parsed.stream.unwrap_or(false) {
+        shiso_runtime::image::preflight_cutout(state, &request, picture_field)?;
+        stream(
+            state,
+            Job::Cutout {
+                request,
+                picture_field,
+                events,
+            },
+        )
+        .await
+    } else {
+        Ok(buffered(
+            shiso_runtime::image::cutout(state, request, picture_field).await?,
+        ))
+    }
+}
+
 /// Says in the debug log what the request named that this server does not act
 /// on.
 fn note_ignored(state: &AppState, parsed: &ImageGenerationRequest) {
@@ -161,10 +216,19 @@ fn note_ignored(state: &AppState, parsed: &ImageGenerationRequest) {
     }
 }
 
-/// What a streamed request runs: a generation, or an edit with references.
+/// What a streamed request runs: a generation, an edit with references, or
+/// the background remover's cut-out.
 enum Job {
     Generate(Generate),
     Edit(Edit),
+    Cutout {
+        request: Cutout,
+        /// The route's spelling of the pictures, for a refusal to name.
+        picture_field: &'static str,
+        /// The route's stream event prefix: a cut-out streams the events of
+        /// the route it came in on.
+        events: &'static str,
+    },
 }
 
 impl Job {
@@ -173,6 +237,7 @@ impl Job {
         match self {
             Self::Generate(_) => "image_generation",
             Self::Edit(_) => "image_edit",
+            Self::Cutout { events, .. } => events,
         }
     }
 }
@@ -316,6 +381,11 @@ async fn run_stream(
             shiso_runtime::image::generate_stream(&state, request, sink).await
         }
         Job::Edit(request) => shiso_runtime::image::edit_stream(&state, request, sink).await,
+        Job::Cutout {
+            request,
+            picture_field,
+            ..
+        } => shiso_runtime::image::cutout_stream(&state, request, picture_field, sink).await,
     };
     match result {
         Ok(()) => {

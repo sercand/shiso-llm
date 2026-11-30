@@ -14,7 +14,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
-use shiso_ir::image::{Background, Generate, Quality};
+use shiso_ir::image::{Background, Cutout, Generate, Quality};
 
 use crate::error::AppError;
 
@@ -39,11 +39,15 @@ pub struct ContentPartImageUrl {
 /// `/v1/images/generations`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ImageGenerationRequest {
-    /// Text description of the desired image.
+    /// Text description of the desired image. Absent reads as empty: the
+    /// background remover ignores it, and a generation refuses a blank one
+    /// through the job's own validation.
+    #[serde(default)]
     pub prompt: String,
-    /// Requested model name. Accepted and answered by whichever generator is
-    /// loaded: a client that names the model it believes is behind this server
-    /// is not refused for being right about nothing.
+    /// Requested model name. The background remover's served name routes the
+    /// request to it; any other name is answered by whichever generator is
+    /// loaded: a client that names the model it believes is behind this
+    /// server is not refused for being right about nothing.
     #[serde(default)]
     pub model: Option<String>,
     /// Number of images to generate (1-10).
@@ -247,6 +251,22 @@ impl ImageGenerationRequest {
             refs.push(bytes);
         }
         Ok(refs)
+    }
+
+    /// The IR cut-out request over the decoded `pictures`: the fields a cut-out
+    /// can still get wrong, in the caller's words. The prompt and every
+    /// generation knob are dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`AppError::BadRequest`] for a `background` outside its values.
+    pub fn to_cutout(&self, pictures: Vec<Vec<u8>>) -> Result<Cutout, AppError> {
+        Ok(Cutout {
+            pictures,
+            n: self.n,
+            output_format: self.output_format.clone(),
+            background: self.background()?,
+        })
     }
 
     /// The IR request: the fields the core reads. `stream` picks which core

@@ -62,6 +62,20 @@ async fn answer(state: &Arc<AppState>, request: Request) -> Result<Response, App
             "invalid_request",
         ));
     };
+    // The background remover's name takes the pictures as a cut-out, before
+    // the edit's own rules: it needs no prompt and refuses its own way.
+    if shiso_runtime::image::route(state, edit.request.model.as_deref())
+        == shiso_runtime::image::ImageRoute::Cutout
+    {
+        return crate::openai::images::run_cutout(
+            state,
+            &edit.request,
+            edit.references,
+            "image",
+            "image_edit",
+        )
+        .await;
+    }
     shiso_runtime::image::validate_edit_shape(&edit.references, edit.request.n)?;
     crate::openai::images::run_edit(state, edit.request, edit.references).await
 }
