@@ -21,8 +21,9 @@ mod worker;
 pub mod size;
 
 pub use core::{
-    MAX_IMAGES_PER_REQUEST, MAX_STEPS_PER_IMAGE, edit, edit_stream, generate, generate_stream,
-    preflight, validate, validate_edit, validate_edit_shape,
+    ImageRoute, MAX_IMAGES_PER_REQUEST, MAX_STEPS_PER_IMAGE, cutout, cutout_stream, edit,
+    edit_stream, generate, generate_stream, preflight, preflight_cutout, route, validate,
+    validate_cutout, validate_edit, validate_edit_shape,
 };
 
 use std::future::Future;

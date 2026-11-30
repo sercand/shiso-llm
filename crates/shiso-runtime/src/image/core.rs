@@ -31,7 +31,9 @@
 //! A size of `auto` is an omitted size.
 
 use shiso_core::ids::Seed;
-use shiso_ir::image::{Background, Edit, Generate, Image, Images, ProducedBackground, Step, Usage};
+use shiso_ir::image::{
+    Background, Cutout, Edit, Generate, Image, Images, ProducedBackground, Step, Usage,
+};
 use shiso_vision::generator::{
     GeneratedImage, ImageGenerationJob, ImageOutputFormat, ImageStepEvent, InputReferenceImage,
 };
@@ -48,6 +50,170 @@ pub const MAX_IMAGES_PER_REQUEST: usize = 10;
 /// job at a time, so an unbounded count would let a single request hold the
 /// queue for as long as it liked.
 pub const MAX_STEPS_PER_IMAGE: u32 = 100;
+
+/// Which path a request takes, by the model it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageRoute {
+    /// The image model: a generation, or an edit with references.
+    Generate,
+    /// The background remover's cut-out of the one picture sent.
+    Cutout,
+}
+
+/// The path a request naming `model` takes: the cut-out when the loaded
+/// service serves its remover by exactly that name, the image model for
+/// every other name or none - a client that names the model it believes is
+/// behind this server is answered by whichever generator is loaded, as it
+/// always was.
+#[must_use]
+pub fn route(state: &AppState, model: Option<&str>) -> ImageRoute {
+    let served = state.image.as_ref().and_then(ImageService::cutout_model_id);
+    match (served, model) {
+        (Some(served), Some(named)) if served == named => ImageRoute::Cutout,
+        _ => ImageRoute::Generate,
+    }
+}
+
+/// The refusals a cut-out makes on its shape alone: exactly one picture
+/// (named by `picture_field`, the wire's own spelling), `n` of one, `png`
+/// output, a background that may be transparent, and a picture whose header
+/// reads and whose size is under the remover's cap.
+///
+/// # Errors
+///
+/// [`AppError::BadRequest`] naming the field at fault.
+pub fn validate_cutout(request: &Cutout, picture_field: &'static str) -> Result<(), AppError> {
+    let bad = |message: String, field: &str| {
+        AppError::bad_request(message, Some(field), "invalid_request")
+    };
+    let [picture] = request.pictures.as_slice() else {
+        return Err(bad(
+            format!(
+                "the background remover cuts out exactly one picture; {} were sent in '{picture_field}'",
+                request.pictures.len()
+            ),
+            picture_field,
+        ));
+    };
+    if let Some(n) = request.n
+        && n != 1
+    {
+        return Err(bad(
+            format!("n must be 1 for the background remover, got {n}"),
+            "n",
+        ));
+    }
+    if let Some(format) = request.output_format.as_deref()
+        && !format.eq_ignore_ascii_case("png")
+    {
+        return Err(bad(
+            format!(
+                "the background remover answers png only: '{format}' has no alpha channel to cut \
+                 out with"
+            ),
+            "output_format",
+        ));
+    }
+    if request.background == Background::Opaque {
+        return Err(bad(
+            "background: opaque asks the background remover for the background it removes; \
+             use 'transparent' or 'auto'"
+                .to_owned(),
+            "background",
+        ));
+    }
+    shiso_models::matted::cutout_dimensions(picture)
+        .map_err(|error| bad(format!("'{picture_field}': {error}"), picture_field))?;
+    Ok(())
+}
+
+/// Judges a cut-out exactly as [`cutout_stream`] would before it queues
+/// anything, without running it: for a caller that must know a streamed
+/// request will be accepted before it commits to anything.
+///
+/// # Errors
+///
+/// The refusals of [`validate_cutout`], [`AppError::NoImageModel`] when no
+/// image service is loaded, and a 500 when the loaded one serves no remover
+/// by name (check [`route`] first).
+pub fn preflight_cutout(
+    state: &AppState,
+    request: &Cutout,
+    picture_field: &'static str,
+) -> Result<(), AppError> {
+    cutout_service(state, request, picture_field).map(|_| ())
+}
+
+/// [`validate_cutout`], then the service that will run it.
+fn cutout_service<'a>(
+    state: &'a AppState,
+    request: &Cutout,
+    picture_field: &'static str,
+) -> Result<&'a ImageService, AppError> {
+    validate_cutout(request, picture_field)?;
+    state.image()
+}
+
+/// The request's one picture, once [`validate_cutout`] has passed it.
+fn the_picture(request: Cutout) -> Vec<u8> {
+    request.pictures.into_iter().next().unwrap_or_default()
+}
+
+/// The remover's cut-out of the request's one picture: a PNG at the
+/// picture's own size, with no tokens to account.
+///
+/// # Errors
+///
+/// The refusals of [`preflight_cutout`], [`AppError::Overloaded`] when the
+/// queue is full, and the remover's own failures.
+pub async fn cutout(
+    state: &AppState,
+    request: Cutout,
+    picture_field: &'static str,
+) -> Result<Images, AppError> {
+    let service = cutout_service(state, &request, picture_field)?;
+    let made = service.cutout(the_picture(request)).await?;
+    let image = image_of(&made);
+    Ok(Images {
+        created: crate::ids::unix_timestamp(),
+        background: image.background,
+        images: vec![image],
+        usage: Usage::default(),
+        output_format: "png".to_owned(),
+        quality: None,
+    })
+}
+
+/// [`cutout`], read as [`Step`]s: [`Step::Admitted`] once the job holds a
+/// queue slot, then one [`Step::Completed`]. A cut-out has no previews.
+///
+/// # Errors
+///
+/// The errors of [`cutout`].
+pub async fn cutout_stream(
+    state: &AppState,
+    request: Cutout,
+    picture_field: &'static str,
+    mut sink: impl FnMut(Step) -> bool + Send,
+) -> Result<(), AppError> {
+    let service = cutout_service(state, &request, picture_field)?;
+    let created = crate::ids::unix_timestamp();
+    // Admission first, as a generation's: a full queue is still a status
+    // code while nothing has gone out.
+    let running = service.admit_cutout(the_picture(request))?;
+    if !sink(Step::Admitted) {
+        return Ok(());
+    }
+    let made = running.await?;
+    sink(Step::Completed {
+        created,
+        image: image_of(&made),
+        usage: Usage::default(),
+        output_format: "png".to_owned(),
+        quality: None,
+    });
+    Ok(())
+}
 
 /// The refusals the IR alone can make: a picture count outside `1..=10`, a
 /// step count outside `1..=100`, a compression level outside `1..=100`. Zero
@@ -656,5 +822,233 @@ mod tests {
             matches!(none, crate::error::AppError::NoImageModel),
             "{none:?}"
         );
+    }
+
+    mod cutouts {
+        use std::sync::Arc;
+
+        use shiso_ir::image::{Background, Cutout, ProducedBackground, Step};
+        use shiso_vision::generator::{
+            GeneratedImage, ImageGenError, ImageGenerationJob, ImageGenerator, ImageLimits,
+            ImageStepEvent,
+        };
+
+        use super::super::{
+            ImageRoute, cutout, cutout_stream, preflight_cutout, route, validate_cutout,
+        };
+        use crate::error::AppError;
+        use crate::image::{CutoutDesc, ImageService, ImageServiceDesc};
+        use crate::state::AppState;
+
+        #[derive(Debug)]
+        struct NoGenerator;
+        impl ImageGenerator for NoGenerator {
+            fn model_id(&self) -> &'static str {
+                "painter"
+            }
+            fn limits(&self) -> ImageLimits {
+                ImageLimits {
+                    size_multiple: 16,
+                    min_side: 256,
+                    max_side: 2048,
+                    default_size: (1024, 1024),
+                    default_steps: 4,
+                    fixed_steps: None,
+                }
+            }
+            fn generate(
+                &self,
+                _job: &ImageGenerationJob,
+                _progress: Option<&dyn Fn(ImageStepEvent)>,
+            ) -> Result<GeneratedImage, ImageGenError> {
+                Err(ImageGenError::Backend("not in these tests".to_owned()))
+            }
+        }
+
+        /// Keeps the top half of the rows.
+        #[derive(Debug)]
+        struct TopHalf;
+        impl shiso_vision::matte::BackgroundRemover for TopHalf {
+            fn alpha(&self, rgb: &image::RgbImage) -> Result<Vec<u8>, String> {
+                let (w, h) = rgb.dimensions();
+                Ok((0..h)
+                    .flat_map(|y| (0..w).map(move |_| if y < h / 2 { 255 } else { 0 }))
+                    .collect())
+            }
+        }
+
+        fn state(served: bool) -> AppState {
+            let service = ImageService::start(ImageServiceDesc {
+                generator: Arc::new(NoGenerator),
+                model_id: "painter".to_owned(),
+                max_queue: 4,
+                profile: None,
+                cutout: served.then(|| CutoutDesc {
+                    remover: Arc::new(TopHalf),
+                    model_id: "remover".to_owned(),
+                }),
+            })
+            .expect("starts");
+            AppState::without_language_model().with_image(service)
+        }
+
+        fn png(width: u32, height: u32) -> Vec<u8> {
+            let mut out = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                width,
+                height,
+                image::Rgb([9, 99, 199]),
+            ))
+            .write_to(&mut out, image::ImageFormat::Png)
+            .expect("encode");
+            out.into_inner()
+        }
+
+        fn request(pictures: Vec<Vec<u8>>) -> Cutout {
+            Cutout {
+                pictures,
+                n: None,
+                output_format: None,
+                background: Background::Auto,
+            }
+        }
+
+        fn field_of(error: &AppError) -> Option<String> {
+            match error {
+                AppError::BadRequest { param, .. } => param.clone(),
+                _ => None,
+            }
+        }
+
+        #[test]
+        fn a_cutout_name_with_no_cutout_served_goes_to_the_generator() {
+            assert_eq!(route(&state(false), Some("remover")), ImageRoute::Generate);
+            assert_eq!(
+                route(&AppState::without_language_model(), Some("remover")),
+                ImageRoute::Generate
+            );
+        }
+
+        #[test]
+        fn the_cutout_name_routes_to_the_cutout() {
+            assert_eq!(route(&state(true), Some("remover")), ImageRoute::Cutout);
+        }
+
+        #[test]
+        fn any_other_name_routes_to_the_generator() {
+            let state = state(true);
+            for name in [None, Some("painter"), Some("gpt-image-1"), Some("Remover")] {
+                assert_eq!(route(&state, name), ImageRoute::Generate, "{name:?}");
+            }
+        }
+
+        #[test]
+        fn validate_cutout_refuses_each_case_in_the_table() {
+            let one = || request(vec![png(8, 8)]);
+            validate_cutout(&one(), "input_references").expect("one png picture");
+            let none = validate_cutout(&request(Vec::new()), "image").expect_err("none");
+            assert_eq!(field_of(&none).as_deref(), Some("image"), "{none:?}");
+            let two = validate_cutout(&request(vec![png(8, 8), png(8, 8)]), "input_references")
+                .expect_err("two");
+            assert_eq!(
+                field_of(&two).as_deref(),
+                Some("input_references"),
+                "{two:?}"
+            );
+            let n = validate_cutout(
+                &Cutout {
+                    n: Some(2),
+                    ..one()
+                },
+                "image",
+            )
+            .expect_err("n");
+            assert_eq!(field_of(&n).as_deref(), Some("n"), "{n:?}");
+            let jpeg = validate_cutout(
+                &Cutout {
+                    output_format: Some("jpeg".to_owned()),
+                    ..one()
+                },
+                "image",
+            )
+            .expect_err("jpeg");
+            assert_eq!(
+                field_of(&jpeg).as_deref(),
+                Some("output_format"),
+                "{jpeg:?}"
+            );
+            assert!(jpeg.to_string().contains("png only"), "{jpeg}");
+            validate_cutout(
+                &Cutout {
+                    output_format: Some("PNG".to_owned()),
+                    background: Background::Transparent,
+                    n: Some(1),
+                    ..one()
+                },
+                "image",
+            )
+            .expect("png, transparent, one");
+            let opaque = validate_cutout(
+                &Cutout {
+                    background: Background::Opaque,
+                    ..one()
+                },
+                "image",
+            )
+            .expect_err("opaque");
+            assert_eq!(
+                field_of(&opaque).as_deref(),
+                Some("background"),
+                "{opaque:?}"
+            );
+            let garbage =
+                validate_cutout(&request(vec![b"nope".to_vec()]), "image").expect_err("garbage");
+            assert_eq!(field_of(&garbage).as_deref(), Some("image"), "{garbage:?}");
+        }
+
+        #[test]
+        fn preflight_refuses_a_cutout_on_a_server_without_one() {
+            let one = request(vec![png(8, 8)]);
+            preflight_cutout(&state(true), &one, "image").expect("served");
+            let none = preflight_cutout(&AppState::without_language_model(), &one, "image")
+                .expect_err("no image service");
+            assert!(matches!(none, AppError::NoImageModel), "{none:?}");
+            let bad = preflight_cutout(&state(true), &request(Vec::new()), "image")
+                .expect_err("no picture");
+            assert!(matches!(bad, AppError::BadRequest { .. }), "{bad:?}");
+        }
+
+        #[tokio::test]
+        async fn a_cutout_answers_one_png_at_the_input_size_with_zero_usage() {
+            let images = cutout(&state(true), request(vec![png(30, 20)]), "image")
+                .await
+                .expect("cuts out");
+            assert_eq!(images.images.len(), 1);
+            let picture = &images.images[0];
+            assert_eq!((picture.width, picture.height), (30, 20));
+            assert_eq!(picture.media_type, "image/png");
+            assert_eq!(images.output_format, "png");
+            assert_eq!(images.background, ProducedBackground::Transparent);
+            assert_eq!(images.usage.total_tokens(), 0);
+            assert_eq!(images.quality, None);
+        }
+
+        #[tokio::test]
+        async fn a_streamed_cutout_is_admitted_then_completed_with_no_partials() {
+            let mut steps = Vec::new();
+            cutout_stream(&state(true), request(vec![png(16, 16)]), "image", |step| {
+                steps.push(step);
+                true
+            })
+            .await
+            .expect("streams");
+            assert_eq!(steps.len(), 2, "{steps:?}");
+            assert!(matches!(steps[0], Step::Admitted), "{:?}", steps[0]);
+            let Step::Completed { image, usage, .. } = &steps[1] else {
+                panic!("{:?}", steps[1]);
+            };
+            assert_eq!((image.width, image.height), (16, 16));
+            assert_eq!(usage.total_tokens(), 0);
+        }
     }
 }

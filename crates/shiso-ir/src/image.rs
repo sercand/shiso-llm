@@ -2,10 +2,11 @@
 //! in, encoded pictures out.
 //!
 //! These types are what `/v1/images/generations` and `/v1/images/edits` hand
-//! to, and read back from, the typed cores in `shiso-runtime`. Like the rest
-//! of this crate they carry no serde derives: each wire format parses its own
-//! body into a [`Generate`] or an [`Edit`] and spells [`Images`] and [`Step`]
-//! out in its own shape.
+//! to, and read back from, the typed cores in `shiso-runtime`; a [`Cutout`]
+//! is what either hands over when the request names the background remover.
+//! Like the rest of this crate they carry no serde derives: each wire format
+//! parses its own body into a [`Generate`], an [`Edit`] or a [`Cutout`] and
+//! spells [`Images`] and [`Step`] out in its own shape.
 //!
 //! # Wire spellings stay strings
 //!
@@ -103,6 +104,26 @@ pub struct Edit {
     /// The reference pictures' encoded bytes, in the order the caller sent
     /// them. At least one.
     pub references: Vec<Vec<u8>>,
+}
+
+/// A cut-out request: the background remover over one picture the caller
+/// uploaded, its prompt and generation knobs ignored.
+///
+/// The fields a cut-out can still get wrong are kept in the caller's words, so
+/// the core refuses them by name: the remover answers one PNG, with real
+/// transparency, of exactly one picture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cutout {
+    /// The encoded pictures the caller sent, in order. Exactly one is
+    /// served.
+    pub pictures: Vec<Vec<u8>>,
+    /// How many answers were asked for; `None` is one, and only one is
+    /// served.
+    pub n: Option<usize>,
+    /// The encoding asked for; `None` and `png` are served.
+    pub output_format: Option<String>,
+    /// The background asked for; [`Background::Opaque`] is refused.
+    pub background: Background,
 }
 
 /// Token accounting across the pictures of one request, by class: the
