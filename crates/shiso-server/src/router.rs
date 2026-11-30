@@ -117,7 +117,15 @@ fn api_routes(upload_limit: usize, image_upload_limit: usize) -> Router<Arc<AppS
             "/v1/responses/{id}",
             get(crate::openai::responses::get_stored_response),
         )
+        .route(
+            "/v1/responses/input_tokens",
+            post(crate::openai::input_tokens::input_tokens),
+        )
         .route("/v1/messages", post(crate::anthropic::messages::messages))
+        .route(
+            "/v1/messages/count_tokens",
+            post(crate::anthropic::count_tokens::count_tokens),
+        )
         .route(
             "/v1/decisions",
             post(crate::decision::decisions::decisions_endpoint),

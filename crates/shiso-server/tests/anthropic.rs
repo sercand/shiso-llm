@@ -496,3 +496,52 @@ async fn an_unknown_tier_in_the_header_is_refused() {
     let (status, body) = call(&state, post_tier(&wire_body(&json!({})), "premium")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
+
+/// One POST to the count route.
+fn post_count(body: &Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/messages/count_tokens")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("a POST request builds")
+}
+
+/// The count is the prompt a message request renders, without the cap this
+/// format leaves off a count, and a prompt past the context is counted
+/// rather than refused: a caller asks in order to trim it.
+#[tokio::test]
+async fn a_count_is_the_prompt_a_message_would_be_charged_for() {
+    let state = state(vec![10, 11]);
+    let (status, answered) = call(&state, post(&wire_body(&json!({})))).await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+
+    let mut count = wire_body(&json!({}));
+    if let Some(fields) = count.as_object_mut() {
+        fields.remove("max_tokens");
+        fields.remove("temperature");
+    }
+    let (status, counted) = call(&state, post_count(&count)).await;
+    assert_eq!(status, StatusCode::OK, "{counted}");
+    assert_eq!(
+        counted["input_tokens"], answered["usage"]["input_tokens"],
+        "{counted}"
+    );
+    assert_eq!(counted["max_input_tokens"], CTX);
+
+    let small = state_with_ctx(vec![10], 8);
+    let long = (1..40)
+        .map(|id| format!("w{id}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (status, counted) = call(
+        &small,
+        post_count(&json!({"messages": [{"role": "user", "content": long}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{counted}");
+    assert!(
+        counted["input_tokens"].as_u64().is_some_and(|n| n > 8),
+        "{counted}"
+    );
+}

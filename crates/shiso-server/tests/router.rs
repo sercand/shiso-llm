@@ -273,11 +273,10 @@ async fn the_messages_route_answers_in_its_own_surfaces_error_shape() {
     );
 }
 
-/// A count of the prompt a request would run has no route here, and the point
-/// of this row is that it is genuinely absent rather than stubbed: a 501 would
-/// be a promise, and a 404 is the truth about what this server serves.
+/// The token counting route is served, and refuses a count of nothing in the
+/// messages route's error shape: its client is that route's client.
 #[tokio::test]
-async fn the_token_counting_route_is_absent_rather_than_stubbed() {
+async fn the_token_counting_route_refuses_in_the_messages_shape() {
     let request = Request::builder()
         .method("POST")
         .uri("/v1/messages/count_tokens")
@@ -285,12 +284,9 @@ async fn the_token_counting_route_is_absent_rather_than_stubbed() {
         .body(Body::from("{}"))
         .expect("a POST request builds");
     let (status, body) = call(state(), request).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(
-        body["type"], "error",
-        "a path under the messages route answers that route's client: {body}"
-    );
-    assert_eq!(body["error"]["type"], "not_found_error");
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["type"], "error", "{body}");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
 }
 
 /// An unknown path answers with a JSON body, not with axum's empty one: a

@@ -703,9 +703,11 @@ fn deadline_ms(headers: &HeaderMap, qos: &RouteQos) -> Option<i64> {
 /// `Dialect::for_path`): `/v1/messages` is Anthropic wire format,
 /// `/v1/chat/completions`, `/v1/responses`, `/v1/embeddings`,
 /// `/v1/audio/transcriptions`, `/v1/decisions`, `/v1/systemone`,
-/// `/v1/images/generations` and `/v1/3d/generations` are OpenAI.
+/// `/v1/images/generations` and `/v1/3d/generations` are OpenAI; of the two
+/// token counts, `/v1/messages/count_tokens` is Anthropic and
+/// `/v1/responses/input_tokens` OpenAI.
 fn required_kind(path: &str) -> BackendKind {
-    if path.ends_with("/v1/messages") {
+    if path.ends_with("/v1/messages") || path.ends_with("/v1/messages/count_tokens") {
         BackendKind::Anthropic
     } else {
         BackendKind::Openai
@@ -720,6 +722,8 @@ fn canonical_path(path: &str) -> &str {
         "/chat/completions" => "/v1/chat/completions",
         "/responses" => "/v1/responses",
         "/v1/v1/responses" => "/v1/responses",
+        "/responses/input_tokens" | "/v1/v1/responses/input_tokens" => "/v1/responses/input_tokens",
+        "/messages/count_tokens" | "/v1/v1/messages/count_tokens" => "/v1/messages/count_tokens",
         "/embeddings" => "/v1/embeddings",
         "/audio/transcriptions" => "/v1/audio/transcriptions",
         "/messages" => "/v1/messages",
@@ -999,6 +1003,8 @@ fn token_limit_field(
         // A splat's cost is its step count and Gaussian count, neither of
         // which is a token budget the backend can clamp.
         Dialect::Splat => None,
+        // A count generates nothing.
+        Dialect::TokenCount => None,
     }
 }
 
@@ -1383,6 +1389,30 @@ mod tests {
         assert_eq!(canonical_path("/images/edits"), "/v1/images/edits");
         assert_eq!(required_kind("/v1/images"), BackendKind::Openai);
         assert_eq!(required_kind("/v1/images/generations"), BackendKind::Openai);
+    }
+
+    #[test]
+    fn token_counts_route_by_their_own_dialect_and_kind() {
+        for p in [
+            "/responses/input_tokens",
+            "/v1/v1/responses/input_tokens",
+            "/v1/responses/input_tokens",
+        ] {
+            assert_eq!(canonical_path(p), "/v1/responses/input_tokens");
+        }
+        for p in [
+            "/messages/count_tokens",
+            "/v1/v1/messages/count_tokens",
+            "/v1/messages/count_tokens",
+        ] {
+            assert_eq!(canonical_path(p), "/v1/messages/count_tokens");
+        }
+        let openai = "/v1/responses/input_tokens";
+        let anthropic = "/v1/messages/count_tokens";
+        assert_eq!(Dialect::for_path(openai), Dialect::TokenCount);
+        assert_eq!(Dialect::for_path(anthropic), Dialect::TokenCount);
+        assert_eq!(required_kind(openai), BackendKind::Openai);
+        assert_eq!(required_kind(anthropic), BackendKind::Anthropic);
     }
 
     #[test]

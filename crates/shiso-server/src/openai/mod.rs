@@ -29,6 +29,7 @@ pub mod image_edits;
 pub mod image_edits_wire;
 pub mod images;
 pub mod images_wire;
+pub mod input_tokens;
 pub mod responses;
 pub mod responses_encode;
 pub mod responses_sse;

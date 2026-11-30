@@ -243,6 +243,27 @@ pub async fn start(
     queue(state, request, prompt.tokens, media, text, field).await
 }
 
+/// The tokens `request`'s prompt renders to, without queueing anything.
+///
+/// The same render [`start`] submits, so the count is the `prompt_tokens`
+/// a generation over the same request would report. A prompt longer than
+/// the context is counted, not refused: the count routes exist for the
+/// caller deciding whether to trim it.
+///
+/// # Errors
+///
+/// [`AppError::NotReady`] when no language model or prompt renderer is
+/// loaded, and whatever the renderer reports for a conversation this server
+/// will not render.
+pub fn count_prompt(state: &AppState, request: &Request) -> Result<u64, AppError> {
+    state.engine()?;
+    let renderer = state.renderer.as_ref().ok_or(AppError::NotReady {
+        what: "a prompt renderer",
+    })?;
+    let prompt = renderer.render(request)?;
+    Ok(u64::try_from(prompt.tokens.len()).unwrap_or(u64::MAX))
+}
+
 /// Queues a generation over a prompt that is already tokenized.
 ///
 /// The legacy completions surface reaches the engine this way: its prompt is

@@ -133,7 +133,7 @@ fn store_hook(
 
 /// The transcript `previous_response_id` names, or the refusal for one the store
 /// does not know.
-fn resolve_prior(
+pub(crate) fn resolve_prior(
     state: &AppState,
     previous: Option<&str>,
 ) -> Result<Vec<shiso_ir::Message>, AppError> {

@@ -181,6 +181,8 @@ impl EmbeddingGemma2 {
             dim: config.out_dim,
             truncations: TRUNCATIONS.to_vec(),
             max_tokens: MAX_TOKENS,
+            // `layout` opens every input with BOS and closes it with EOS.
+            framing: 2,
             prompts,
         };
         tracing::info!(
