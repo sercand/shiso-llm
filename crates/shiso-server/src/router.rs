@@ -144,11 +144,20 @@ fn api_routes(upload_limit: usize, image_upload_limit: usize) -> Router<Arc<AppS
             post(crate::openai::transcription::transcriptions)
                 .layer(DefaultBodyLimit::max(upload_limit)),
         )
-        .route("/images", post(crate::openai::images::generate_images))
-        .route("/v1/images", post(crate::openai::images::generate_images))
+        .route(
+            "/images",
+            post(crate::openai::images::generate_images)
+                .layer(DefaultBodyLimit::max(image_upload_limit)),
+        )
+        .route(
+            "/v1/images",
+            post(crate::openai::images::generate_images)
+                .layer(DefaultBodyLimit::max(image_upload_limit)),
+        )
         .route(
             "/v1/images/generations",
-            post(crate::openai::images::generate_images),
+            post(crate::openai::images::generate_images)
+                .layer(DefaultBodyLimit::max(image_upload_limit)),
         )
         .route(
             "/images/edits",

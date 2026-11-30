@@ -1031,6 +1031,7 @@ mod tests {
                     weight: 1,
                     pricing: None,
                     fallback_only: false,
+                    convert_to_openai_image_api: false,
                 }],
             })
             .collect();
@@ -1067,6 +1068,7 @@ mod tests {
                     weight: 1,
                     pricing: None,
                     fallback_only: false,
+                    convert_to_openai_image_api: false,
                 }],
             })
             .collect();

@@ -11,10 +11,29 @@
 //! carry a long tail of provider-specific extras, and refusing one would make
 //! this server answer a working request with a parse error.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
 use shiso_ir::image::{Background, Generate, Quality};
 
 use crate::error::AppError;
+
+/// One image-url content part in `OpenRouter`'s `input_references` array.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ContentPartImage {
+    /// Content part discriminator (expected `"image_url"`).
+    #[serde(default)]
+    pub r#type: Option<String>,
+    /// Nested image URL object.
+    pub image_url: ContentPartImageUrl,
+}
+
+/// Nested `image_url` object inside [`ContentPartImage`].
+#[derive(Debug, Clone, Deserialize)]
+pub struct ContentPartImageUrl {
+    /// Base64 `data:` URL carrying the reference image bytes.
+    pub url: String,
+}
 
 /// Request payload matching `OpenRouter`'s `/images` and `OpenAI`'s
 /// `/v1/images/generations`.
@@ -34,9 +53,18 @@ pub struct ImageGenerationRequest {
     /// or a named resolution ("2K"). `"auto"` asks for the server default.
     #[serde(default)]
     pub size: Option<String>,
+    /// Normalized resolution tier (`"512"`, `"1K"`, `"2K"`, ...), as
+    /// `OpenRouter`'s `/images` spells it. Used as `size` when `size` is
+    /// absent.
+    #[serde(default)]
+    pub resolution: Option<String>,
     /// Aspect ratio, e.g. "1:1", "16:9", "9:16".
     #[serde(default)]
     pub aspect_ratio: Option<String>,
+    /// Reference images for image-to-image editing, as `OpenRouter`'s
+    /// `/images` spells them (`[{"type": "image_url", "image_url": {"url": "data:...;base64,..."}}]`).
+    #[serde(default)]
+    pub input_references: Vec<ContentPartImage>,
     /// Rendering quality: `low`, `medium`, `high`, `xhigh`, `max`, `auto`,
     /// or the older `standard` and `hd`. Validated and echoed in the answer;
     /// it changes nothing, because the models served here run one schedule.
@@ -175,6 +203,52 @@ impl ImageGenerationRequest {
             .transpose()
     }
 
+    /// Decodes `input_references` base64 `data:` URLs into raw image bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`AppError::BadRequest`] when a reference entry has an unsupported
+    /// `type`, a non-data URL, or invalid base64.
+    pub fn decode_input_references(&self) -> Result<Vec<Vec<u8>>, AppError> {
+        let mut refs = Vec::with_capacity(self.input_references.len());
+        for (index, part) in self.input_references.iter().enumerate() {
+            if let Some(kind) = part.r#type.as_deref()
+                && kind != "image_url"
+            {
+                return Err(AppError::bad_request(
+                    format!("input_references[{index}].type must be 'image_url', got '{kind}'"),
+                    Some("input_references"),
+                    "invalid_request",
+                ));
+            }
+            let payload = part
+                .image_url
+                .url
+                .strip_prefix("data:")
+                .and_then(|rest| rest.split_once(','))
+                .filter(|(head, _)| head.ends_with(";base64"))
+                .map(|(_, payload)| payload)
+                .ok_or_else(|| {
+                    AppError::bad_request(
+                        format!(
+                            "input_references[{index}].image_url.url must be a base64 data: URL; this server fetches no remote pictures"
+                        ),
+                        Some("input_references"),
+                        "invalid_request",
+                    )
+                })?;
+            let bytes = BASE64_STANDARD.decode(payload.trim()).map_err(|error| {
+                AppError::bad_request(
+                    format!("input_references[{index}].image_url.url is not valid base64: {error}"),
+                    Some("input_references"),
+                    "invalid_request",
+                )
+            })?;
+            refs.push(bytes);
+        }
+        Ok(refs)
+    }
+
     /// The IR request: the fields the core reads. `stream` picks which core
     /// answers it; `model`, `moderation`, `user` and `session_id` are
     /// accepted and unused, for the reasons spelled out on the fields.
@@ -187,7 +261,7 @@ impl ImageGenerationRequest {
         Ok(Generate {
             prompt: self.prompt.clone(),
             n: self.n,
-            size: self.size.clone(),
+            size: self.size.clone().or_else(|| self.resolution.clone()),
             aspect_ratio: self.aspect_ratio.clone(),
             steps: self.steps,
             seed: self.seed,

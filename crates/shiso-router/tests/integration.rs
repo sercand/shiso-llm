@@ -129,6 +129,8 @@ struct TestTargetSeed {
     pricing: Option<shiso_router::catalog::PricingCfg>,
     #[serde(default)]
     fallback_only: bool,
+    #[serde(default)]
+    convert_to_openai_image_api: bool,
 }
 
 fn default_weight() -> u32 {
@@ -188,6 +190,7 @@ fn seed_test_db(db: &Db, config_body: &str) {
                     weight: t.weight,
                     pricing: t.pricing,
                     fallback_only: t.fallback_only,
+                    convert_to_openai_image_api: t.convert_to_openai_image_api,
                 })
                 .collect(),
         };
@@ -1136,6 +1139,18 @@ async fn images_are_routed_renamed_and_logged() {
     );
     let mock = MockServer::start().await;
     Mock::given(method("POST"))
+        .and(path("/v1/images"))
+        .and(header("authorization", "Bearer k"))
+        .and(body_json_string(
+            r#"{"model":"flux2-klein","prompt":"a fox","steps":4}"#,
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(upstream_body.clone().into_bytes(), "application/json"),
+        )
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
         .and(path("/v1/images/generations"))
         .and(header("authorization", "Bearer k"))
         .and(body_json_string(
@@ -1155,12 +1170,12 @@ async fn images_are_routed_renamed_and_logged() {
     let (token, _) = router.create_token().await;
 
     let spellings = [
-        "/v1/images/generations",
-        "/v1/images",
-        "/images",
-        "/images/generations",
+        ("/v1/images", "/v1/images"),
+        ("/images", "/v1/images"),
+        ("/v1/images/generations", "/v1/images/generations"),
+        ("/images/generations", "/v1/images/generations"),
     ];
-    for p in spellings {
+    for (p, _) in spellings {
         let resp = router
             .client
             .post(router.url(p))
@@ -1178,7 +1193,11 @@ async fn images_are_routed_renamed_and_logged() {
     for row in &rows {
         assert_eq!(row["model"], "image-model");
         assert_eq!(row["upstream_model"], "flux2-klein");
-        assert_eq!(row["path"], "/v1/images/generations");
+        assert!(
+            row["path"] == "/v1/images" || row["path"] == "/v1/images/generations",
+            "unexpected path: {}",
+            row["path"]
+        );
         assert_eq!(row["status"], 200);
         assert_eq!(row["prompt_tokens"], 9);
         assert_eq!(row["total_tokens"], 9);

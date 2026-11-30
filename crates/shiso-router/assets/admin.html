@@ -2004,8 +2004,11 @@ function targetChip(t) {
   const role = t.fallback_only
     ? '<span class="text-warn"> fallback</span>'
     : `<span class="text-ink-2"> ×${t.weight}</span>`;
+  const imgConv = t.convert_to_openai_image_api
+    ? ' <span class="text-[11px] text-soft-ink" title="Converts OpenRouter /v1/images to OpenAI /v1/images/generations or /v1/images/edits">openai-img</span>'
+    : "";
   return `<span class="s-pill mr-1 mb-1 inline-block">
-    ${esc(t.backend)}${rename}${urlTag}${role}</span>`;
+    ${esc(t.backend)}${rename}${urlTag}${role}${imgConv}</span>`;
 }
 
 /// Inline deadline note shown under targets only when QoS is configured.
@@ -2224,6 +2227,9 @@ function targetRowHtml(t = {}, showImage = false) {
     <label class="mt-2 flex items-center gap-2 text-xs text-ink-2">
       <input type="checkbox" name="t_fallback_only" class="accent-warn" ${t.fallback_only ? "checked" : ""}>
       Fallback only — skipped by normal routing, used when a request would miss its deadline</label>
+    <label class="target-field-image mt-2 flex items-center gap-2 text-xs text-ink-2"${showImage || t.convert_to_openai_image_api ? "" : " hidden"}>
+      <input type="checkbox" name="t_convert_to_openai_image_api" class="accent-warn" ${t.convert_to_openai_image_api ? "checked" : ""}>
+      Convert to OpenAI image API — translates OpenRouter <code>/v1/images</code> to OpenAI <code>/v1/images/generations</code> or <code>/v1/images/edits</code></label>
     <details class="mt-2" ${t.pricing ? "open" : ""}>
       <summary class="cursor-pointer text-xs text-ink-2">Pricing override</summary>
       <div class="mt-2">${priceFields("t_", t.pricing, showImage)}</div>
@@ -2235,6 +2241,10 @@ function syncImagePricingVisibility(form) {
   const showImage = isImageModelType(form.model_type.value);
   for (const el of $$(".price-field-image", form)) {
     el.hidden = !showImage;
+  }
+  for (const el of $$(".target-field-image", form)) {
+    const cb = $('input[type=checkbox]', el);
+    el.hidden = !showImage && !(cb && cb.checked);
   }
 }
 
@@ -2332,6 +2342,7 @@ function openModelForm(name) {
         weight: Number($('[name=t_weight]', row).value || 1),
         pricing: readPricing(row, "t_", `target ${i + 1}`, includeImage),
         fallback_only: $('[name=t_fallback_only]', row).checked,
+        convert_to_openai_image_api: $('[name=t_convert_to_openai_image_api]', row).checked,
       }));
       if (targets.every(t => t.fallback_only)) {
         throw new Error("at least one target must not be fallback-only");

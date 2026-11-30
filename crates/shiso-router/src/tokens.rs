@@ -46,8 +46,9 @@ pub fn synthetic_key_name(token_id: &str) -> Option<&'static str> {
 /// version 10 added `request_logs.image_count`, the pictures an image
 /// response carried, which a per-image price bills; version 11 added model
 /// organization metadata (`models.model_type`, `models.tags`) and per-target
-/// full URL overrides (`model_targets.url`).
-const SCHEMA_VERSION: i64 = 11;
+/// full URL overrides (`model_targets.url`); version 12 added per-target
+/// OpenAI image API conversion (`model_targets.convert_to_openai_image_api`).
+const SCHEMA_VERSION: i64 = 12;
 
 /// A client API key as stored — everything except the secret, which exists
 /// only as a SHA-256 hash. Records are immutable snapshots: admin updates
@@ -492,15 +493,16 @@ fn migrate(conn: &Connection) -> Result<()> {
             on_shed_without_fallback   TEXT NOT NULL DEFAULT 'wait'
         );
         CREATE TABLE IF NOT EXISTS model_targets (
-            id            INTEGER PRIMARY KEY AUTOINCREMENT,
-            model         TEXT NOT NULL,
-            position      INTEGER NOT NULL,
-            backend       TEXT NOT NULL,
-            rename        TEXT,
-            url           TEXT,
-            weight        INTEGER NOT NULL DEFAULT 1,
-            pricing       TEXT,
-            fallback_only INTEGER NOT NULL DEFAULT 0
+            id                        INTEGER PRIMARY KEY AUTOINCREMENT,
+            model                     TEXT NOT NULL,
+            position                  INTEGER NOT NULL,
+            backend                   TEXT NOT NULL,
+            rename                    TEXT,
+            url                       TEXT,
+            weight                    INTEGER NOT NULL DEFAULT 1,
+            pricing                   TEXT,
+            fallback_only             INTEGER NOT NULL DEFAULT 0,
+            convert_to_openai_image_api INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_targets_model   ON model_targets(model, position);
         CREATE INDEX IF NOT EXISTS idx_targets_backend ON model_targets(backend);",
@@ -583,6 +585,10 @@ fn migrate(conn: &Connection) -> Result<()> {
             "ALTER TABLE model_targets ADD COLUMN fallback_only INTEGER NOT NULL DEFAULT 0",
         ),
         ("url", "ALTER TABLE model_targets ADD COLUMN url TEXT"),
+        (
+            "convert_to_openai_image_api",
+            "ALTER TABLE model_targets ADD COLUMN convert_to_openai_image_api INTEGER NOT NULL DEFAULT 0",
+        ),
     ] {
         if !target_cols.contains(col) {
             conn.execute(ddl, [])?;

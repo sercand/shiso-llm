@@ -92,6 +92,11 @@ async fn answer(state: &Arc<AppState>, body: &Bytes) -> Result<Response, AppErro
     // core judges the size and the output format in the same position for the
     // same reason, so the 503 is reserved for a well-formed request this
     // server could have run.
+    if !parsed.input_references.is_empty() {
+        let references = parsed.decode_input_references()?;
+        shiso_runtime::image::validate_edit_shape(&references, parsed.n)?;
+        return run_edit(state, parsed, references).await;
+    }
     parsed.validate()?;
     let ir = parsed.to_ir()?;
     if parsed.stream.unwrap_or(false) {
