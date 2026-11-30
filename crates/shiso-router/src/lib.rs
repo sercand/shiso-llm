@@ -36,6 +36,8 @@ pub(crate) mod models_endpoint;
 pub(crate) mod multipart;
 /// Request proxy handler and upstream dispatch.
 pub(crate) mod proxy;
+/// fal.ai image request and response conversion.
+pub(crate) mod fal;
 /// Fair queuing and gang scheduling.
 pub(crate) mod sched;
 /// Shared application state.

@@ -947,7 +947,7 @@ fn convert_openrouter_image_to_openai(
     ))
 }
 
-fn extract_content_part_image_url(value: &serde_json::Value) -> Option<String> {
+pub(crate) fn extract_content_part_image_url(value: &serde_json::Value) -> Option<String> {
     let obj = value.as_object()?;
     if let Some(url) = obj
         .get("image_url")

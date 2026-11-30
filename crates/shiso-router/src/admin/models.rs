@@ -138,6 +138,10 @@ fn normalize_targets(targets: Vec<TargetDef>) -> Vec<TargetDef> {
                 .url
                 .map(|u| u.trim().to_string())
                 .filter(|u| !u.is_empty());
+            t.edit_url = t
+                .edit_url
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty());
             t
         })
         .collect()
