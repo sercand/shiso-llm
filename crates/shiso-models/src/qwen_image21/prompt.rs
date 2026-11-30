@@ -57,7 +57,7 @@ pub(crate) const DROP_IDX: usize = 14;
 
 /// The most kept prompt tokens (everything after the system turn) the
 /// transformer is given.
-pub(crate) const MAX_PROMPT_TOKENS: usize = 512;
+pub(crate) const MAX_PROMPT_TOKENS: usize = 2048;
 
 /// The control token standing for one image slot.
 const IMAGE_PAD: &str = "<|image_pad|>";

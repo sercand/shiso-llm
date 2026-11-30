@@ -125,13 +125,18 @@ fn whitespace_only_prompts_are_sent_as_one_space() {
 #[test]
 fn an_over_long_prompt_is_refused_with_its_count() {
     let Some(prompt) = prompt() else { return };
-    // " cat" is one token, so 600 of them plus the eight template tokens
-    // kept around the user text is well over the cap.
-    let long = "cat".to_string() + &" cat".repeat(599);
+    // " cat" is one token, so MAX_PROMPT_TOKENS of them plus the eight template
+    // tokens kept around the user text is over the cap by eight.
+    let words = MAX_PROMPT_TOKENS;
+    let long = "cat".to_string() + &" cat".repeat(words - 1);
     match prompt.tokenize(&long) {
         Err(ImageGenError::PromptTooLong { tokens, max }) => {
             assert_eq!(max as usize, MAX_PROMPT_TOKENS);
-            assert_eq!(tokens, 600 + 8, "the count names the kept tokens");
+            assert_eq!(
+                tokens as usize,
+                words + 8,
+                "the count names the kept tokens"
+            );
         }
         other => panic!("expected PromptTooLong, got {other:?}"),
     }
