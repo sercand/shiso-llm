@@ -146,6 +146,7 @@ impl Routing {
                 max_wait_ms: m.qos_max_wait_ms,
                 background_max_wait_ms: m.qos_background_max_wait_ms,
                 on_shed_without_fallback: m.on_shed_without_fallback,
+                upstream_timeout_ms: m.upstream_timeout_ms,
             };
             let route = Arc::new(ModelRoute::new(m.name.clone(), m.private, targets, qos));
             for name in m.call_names() {
@@ -337,6 +338,7 @@ mod tests {
             pricing: None,
             qos_max_wait_ms: None,
             qos_background_max_wait_ms: None,
+            upstream_timeout_ms: None,
             on_shed_without_fallback: Default::default(),
             targets: vec![TargetDef {
                 backend: "b".into(),

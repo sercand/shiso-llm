@@ -107,6 +107,8 @@ struct TestModelSeed {
     #[serde(default)]
     on_shed_without_fallback: shiso_router::catalog::OnShedWithoutFallback,
     #[serde(default)]
+    upstream_timeout_ms: Option<i64>,
+    #[serde(default)]
     targets: Vec<TestTargetSeed>,
 }
 
@@ -182,6 +184,7 @@ fn seed_test_db(db: &Db, config_body: &str) {
             qos_max_wait_ms: m.qos.as_ref().and_then(|q| q.max_wait_ms),
             qos_background_max_wait_ms: m.qos.as_ref().and_then(|q| q.background_max_wait_ms),
             on_shed_without_fallback: m.on_shed_without_fallback,
+            upstream_timeout_ms: m.upstream_timeout_ms,
             targets: m
                 .targets
                 .into_iter()
@@ -964,6 +967,92 @@ async fn returns_502_when_backend_unreachable() {
     assert_eq!(resp.status(), 502);
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["error"]["type"], "api_error");
+}
+
+const STREAM_BODY: &str =
+    r#"{"model":"gpt-test","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+
+#[tokio::test]
+async fn a_stream_with_no_response_head_is_abandoned_at_the_upstream_timeout() {
+    // The provider accepts the connection and then says nothing: without a
+    // per-model timeout the only bound is the client's inter-read timeout,
+    // which is minutes.
+    let stalled = slow_backend(3_000).await;
+    let router = TestRouter::start(
+        &(backend_toml("stalled", &stalled.uri(), "k")
+            + "[[models]]\nname = \"gpt-test\"\nupstream_timeout_ms = 100\n\
+               [[models.targets]]\nbackend = \"stalled\"\n"),
+    )
+    .await;
+    let (token, _) = router.create_token().await;
+
+    let started = std::time::Instant::now();
+    let resp = router
+        .client
+        .post(router.url("/v1/chat/completions"))
+        .bearer_auth(&token)
+        .body(STREAM_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(1_500),
+        "gave up after {:?}",
+        started.elapsed()
+    );
+    let rows = router.wait_for_logs(1).await;
+    let error = rows[0]["error"].as_str().unwrap();
+    assert!(
+        error.contains("stalled: no response head within 100ms"),
+        "{error}"
+    );
+
+    // A non-streaming response has no head until generation is finished,
+    // so the same route must not cut it short.
+    let resp = router
+        .client
+        .post(router.url("/v1/chat/completions"))
+        .bearer_auth(&token)
+        .body(CHAT_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn a_stream_that_times_out_waiting_for_a_head_fails_over() {
+    let stalled = slow_backend(3_000).await;
+    let healthy = slow_backend(0).await;
+    // weight 1000000 vs 1: the first pick is deterministic (stalled).
+    let config = backend_toml("stalled", &stalled.uri(), "k1")
+        + &backend_toml("healthy", &healthy.uri(), "k2")
+        + "[[models]]\nname = \"gpt-test\"\nupstream_timeout_ms = 100\n\
+           [[models.targets]]\nbackend = \"stalled\"\nweight = 1000000\n\
+           [[models.targets]]\nbackend = \"healthy\"\nweight = 1\n";
+    let router = TestRouter::start(&config).await;
+    let (token, _) = router.create_token().await;
+
+    let resp = router
+        .client
+        .post(router.url("/v1/chat/completions"))
+        .bearer_auth(&token)
+        .body(STREAM_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let rows = router.wait_for_logs(1).await;
+    assert_eq!(rows[0]["backend"], "healthy");
+    assert!(
+        rows[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("stalled: no response head within 100ms"),
+        "{}",
+        rows[0]
+    );
 }
 
 #[tokio::test]
@@ -3911,6 +4000,7 @@ async fn exclusive_group_admin_crud() {
                 "qos_max_wait_ms": 2000,
                 "qos_background_max_wait_ms": 60000,
                 "on_shed_without_fallback": "error",
+                "upstream_timeout_ms": 45000,
                 "targets": [
                     {"backend": "b1"},
                     {"backend": "remote", "model": "qwen/qwen3-30b-a3b", "fallback_only": true}
@@ -3923,6 +4013,7 @@ async fn exclusive_group_admin_crud() {
         .admin(reqwest::Method::GET, "/admin/models/gpt-test", None)
         .await;
     assert_eq!(models["qos_max_wait_ms"], 2000);
+    assert_eq!(models["upstream_timeout_ms"], 45000);
     assert_eq!(models["on_shed_without_fallback"], "error");
     assert_eq!(models["targets"][1]["fallback_only"], true);
 

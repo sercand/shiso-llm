@@ -234,6 +234,14 @@ Neither header is in the outbound allowlist, so neither reaches a backend. With 
 configured and none requested, a request waits indefinitely — exactly the pre-scheduling
 behavior.
 
+A deadline bounds the *predicted queue wait on a grouped backend*, before the request is sent.
+It says nothing about a provider that accepts a request and then goes quiet. That is
+`upstream_timeout_ms` on the model: how long a streaming request may wait for a target's
+response head. Past it the attempt is dropped and the next target is tried, or the request
+fails with a 502. Unset, the only bound is the HTTP client's 10-minute read timeout.
+Non-streaming requests are never bounded by it, because their head only arrives once
+generation has finished.
+
 Before a request is enqueued, the router estimates its wait:
 
 ```
@@ -311,7 +319,7 @@ All endpoints require `Authorization: Bearer <admin token>`. When `admin_listen`
 
 Backends additionally accept `scheduling_class`, `exclusive_group_id`, `max_concurrency`,
 `max_tokens_cap` and `tok_s_estimate`; models accept `qos_max_wait_ms`,
-`qos_background_max_wait_ms` and `on_shed_without_fallback`, and their targets accept
+`qos_background_max_wait_ms`, `on_shed_without_fallback` and `upstream_timeout_ms`, and their targets accept
 `fallback_only`. See [Device-aware scheduling](#device-aware-scheduling).
 
 Catalog writes are validated (unknown backend in a target, zero weight, both key sources set, unset `api_key_env`, …) and are applied to the live routing table before the response returns; the previous table stays in use if the rebuild fails.
@@ -326,7 +334,7 @@ Reset intervals are `never` (default), `daily`, `weekly` (Monday 00:00 UTC), or 
 - **Usage capture** — streaming OpenAI-style chat requests get `stream_options.include_usage: true` injected so usage appears in the stream (the extra final chunk passes through to the client, as OpenRouter does; set `inject_usage = false` on backends that reject `stream_options`). Anthropic and Responses streams already carry usage. Token counts are normalized so `prompt_tokens` always includes cached tokens; costs bill cache reads/writes at their configured rates.
 - **Embeddings** — `/v1/embeddings` routes like any other model name, so a batch job can be renamed onto a cheaper provider and stays inside the same key limits. Responses report only `prompt_tokens`, billed at `input_per_mtok` (set `output_per_mtok = 0.0`). Bodies are still streamed straight through: a multi-megabyte batch response is never buffered, and usage is recovered from the ends of the body.
 - **Image generation** — `/v1/images/generations`, `/v1/images` and `/images` all route by `model` and are forwarded upstream as `/v1/images/generations`; `/v1/images/edits` and `/images/edits` take a JSON body or a multipart form (the `model` field is read from either) and go upstream as `/v1/images/edits`. JSON and SSE bodies are mostly base64 and are streamed straight through; usage is recovered from the end of the body, or of each streamed `*.completed` frame (the last one carries the request's total), and the pictures are counted as the bytes pass (`image_count` in the log). Cost is `per_image` × pictures plus the token classes: `input_tokens_details.image_tokens` at `image_input_per_mtok`, `output_tokens_details.image_tokens` at `image_output_per_mtok` (each falling back to the input/output rate), and the rest of the input and output at the text rates. A model priced per picture (`{"per_image": 0.0184}`) needs no token rates; a token-priced one needs both `input_per_mtok` and `output_per_mtok`.
-- **fal image targets** — a target with `image_api = "fal"` sends `/v1/images`, `/v1/images/generations` and `/v1/images/edits` (JSON only; multipart is a 400) to fal's synchronous endpoints, authenticated with `Authorization: Key <backend api_key>`. fal names the two endpoints per model, so the target's `url` is the generate endpoint and `edit_url` the edit one; a request with input images (OpenRouter `input_references`, OpenAI `images`) on a target without `edit_url` is a 400. `n`, `size` (`WxH` → `image_size`), image URLs (`image_urls`) and `mask` (`mask_url`) are renamed; other fields (`aspect_ratio`, `thinking_level`, `safety_tolerance`, …) pass through; an OpenAI `file_id` is a 400. `response_format: "url"` returns fal's URLs; `b64_json` or none sets `sync_mode` and returns the base64 from fal's data URIs. fal's reply is rewritten to `{created, data}` before it is billed; fal's errors are relayed unchanged. `image_api = "openai"` is the older OpenRouter → OpenAI conversion.
+- **fal image targets** — a target with `image_api = "fal"` sends `/v1/images`, `/v1/images/generations` and `/v1/images/edits` (JSON only; multipart is a 400) to fal's synchronous endpoints (`https://fal.run/…`; a `queue.fal.run` URL is refused, since the queue API returns a request id instead of images), authenticated with `Authorization: Key <backend api_key>`. fal names the two endpoints per model, so the target's `url` is the generate endpoint and `edit_url` the edit one; a request with input images (OpenRouter `input_references`, OpenAI `images`) on a target without `edit_url` is a 400. `n`, `size` (`WxH` → `image_size`), image URLs (`image_urls`) and `mask` (`mask_url`) are renamed; other fields (`aspect_ratio`, `thinking_level`, `safety_tolerance`, …) pass through; an OpenAI `file_id` is a 400. `response_format: "url"` returns fal's URLs; `b64_json` or none sets `sync_mode` and returns the base64 from fal's data URIs. fal's reply is rewritten to `{created, data}` before it is billed; fal's errors are relayed unchanged. `image_api = "openai"` is the older OpenRouter → OpenAI conversion.
 
   ```toml
   [[models.targets]]

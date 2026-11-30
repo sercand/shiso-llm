@@ -492,7 +492,8 @@ fn migrate(conn: &Connection) -> Result<()> {
             pricing                 TEXT,
             qos_max_wait_ms         INTEGER,
             qos_background_max_wait_ms INTEGER,
-            on_shed_without_fallback   TEXT NOT NULL DEFAULT 'wait'
+            on_shed_without_fallback   TEXT NOT NULL DEFAULT 'wait',
+            upstream_timeout_ms     INTEGER
         );
         CREATE TABLE IF NOT EXISTS model_targets (
             id                        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -565,6 +566,10 @@ fn migrate(conn: &Connection) -> Result<()> {
         (
             "on_shed_without_fallback",
             "ALTER TABLE models ADD COLUMN on_shed_without_fallback TEXT NOT NULL DEFAULT 'wait'",
+        ),
+        (
+            "upstream_timeout_ms",
+            "ALTER TABLE models ADD COLUMN upstream_timeout_ms INTEGER",
         ),
         (
             "private",

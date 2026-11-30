@@ -58,6 +58,8 @@ pub(crate) struct ModelBody {
     pub qos_background_max_wait_ms: Option<i64>,
     #[serde(default)]
     pub on_shed_without_fallback: OnShedWithoutFallback,
+    #[serde(default)]
+    pub upstream_timeout_ms: Option<i64>,
     pub targets: Vec<TargetDef>,
 }
 
@@ -101,6 +103,7 @@ pub(crate) async fn replace_model(
         qos_max_wait_ms: body.qos_max_wait_ms,
         qos_background_max_wait_ms: body.qos_background_max_wait_ms,
         on_shed_without_fallback: body.on_shed_without_fallback,
+        upstream_timeout_ms: body.upstream_timeout_ms,
         targets: normalize_targets(body.targets),
     };
     validate(&state, &def)?;

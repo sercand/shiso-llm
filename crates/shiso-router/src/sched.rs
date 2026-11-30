@@ -1023,6 +1023,7 @@ mod tests {
                 pricing: None,
                 qos_max_wait_ms: None,
                 qos_background_max_wait_ms: None,
+                upstream_timeout_ms: None,
                 on_shed_without_fallback: Default::default(),
                 targets: vec![TargetDef {
                     backend: b.name.clone(),
@@ -1061,6 +1062,7 @@ mod tests {
                 pricing: None,
                 qos_max_wait_ms: None,
                 qos_background_max_wait_ms: None,
+                upstream_timeout_ms: None,
                 on_shed_without_fallback: Default::default(),
                 targets: vec![TargetDef {
                     backend: b.name.clone(),
