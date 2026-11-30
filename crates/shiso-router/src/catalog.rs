@@ -446,11 +446,52 @@ pub struct TargetDef {
     /// request is shed off a local backend for missing its QoS deadline.
     #[serde(default)]
     pub fallback_only: bool,
-    /// When true, converts inbound OpenRouter `/v1/images` requests to OpenAI's
-    /// `/v1/images/generations` (no `input_references`) or `/v1/images/edits`
-    /// (with `input_references`) format before forwarding to this target.
+    /// Which image API this target speaks; the router converts inbound image
+    /// requests to it. See [`ImageApi`].
     #[serde(default)]
-    pub convert_to_openai_image_api: bool,
+    pub image_api: ImageApi,
+    /// fal only: the endpoint edits go to; `url` is the generate endpoint.
+    /// fal names the two paths per model (`…/edit`, `…/text-to-image`), so
+    /// one URL cannot be derived from the other.
+    #[serde(default)]
+    pub edit_url: Option<String>,
+}
+
+/// The image wire format a target speaks, when it is not the one the client
+/// sent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageApi {
+    /// Forward the request as the client sent it.
+    #[default]
+    None,
+    /// Convert OpenRouter `/v1/images` to OpenAI's `/v1/images/generations`
+    /// (no `input_references`) or `/v1/images/edits` (with them).
+    Openai,
+    /// Convert OpenRouter and OpenAI image requests to fal's synchronous
+    /// model endpoints, and fal's response back to the OpenAI image shape.
+    Fal,
+}
+
+impl ImageApi {
+    /// The value stored in `model_targets.image_api`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ImageApi::None => "none",
+            ImageApi::Openai => "openai",
+            ImageApi::Fal => "fal",
+        }
+    }
+
+    /// Parses the stored value; `None` for anything unknown.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "none" => Some(ImageApi::None),
+            "openai" => Some(ImageApi::Openai),
+            "fal" => Some(ImageApi::Fal),
+            _ => None,
+        }
+    }
 }
 
 // ---- validation ---------------------------------------------------------
@@ -634,6 +675,26 @@ pub(crate) fn validate_model(m: &ModelDef, known_backends: &[String]) -> Result<
                     m.name, t.backend
                 )
             })?;
+        }
+        if let Some(url) = &t.edit_url {
+            if t.image_api != ImageApi::Fal {
+                return Err(format!(
+                    "model {:?}: target {:?} edit_url is only valid with image_api = fal",
+                    m.name, t.backend
+                ));
+            }
+            Url::parse(url).map_err(|e| {
+                format!(
+                    "model {:?}: target {:?} invalid edit_url: {e}",
+                    m.name, t.backend
+                )
+            })?;
+        }
+        if t.image_api == ImageApi::Fal && t.url.is_none() {
+            return Err(format!(
+                "model {:?}: target {:?} image_api = fal needs url (the generate endpoint)",
+                m.name, t.backend
+            ));
         }
         if t.weight == 0 {
             return Err(format!(
@@ -1009,8 +1070,8 @@ fn write_model(conn: &Connection, def: &ModelDef) -> Result<()> {
     for (i, t) in def.targets.iter().enumerate() {
         conn.execute(
             "INSERT INTO model_targets (model, position, backend, rename, url, weight, pricing,
-                                        fallback_only, convert_to_openai_image_api)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                                        fallback_only, image_api, edit_url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             rusqlite::params![
                 def.name,
                 i as i64,
@@ -1020,7 +1081,8 @@ fn write_model(conn: &Connection, def: &ModelDef) -> Result<()> {
                 t.weight,
                 pricing_to_sql(&t.pricing)?,
                 t.fallback_only,
-                t.convert_to_openai_image_api,
+                t.image_api.as_str(),
+                t.edit_url,
             ],
         )?;
     }
@@ -1141,7 +1203,7 @@ fn read_models(conn: &Connection) -> Result<Vec<ModelDef>> {
 
     let mut stmt = conn.prepare(
         "SELECT model, backend, rename, url, weight, pricing, fallback_only,
-                convert_to_openai_image_api
+                image_api, edit_url
          FROM model_targets ORDER BY model, position, id",
     )?;
     let targets = stmt
@@ -1155,7 +1217,17 @@ fn read_models(conn: &Connection) -> Result<Vec<ModelDef>> {
                     weight: row.get(4)?,
                     pricing: pricing_from_sql(row.get::<_, Option<String>>(5)?, 5)?,
                     fallback_only: row.get(6)?,
-                    convert_to_openai_image_api: row.get(7)?,
+                    image_api: {
+                        let s: String = row.get(7)?;
+                        ImageApi::parse(&s).ok_or_else(|| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                7,
+                                rusqlite::types::Type::Text,
+                                format!("unknown image_api {s:?}").into(),
+                            )
+                        })?
+                    },
+                    edit_url: row.get(8)?,
                 },
             ))
         })?
@@ -1289,7 +1361,8 @@ mod tests {
                 weight: 3,
                 pricing: None,
                 fallback_only: false,
-                convert_to_openai_image_api: false,
+                image_api: ImageApi::None,
+                edit_url: None,
             }],
         }
     }
@@ -1347,7 +1420,8 @@ mod tests {
                 ..PricingCfg::default()
             }),
             fallback_only: false,
-            convert_to_openai_image_api: false,
+            image_api: ImageApi::None,
+            edit_url: None,
         });
         assert!(insert_model(&db, &m).unwrap());
         assert!(!insert_model(&db, &m).unwrap());
@@ -1450,7 +1524,8 @@ mod tests {
             weight: 1,
             pricing: None,
             fallback_only: true,
-            convert_to_openai_image_api: false,
+            image_api: ImageApi::None,
+            edit_url: None,
         });
         insert_model(&db, &m).unwrap();
         assert_eq!(load_models(&db).unwrap()[0], m);
@@ -1662,7 +1737,8 @@ mod tests {
             weight: 1,
             pricing: None,
             fallback_only: only,
-            convert_to_openai_image_api: false,
+            image_api: ImageApi::None,
+            edit_url: None,
         };
 
         // A fallback alongside a normal target is the intended shape.
@@ -1738,5 +1814,40 @@ mod tests {
         let mut bad_url = model("flux", "fal");
         bad_url.targets[0].url = Some("not-a-url".into());
         assert!(validate_model(&bad_url, &known).is_err());
+    }
+
+    #[test]
+    fn fal_target_round_trips() {
+        let (_dir, db) = temp_db();
+        insert_backend(&db, &backend("fal")).unwrap();
+        let mut m = model("gpt-image", "fal");
+        m.targets[0].image_api = ImageApi::Fal;
+        m.targets[0].url =
+            Some("https://fal.run/openai/gpt-image-2.6/sunburst/text-to-image".into());
+        m.targets[0].edit_url = Some("https://fal.run/openai/gpt-image-2.6/sunburst/edit".into());
+        assert!(insert_model(&db, &m).unwrap());
+        assert_eq!(load_models(&db).unwrap()[0], m);
+    }
+
+    #[test]
+    fn validation_rules_for_image_api() {
+        let known = vec!["fal".to_string()];
+        let mut ok = model("img", "fal");
+        ok.targets[0].image_api = ImageApi::Fal;
+        ok.targets[0].url = Some("https://fal.run/a".into());
+        ok.targets[0].edit_url = Some("https://fal.run/a/edit".into());
+        assert!(validate_model(&ok, &known).is_ok());
+
+        let mut no_url = ok.clone();
+        no_url.targets[0].url = None;
+        assert!(validate_model(&no_url, &known).is_err());
+
+        let mut edit_without_fal = ok.clone();
+        edit_without_fal.targets[0].image_api = ImageApi::Openai;
+        assert!(validate_model(&edit_without_fal, &known).is_err());
+
+        let mut bad_edit = ok.clone();
+        bad_edit.targets[0].edit_url = Some("not-a-url".into());
+        assert!(validate_model(&bad_edit, &known).is_err());
     }
 }

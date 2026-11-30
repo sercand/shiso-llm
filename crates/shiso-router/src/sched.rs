@@ -1031,7 +1031,8 @@ mod tests {
                     weight: 1,
                     pricing: None,
                     fallback_only: false,
-                    convert_to_openai_image_api: false,
+                    image_api: crate::catalog::ImageApi::None,
+                    edit_url: None,
                 }],
             })
             .collect();
@@ -1068,7 +1069,8 @@ mod tests {
                     weight: 1,
                     pricing: None,
                     fallback_only: false,
-                    convert_to_openai_image_api: false,
+                    image_api: crate::catalog::ImageApi::None,
+                    edit_url: None,
                 }],
             })
             .collect();

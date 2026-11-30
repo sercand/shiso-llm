@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use url::Url;
 
-use crate::catalog::{OnShedWithoutFallback, SchedulingClass};
+use crate::catalog::{ImageApi, OnShedWithoutFallback, SchedulingClass};
 use crate::config::{BackendKind, PricingCfg};
 
 /// A backend with all secrets resolved at startup.
@@ -133,9 +133,10 @@ pub struct Target {
     /// Kept out of normal weighted selection; reached only when a request
     /// is shed for missing its QoS deadline.
     pub fallback_only: bool,
-    /// When true, translates OpenRouter `/v1/images` requests to OpenAI's
-    /// `/v1/images/generations` or `/v1/images/edits` format.
-    pub convert_to_openai_image_api: bool,
+    /// The image API this target speaks; see [`ImageApi`].
+    pub image_api: ImageApi,
+    /// fal only: the edit endpoint (`url` is the generate one).
+    pub edit_url: Option<Url>,
 }
 
 /// The route's deadline policy, compiled from its `ModelDef`.
@@ -280,7 +281,8 @@ mod tests {
                     weight: *w,
                     pricing: None,
                     fallback_only: false,
-                    convert_to_openai_image_api: false,
+                    image_api: ImageApi::None,
+                    edit_url: None,
                 })
                 .collect(),
             RouteQos::default(),
@@ -499,7 +501,8 @@ mod tests {
                     weight: *w,
                     pricing: None,
                     fallback_only: *fb,
-                    convert_to_openai_image_api: false,
+                    image_api: ImageApi::None,
+                    edit_url: None,
                 })
                 .collect(),
             RouteQos::default(),

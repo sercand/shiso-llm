@@ -26,6 +26,8 @@ pub(crate) mod client_keys;
 pub mod config;
 /// Application error types.
 pub(crate) mod error;
+/// fal.ai image request and response conversion.
+pub(crate) mod fal;
 /// Rate and usage limits.
 pub(crate) mod limits;
 /// Request logging and analytics sink.

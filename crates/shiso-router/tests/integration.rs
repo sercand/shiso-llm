@@ -130,7 +130,9 @@ struct TestTargetSeed {
     #[serde(default)]
     fallback_only: bool,
     #[serde(default)]
-    convert_to_openai_image_api: bool,
+    image_api: shiso_router::catalog::ImageApi,
+    #[serde(default)]
+    edit_url: Option<String>,
 }
 
 fn default_weight() -> u32 {
@@ -190,7 +192,8 @@ fn seed_test_db(db: &Db, config_body: &str) {
                     weight: t.weight,
                     pricing: t.pricing,
                     fallback_only: t.fallback_only,
-                    convert_to_openai_image_api: t.convert_to_openai_image_api,
+                    image_api: t.image_api,
+                    edit_url: t.edit_url,
                 })
                 .collect(),
         };
@@ -310,7 +313,7 @@ impl TestRouter {
                 "SELECT id, token_id, model, backend, upstream_model, path, status,
                         streamed, ttfb_ms, duration_ms, prompt_tokens, completion_tokens,
                         cached_tokens, cache_write_tokens, total_tokens, cost,
-                        finish_reason, error
+                        finish_reason, error, image_count
                  FROM request_logs ORDER BY created_at, id",
             )
             .unwrap();
@@ -334,6 +337,7 @@ impl TestRouter {
                 "cost": r.get::<_, Option<f64>>(15)?,
                 "finish_reason": r.get::<_, Option<String>>(16)?,
                 "error": r.get::<_, Option<String>>(17)?,
+                "image_count": r.get::<_, Option<i64>>(18)?,
             }))
         })
         .unwrap()
@@ -5495,4 +5499,213 @@ url = "{}/fal-ai/flux/dev"
         base_mock.received_requests().await.unwrap().is_empty(),
         "override URL must bypass backend base_url"
     );
+}
+
+/// A router with one fal target: generate at `/gen`, edit at `/edit` (when
+/// `with_edit`) on the mock, authenticated with fal's `Key` scheme.
+async fn fal_router(mock: &MockServer, with_edit: bool) -> (TestRouter, String) {
+    let edit = if with_edit {
+        format!("edit_url = \"{}/edit\"\n", mock.uri())
+    } else {
+        String::new()
+    };
+    let config = backend_toml("fal", &mock.uri(), "fk")
+        + &format!(
+            "[[models]]\nname = \"fal-image\"\n\
+             [[models.targets]]\nbackend = \"fal\"\nimage_api = \"fal\"\n\
+             url = \"{}/gen\"\npricing = {{ per_image = 0.5 }}\n{edit}",
+            mock.uri()
+        );
+    let router = TestRouter::start(&config).await;
+    let (token, _) = router.create_token().await;
+    (router, token)
+}
+
+async fn post_json(router: &TestRouter, token: &str, p: &str, body: &str) -> reqwest::Response {
+    router
+        .client
+        .post(router.url(p))
+        .bearer_auth(token)
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap()
+}
+
+/// OpenAI generations to a fal target: `Key` auth, `sync_mode` for base64,
+/// and the data URI unwrapped into `b64_json`.
+#[tokio::test]
+async fn fal_generate_b64() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/gen"))
+        .and(header("authorization", "Key fk"))
+        .and(body_json_string(r#"{"prompt":"a fox","sync_mode":true}"#))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(
+                br#"{"images":[{"url":"data:image/png;base64,QUJD","content_type":"image/png"}]}"#
+                    .to_vec(),
+                "application/json",
+            ),
+        )
+        .mount(&mock)
+        .await;
+    let (router, token) = fal_router(&mock, true).await;
+    let resp = post_json(
+        &router,
+        &token,
+        "/v1/images/generations",
+        r#"{"model":"fal-image","prompt":"a fox"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["data"], serde_json::json!([{"b64_json":"QUJD"}]));
+    let rows = router.wait_for_logs(1).await;
+    assert_eq!(rows[0]["status"], 200);
+}
+
+/// OpenRouter `/v1/images` with input references is an edit.
+#[tokio::test]
+async fn fal_edit_via_openrouter_path() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/edit"))
+        .and(body_json_string(
+            r#"{"prompt":"p","image_urls":["https://x/a.png"],"sync_mode":true}"#,
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            br#"{"images":[{"url":"data:image/png;base64,AA"}]}"#.to_vec(),
+            "application/json",
+        ))
+        .mount(&mock)
+        .await;
+    let (router, token) = fal_router(&mock, true).await;
+    let resp = post_json(
+        &router,
+        &token,
+        "/v1/images",
+        r#"{"model":"fal-image","prompt":"p","input_references":[{"type":"image_url","image_url":{"url":"https://x/a.png"}}]}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+}
+
+/// `response_format: "url"` returns fal's URLs.
+#[tokio::test]
+async fn fal_url_mode() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/edit"))
+        .and(body_json_string(
+            r#"{"prompt":"p","image_urls":["https://x/a.png"]}"#,
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            br#"{"images":[{"url":"https://fal.media/o.png"}]}"#.to_vec(),
+            "application/json",
+        ))
+        .mount(&mock)
+        .await;
+    let (router, token) = fal_router(&mock, true).await;
+    let resp = post_json(
+        &router,
+        &token,
+        "/v1/images/edits",
+        r#"{"model":"fal-image","prompt":"p","response_format":"url","images":[{"image_url":"https://x/a.png"}]}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        v["data"],
+        serde_json::json!([{"url":"https://fal.media/o.png"}])
+    );
+}
+
+/// An edit on a fal target with no edit endpoint is refused, not sent to
+/// the generate endpoint.
+#[tokio::test]
+async fn fal_edit_without_edit_url_is_400() {
+    let mock = MockServer::start().await;
+    let (router, token) = fal_router(&mock, false).await;
+    let resp = post_json(
+        &router,
+        &token,
+        "/v1/images/edits",
+        r#"{"model":"fal-image","prompt":"p","images":[{"image_url":"https://x/a.png"}]}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 400);
+    assert!(mock.received_requests().await.unwrap().is_empty());
+}
+
+/// Multipart edits are refused on fal targets.
+#[tokio::test]
+async fn fal_multipart_is_400() {
+    let mock = MockServer::start().await;
+    let (router, token) = fal_router(&mock, true).await;
+    let body = "--XX\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nfal-image\r\n\
+                --XX\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\np\r\n--XX--\r\n";
+    let resp = router
+        .client
+        .post(router.url("/v1/images/edits"))
+        .bearer_auth(&token)
+        .header("content-type", "multipart/form-data; boundary=XX")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert!(mock.received_requests().await.unwrap().is_empty());
+}
+
+/// fal's own errors reach the client unchanged.
+#[tokio::test]
+async fn fal_error_is_relayed() {
+    let mock = MockServer::start().await;
+    let err = br#"{"detail":[{"msg":"bad prompt"}]}"#.to_vec();
+    Mock::given(method("POST"))
+        .and(path("/gen"))
+        .respond_with(ResponseTemplate::new(422).set_body_raw(err.clone(), "application/json"))
+        .mount(&mock)
+        .await;
+    let (router, token) = fal_router(&mock, true).await;
+    let resp = post_json(
+        &router,
+        &token,
+        "/v1/images/generations",
+        r#"{"model":"fal-image","prompt":"p"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 422);
+    assert_eq!(resp.bytes().await.unwrap().to_vec(), err);
+}
+
+/// fal answered 200 but ignored sync_mode: the client gets 502, and the
+/// pictures fal produced (and billed) are still counted on the log row.
+#[tokio::test]
+async fn fal_unconvertible_success_is_502_and_counted() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/gen"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            br#"{"images":[{"url":"https://fal.media/a.png"}]}"#.to_vec(),
+            "application/json",
+        ))
+        .mount(&mock)
+        .await;
+    let (router, token) = fal_router(&mock, true).await;
+    let resp = post_json(
+        &router,
+        &token,
+        "/v1/images/generations",
+        r#"{"model":"fal-image","prompt":"p"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 502);
+    let rows = router.wait_for_logs(1).await;
+    assert_eq!(rows[0]["image_count"], 1, "{}", rows[0]);
+    assert_eq!(rows[0]["cost"], 0.5, "{}", rows[0]);
+    assert_eq!(rows[0]["backend"], "fal");
 }
