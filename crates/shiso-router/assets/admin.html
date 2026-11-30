@@ -2004,8 +2004,8 @@ function targetChip(t) {
   const role = t.fallback_only
     ? '<span class="text-warn"> fallback</span>'
     : `<span class="text-ink-2"> ×${t.weight}</span>`;
-  const imgConv = t.convert_to_openai_image_api
-    ? ' <span class="text-[11px] text-soft-ink" title="Converts OpenRouter /v1/images to OpenAI /v1/images/generations or /v1/images/edits">openai-img</span>'
+  const imgConv = t.image_api && t.image_api !== "none"
+    ? ` <span class="text-[11px] text-soft-ink" title="Image requests are converted to the ${esc(t.image_api)} image API">${esc(t.image_api)}-img</span>`
     : "";
   return `<span class="s-pill mr-1 mb-1 inline-block">
     ${esc(t.backend)}${rename}${urlTag}${role}${imgConv}</span>`;
@@ -2227,9 +2227,16 @@ function targetRowHtml(t = {}, showImage = false) {
     <label class="mt-2 flex items-center gap-2 text-xs text-ink-2">
       <input type="checkbox" name="t_fallback_only" class="accent-warn" ${t.fallback_only ? "checked" : ""}>
       Fallback only — skipped by normal routing, used when a request would miss its deadline</label>
-    <label class="target-field-image mt-2 flex items-center gap-2 text-xs text-ink-2"${showImage || t.convert_to_openai_image_api ? "" : " hidden"}>
-      <input type="checkbox" name="t_convert_to_openai_image_api" class="accent-warn" ${t.convert_to_openai_image_api ? "checked" : ""}>
-      Convert to OpenAI image API — translates OpenRouter <code>/v1/images</code> to OpenAI <code>/v1/images/generations</code> or <code>/v1/images/edits</code></label>
+    <div class="target-field-image mt-2"${showImage || (t.image_api && t.image_api !== "none") ? "" : " hidden"}>
+      <label class="s-label block">Image API
+        <select name="t_image_api" class="s-input" onchange="this.closest('.target-row').querySelector('.target-field-fal').hidden = this.value !== 'fal'">
+          <option value="none"${!t.image_api || t.image_api === "none" ? " selected" : ""}>As sent — no conversion</option>
+          <option value="openai"${t.image_api === "openai" ? " selected" : ""}>OpenAI — OpenRouter /v1/images → /v1/images/generations or /edits</option>
+          <option value="fal"${t.image_api === "fal" ? " selected" : ""}>fal — URL override is the generate endpoint</option>
+        </select></label>
+      <label class="target-field-fal s-label mt-2 block"${t.image_api === "fal" ? "" : " hidden"}>Edit URL (fal)
+        ${input("t_edit_url", 'type="url" placeholder="https://fal.run/openai/gpt-image-2.6/sunburst/edit"', t.edit_url || "")}</label>
+    </div>
     <details class="mt-2" ${t.pricing ? "open" : ""}>
       <summary class="cursor-pointer text-xs text-ink-2">Pricing override</summary>
       <div class="mt-2">${priceFields("t_", t.pricing, showImage)}</div>
@@ -2243,8 +2250,8 @@ function syncImagePricingVisibility(form) {
     el.hidden = !showImage;
   }
   for (const el of $$(".target-field-image", form)) {
-    const cb = $('input[type=checkbox]', el);
-    el.hidden = !showImage && !(cb && cb.checked);
+    const sel = $('select[name=t_image_api]', el);
+    el.hidden = !showImage && !(sel && sel.value !== "none");
   }
 }
 
@@ -2342,7 +2349,8 @@ function openModelForm(name) {
         weight: Number($('[name=t_weight]', row).value || 1),
         pricing: readPricing(row, "t_", `target ${i + 1}`, includeImage),
         fallback_only: $('[name=t_fallback_only]', row).checked,
-        convert_to_openai_image_api: $('[name=t_convert_to_openai_image_api]', row).checked,
+        image_api: $('[name=t_image_api]', row).value,
+        edit_url: $('[name=t_image_api]', row).value === "fal" ? ($('[name=t_edit_url]', row).value.trim() || null) : null,
       }));
       if (targets.every(t => t.fallback_only)) {
         throw new Error("at least one target must not be fallback-only");
