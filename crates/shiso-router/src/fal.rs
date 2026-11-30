@@ -133,10 +133,10 @@ pub(crate) fn convert_request(inbound_path: &str, body: &Bytes) -> Result<FalReq
     if !image_urls.is_empty() {
         out.insert("image_urls".into(), json!(image_urls));
     }
-    if let Some(n) = src.get("n") {
+    if let Some(n) = src.get("n").filter(|v| !v.is_null()) {
         out.insert("num_images".into(), n.clone());
     }
-    if let Some(size) = src.get("size") {
+    if let Some(size) = src.get("size").filter(|v| !v.is_null()) {
         out.insert("image_size".into(), fal_image_size(size)?);
     }
     if let Some(mask) = src.get("mask").filter(|m| !m.is_null()) {
@@ -223,6 +223,14 @@ pub(crate) fn convert_response(
     ))
 }
 
+/// How many pictures a fal response carries, for billing a response that
+/// could not be converted: fal has produced and charged for them anyway.
+pub(crate) fn image_count(body: &[u8]) -> Option<i64> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let n = value.get("images")?.as_array()?.len();
+    i64::try_from(n).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,6 +305,25 @@ mod tests {
         .unwrap();
         assert_eq!(op, FalOp::Generate);
         assert_eq!(body["image_size"], json!("auto"));
+    }
+
+    #[test]
+    fn null_n_and_size_are_absent() {
+        let (_, body, _) = conv(
+            "/v1/images/generations",
+            json!({"prompt":"p","n":null,"size":null}),
+        )
+        .unwrap();
+        assert_eq!(body, json!({"prompt":"p","sync_mode":true}));
+    }
+
+    #[test]
+    fn image_count_reads_fal_body() {
+        assert_eq!(
+            image_count(br#"{"images":[{"url":"a"},{"url":"b"}]}"#),
+            Some(2)
+        );
+        assert_eq!(image_count(b"nope"), None);
     }
 
     #[test]

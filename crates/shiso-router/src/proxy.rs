@@ -12,7 +12,7 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::active::ActiveGuard;
-use crate::balancer::{Backend, RouteQos, Target};
+use crate::balancer::{Backend, BilledUsage, RouteQos, Target};
 use crate::catalog::{ImageApi, OnShedWithoutFallback};
 use crate::config::BackendKind;
 use crate::error::AppError;
@@ -548,8 +548,21 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
                     Some(want_b64) if resp.status().is_success() => {
                         match fal_to_openai_response(resp, want_b64).await {
                             Ok(r) => r,
-                            Err(e) => {
+                            Err((e, images)) => {
                                 drop(slot);
+                                // fal produced and charged for these
+                                // pictures; bill them even though the
+                                // client gets an error.
+                                let mut row = row;
+                                row.backend = Some(backend.name.clone());
+                                row.image_count = images;
+                                row.cost = match (&target.pricing, images) {
+                                    (Some(p), Some(n)) if n > 0 => Some(p.cost_usd(&BilledUsage {
+                                        images: n,
+                                        ..Default::default()
+                                    })),
+                                    _ => None,
+                                };
                                 return Err(reject(&state, row, started, e, tracer.as_deref()));
                             }
                         }
@@ -908,26 +921,35 @@ fn prepare_body(body: &Bytes, edits: &BodyEdits<'_>) -> Result<Bytes, AppError> 
 }
 
 /// Buffers a successful fal response and rebuilds it as the OpenAI image
-/// response the client asked for.
+/// response the client asked for. On failure the error carries the number
+/// of pictures fal reported, so the log row still bills what fal charged.
 async fn fal_to_openai_response(
     resp: reqwest::Response,
     want_b64: bool,
-) -> Result<reqwest::Response, AppError> {
+) -> Result<reqwest::Response, (AppError, Option<i64>)> {
     let status = resp.status();
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| AppError::BadGateway(format!("reading fal response: {e}")))?;
+    let body = resp.bytes().await.map_err(|e| {
+        (
+            AppError::BadGateway(format!("reading fal response: {e}")),
+            None,
+        )
+    })?;
     let converted = fal::convert_response(
         &body,
         want_b64,
         time::OffsetDateTime::now_utc().unix_timestamp(),
-    )?;
+    )
+    .map_err(|e| (e, fal::image_count(&body)))?;
     let rebuilt = axum::http::Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
         .body(converted)
-        .map_err(|e| AppError::Internal(format!("rebuilding fal response: {e}")))?;
+        .map_err(|e| {
+            (
+                AppError::Internal(format!("rebuilding fal response: {e}")),
+                None,
+            )
+        })?;
     Ok(reqwest::Response::from(rebuilt))
 }
 

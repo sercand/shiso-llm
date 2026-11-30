@@ -313,7 +313,7 @@ impl TestRouter {
                 "SELECT id, token_id, model, backend, upstream_model, path, status,
                         streamed, ttfb_ms, duration_ms, prompt_tokens, completion_tokens,
                         cached_tokens, cache_write_tokens, total_tokens, cost,
-                        finish_reason, error
+                        finish_reason, error, image_count
                  FROM request_logs ORDER BY created_at, id",
             )
             .unwrap();
@@ -337,6 +337,7 @@ impl TestRouter {
                 "cost": r.get::<_, Option<f64>>(15)?,
                 "finish_reason": r.get::<_, Option<String>>(16)?,
                 "error": r.get::<_, Option<String>>(17)?,
+                "image_count": r.get::<_, Option<i64>>(18)?,
             }))
         })
         .unwrap()
@@ -5512,7 +5513,7 @@ async fn fal_router(mock: &MockServer, with_edit: bool) -> (TestRouter, String) 
         + &format!(
             "[[models]]\nname = \"fal-image\"\n\
              [[models.targets]]\nbackend = \"fal\"\nimage_api = \"fal\"\n\
-             url = \"{}/gen\"\n{edit}",
+             url = \"{}/gen\"\npricing = {{ per_image = 0.5 }}\n{edit}",
             mock.uri()
         );
     let router = TestRouter::start(&config).await;
@@ -5679,4 +5680,32 @@ async fn fal_error_is_relayed() {
     .await;
     assert_eq!(resp.status(), 422);
     assert_eq!(resp.bytes().await.unwrap().to_vec(), err);
+}
+
+/// fal answered 200 but ignored sync_mode: the client gets 502, and the
+/// pictures fal produced (and billed) are still counted on the log row.
+#[tokio::test]
+async fn fal_unconvertible_success_is_502_and_counted() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/gen"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            br#"{"images":[{"url":"https://fal.media/a.png"}]}"#.to_vec(),
+            "application/json",
+        ))
+        .mount(&mock)
+        .await;
+    let (router, token) = fal_router(&mock, true).await;
+    let resp = post_json(
+        &router,
+        &token,
+        "/v1/images/generations",
+        r#"{"model":"fal-image","prompt":"p"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 502);
+    let rows = router.wait_for_logs(1).await;
+    assert_eq!(rows[0]["image_count"], 1, "{}", rows[0]);
+    assert_eq!(rows[0]["cost"], 0.5, "{}", rows[0]);
+    assert_eq!(rows[0]["backend"], "fal");
 }
