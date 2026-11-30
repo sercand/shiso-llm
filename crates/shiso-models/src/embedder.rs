@@ -187,6 +187,12 @@ pub struct EmbedderInfo {
     pub truncations: Vec<usize>,
     /// The most positions one input may occupy.
     pub max_tokens: usize,
+    /// The positions every input occupies beyond its own parts: the markers
+    /// that open and close it. A text input of `n` ids occupies
+    /// `n + framing` positions, which is the number [`EmbedError::TooLong`]
+    /// compares with [`EmbedderInfo::max_tokens`]; a token count promised
+    /// before the model runs adds it so the two never disagree.
+    pub framing: usize,
     /// The task prompts the checkpoint was trained with, by name, as its
     /// sentence-transformers configuration spells them. Prepended to text.
     pub prompts: Vec<(String, String)>,

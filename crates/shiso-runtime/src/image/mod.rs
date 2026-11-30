@@ -21,8 +21,9 @@ mod worker;
 pub mod size;
 
 pub use core::{
-    MAX_IMAGES_PER_REQUEST, MAX_STEPS_PER_IMAGE, edit, edit_stream, generate, generate_stream,
-    preflight, validate, validate_edit, validate_edit_shape,
+    ImageRoute, MAX_IMAGES_PER_REQUEST, MAX_STEPS_PER_IMAGE, cutout, cutout_stream, edit,
+    edit_stream, generate, generate_stream, preflight, preflight_cutout, route, validate,
+    validate_cutout, validate_edit, validate_edit_shape,
 };
 
 use std::future::Future;
@@ -33,6 +34,7 @@ use shiso_vision::generator::{
     GeneratedImage, ImageGenError, ImageGenerationJob, ImageGenerator, ImageLimits, ImageStepEvent,
     InputReferenceImage,
 };
+use shiso_vision::matte::BackgroundRemover;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::AppError;
@@ -196,13 +198,35 @@ pub const UNLOADED_LIMITS: ImageLimits = ImageLimits {
     fixed_steps: None,
 };
 
-/// A queued generation and where its answer and its progress go.
+/// A queued job and where its answer goes.
 #[derive(Debug)]
 struct Queued {
-    job: ImageGenerationJob,
-    /// Where step events go for a streaming caller; `None` for a plain one.
-    progress: Option<mpsc::UnboundedSender<ImageStepEvent>>,
+    work: Work,
     reply: oneshot::Sender<Result<GeneratedImage, AppError>>,
+}
+
+/// What a queued job asks of the device.
+#[derive(Debug)]
+enum Work {
+    /// A generation (or an edit), and where its step events go for a
+    /// streaming caller; `None` for a plain one.
+    Generate {
+        job: ImageGenerationJob,
+        progress: Option<mpsc::UnboundedSender<ImageStepEvent>>,
+    },
+    /// The remover's cut-out of an encoded picture.
+    Cutout { picture: Vec<u8> },
+}
+
+/// The background remover served by a name of its own: a request naming
+/// `model_id` gets the remover's cut-out of its picture instead of a
+/// generation.
+#[derive(Debug, Clone)]
+pub struct CutoutDesc {
+    /// The remover, on the image backend beside the generator.
+    pub remover: Arc<dyn BackgroundRemover>,
+    /// The name it answers to on the wire.
+    pub model_id: String,
 }
 
 /// What the worker thread is started with.
@@ -217,6 +241,9 @@ pub struct ImageServiceDesc {
     pub max_queue: usize,
     /// Where per-generation profile reports go; `None` unless `--profile-dir`.
     pub profile: Option<crate::profile::ProfileSink>,
+    /// The background remover served by name; `None` serves generation
+    /// alone.
+    pub cutout: Option<CutoutDesc>,
 }
 
 /// The handle the HTTP handlers hold.
@@ -233,6 +260,8 @@ pub struct ImageService {
     /// operator's lower one.
     max_references: usize,
     max_upload_bytes: usize,
+    /// The name the remover answers to, when it is served by one.
+    cutout_id: Option<String>,
 }
 
 impl ImageService {
@@ -260,6 +289,7 @@ impl ImageService {
             max_references: desc.generator.max_references(),
             generator: Arc::clone(&desc.generator),
             max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
+            cutout_id: desc.cutout.as_ref().map(|cutout| cutout.model_id.clone()),
         };
         std::thread::Builder::new()
             .name("shiso-image".to_owned())
@@ -362,6 +392,43 @@ impl ImageService {
         &self.model_id
     }
 
+    /// The name the background remover answers to on the wire, when it is
+    /// served by one.
+    #[must_use]
+    pub fn cutout_model_id(&self) -> Option<&str> {
+        self.cutout_id.as_deref()
+    }
+
+    /// Queues a cut-out of the encoded `picture` and waits for it.
+    ///
+    /// # Errors
+    ///
+    /// The refusals of [`Self::admit_cutout`], and the remover's own:
+    /// [`AppError::BadRequest`] for a picture it cannot read or one over the
+    /// pixel cap, [`AppError::Internal`] for a device failure.
+    pub async fn cutout(&self, picture: Vec<u8>) -> Result<GeneratedImage, AppError> {
+        self.admit_cutout(picture)?.await
+    }
+
+    /// Queues a cut-out without waiting for it: [`Self::admit`] for the
+    /// remover, on the same queue and under the same bound, so a cut-out and
+    /// a generation never run on the device at once.
+    ///
+    /// # Errors
+    ///
+    /// [`AppError::Overloaded`] when the queue is full, and
+    /// [`AppError::Internal`] when no remover is served by name (a caller's
+    /// bug: check [`Self::cutout_model_id`] first) or the worker is gone.
+    pub fn admit_cutout(&self, picture: Vec<u8>) -> Result<ImageAnswer, AppError> {
+        if self.cutout_id.is_none() {
+            return Err(AppError::internal(
+                "a cut-out was asked of a service that serves no remover by name",
+                NoCutout,
+            ));
+        }
+        self.enqueue(Work::Cutout { picture })
+    }
+
     /// Whether a background remover is loaded, so `background: transparent`
     /// can be answered for any picture.
     #[must_use]
@@ -432,16 +499,17 @@ impl ImageService {
         // Checked before the queue: a job the generator would refuse must not
         // cost a waiting slot.
         job.validate(&self.limits).map_err(refuse)?;
+        self.enqueue(Work::Generate { job, progress })
+    }
+
+    /// Puts `work` on the queue, or refuses it now when the queue is full.
+    fn enqueue(&self, work: Work) -> Result<ImageAnswer, AppError> {
         let (reply, answer) = oneshot::channel();
         // `try_send`, not `send`: a full queue is refused now rather than
         // awaited, because an image that arrives behind a queue nobody
         // bounded is an answer no client is still waiting for.
         self.tx
-            .try_send(Queued {
-                job,
-                progress,
-                reply,
-            })
+            .try_send(Queued { work, reply })
             .map_err(|err| match err {
                 mpsc::error::TrySendError::Full(_queued) => AppError::Overloaded {
                     what: "the image queue is full",
@@ -518,6 +586,11 @@ pub fn refuse(error: ImageGenError) -> AppError {
 #[derive(Debug, thiserror::Error)]
 #[error("the image worker thread is not running")]
 struct WorkerGone;
+
+/// A cut-out was queued on a service that serves no remover by name.
+#[derive(Debug, thiserror::Error)]
+#[error("no background remover is served by name")]
+struct NoCutout;
 
 /// A generation panicked inside the generator.
 ///

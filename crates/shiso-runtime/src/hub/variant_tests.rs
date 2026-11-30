@@ -343,3 +343,49 @@ fn a_generation_config_role_binds_unless_the_option_was_given() {
     fill_options_from_variant(&mut args, vdir, variant, &recipe.name).expect("populates");
     assert_eq!(args.generation_config, Some(own));
 }
+
+/// The recipe's `serve_as` names the remover on the wire, unless the
+/// operator already named it.
+#[test]
+fn the_recipe_names_the_remover_unless_the_operator_did() {
+    let recipe: Recipe = serde_json::from_str(
+        r#"{
+          "schema_version": 1, "name": "qwen-test", "family": "qwen_image21",
+          "min_shiso_version": "0.1.0", "description": "x",
+          "tasks": ["image_generation"], "features": {},
+          "modalities": {"inputs": ["text"], "outputs": ["image"]},
+          "variants": [{
+            "key": "int8", "backends": ["metal"], "quant": "int8",
+            "requirements": {"min_ram_bytes": 1, "disk_bytes": 20},
+            "components": {
+              "image": {"provider": "huggingface", "repo": "o/img",
+                "revision": "3f1c2a9d8e7b6a5c4d3e2f1a0b9c8d7e6f5a4b3c",
+                "entry": "model.safetensors",
+                "files": [{"name": "model.safetensors", "size": 10,
+                  "sha256": "4b6f1e3a479a044b7d1be20042a969f6e01a88ccb21f37e19392e2d9b69b567a"}]},
+              "image_matte": {"provider": "huggingface", "repo": "o/matte",
+                "revision": "3f1c2a9d8e7b6a5c4d3e2f1a0b9c8d7e6f5a4b3c",
+                "entry": "model.safetensors", "serve_as": "birefnet-dynamic",
+                "files": [{"name": "model.safetensors", "size": 10,
+                  "sha256": "4b6f1e3a479a044b7d1be20042a969f6e01a88ccb21f37e19392e2d9b69b567a"}]}
+            }
+          }]
+        }"#,
+    )
+    .expect("recipe parses");
+    validate_recipe(&recipe, ValidationMode::Strict).expect("recipe validates");
+    let vdir = Path::new("/hub/models/qwen-test/int8");
+    let mut args = ServeOptions::default();
+    fill_options_from_variant(&mut args, vdir, &recipe.variants[0], &recipe.name)
+        .expect("populates");
+    assert_eq!(args.image_matte_id.as_deref(), Some("birefnet-dynamic"));
+    assert_eq!(args.image_model_id.as_deref(), Some("qwen-test"));
+
+    let mut args = ServeOptions {
+        image_matte_id: Some("cutout".to_owned()),
+        ..ServeOptions::default()
+    };
+    fill_options_from_variant(&mut args, vdir, &recipe.variants[0], &recipe.name)
+        .expect("populates");
+    assert_eq!(args.image_matte_id.as_deref(), Some("cutout"));
+}

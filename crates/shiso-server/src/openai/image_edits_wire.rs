@@ -150,8 +150,7 @@ impl EditRequest {
     ///
     /// # Errors
     ///
-    /// [`AppError::BadRequest`] for a missing prompt, a field that does not
-    /// parse, or a mask.
+    /// [`AppError::BadRequest`] for a field that does not parse, or a mask.
     pub fn from_fields(fields: Vec<Field>) -> Result<Self, AppError> {
         let mut references = Vec::new();
         let mut text = std::collections::HashMap::new();
@@ -167,10 +166,10 @@ impl EditRequest {
                 }
             }
         }
-        let prompt = text
-            .get("prompt")
-            .cloned()
-            .ok_or_else(|| invalid("the form has no 'prompt' field", "prompt"))?;
+        // Absent reads as empty, as on the JSON shape: the background remover
+        // takes no prompt, and an edit refuses a blank one through the job's
+        // own validation.
+        let prompt = text.get("prompt").cloned().unwrap_or_default();
         let stream = text
             .get("stream")
             .map(|raw| match raw.trim().to_ascii_lowercase().as_str() {

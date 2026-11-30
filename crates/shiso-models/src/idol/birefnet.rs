@@ -1,18 +1,25 @@
 //! The background remover: a picture with a background to its matte.
 //!
-//! A Swin-L backbone runs on the picture at 1024 and again at 512; each
-//! level's two answers are concatenated, the coarsest level is joined by the
-//! other three resampled to its size, and a squeeze block narrows it. A
-//! four-level decoder then climbs back to 1024, re-reading the picture at
+//! A Swin-L backbone runs on the picture at its working size and again at
+//! half of it; each level's two answers are concatenated, the coarsest level
+//! is joined by the other three resampled to its size, and a squeeze block
+//! narrows it. A four-level decoder then climbs back to the working size,
+//! re-reading the picture at
 //! every level (cut into patches the level's size and stacked on channels),
 //! gating each level by a predicted attention map, and answers one logit per
 //! pixel. The decoder blocks are ASPP blocks whose branches are modulated
 //! deformable convolutions.
 //!
-//! The picture is resampled to 1024 square on the way in and the matte back
-//! to the picture's own size on the way out, both bilinear with aligned
-//! corners, as the reference does: the matte is at the size it was handed,
-//! whatever that was.
+//! # Working size
+//!
+//! The picture is resampled to its working size on the way in and the matte
+//! back to the picture's own size on the way out, both bilinear with aligned
+//! corners, as the reference does, and both on the host: the device holds the
+//! working size alone, so what one picture costs it is bounded whatever was
+//! uploaded. The working size is [`InputSize`]'s: a fixed 1024 square for the
+//! splat pipeline, whose reference reads every picture so, or the picture's
+//! own shape for the image route, which the dynamic checkpoint was trained on
+//! (sides 256 to 2304).
 //!
 //! Every `BatchNorm` follows a convolution and runs with its running
 //! statistics, so it is folded into that convolution at load. The deformable
@@ -26,14 +33,25 @@ use shiso_core::DeviceBuffer;
 use shiso_vision::generator::ImageGenError;
 
 use super::nn::{Affine, bytes, host_lin, layer_norm, linear};
+use super::resample::{ResizeDesc, resize_bilinear_aligned};
 use super::splat_ops::{DeformCall, ResizeCall, SplatOps, WindowAttnCall};
 use crate::diffusion::lin::Lin;
 use crate::diffusion::ops::{Conv2dCall, GemmCall, LinWeight, Ops, Scratch, SliceExt, WeightKind};
 use crate::diffusion::weights::StStore;
 use shiso_vision::matte::BackgroundRemover;
 
-/// The side the network reads.
-const SIDE: usize = 1024;
+/// The side the splat pipeline's reference reads every picture at.
+pub(crate) const FIXED_SIDE: usize = 1024;
+/// The smallest side the dynamic checkpoint was trained on.
+const NATIVE_MIN_SIDE: usize = 256;
+/// The largest side the dynamic checkpoint was trained on; it also bounds the
+/// device memory one picture can take.
+const NATIVE_MAX_SIDE: usize = 2304;
+/// The grid every working side sits on. The backbone halves a side five times
+/// (the stride-4 patch embedding, then three merges) on the picture and on
+/// its half-scale copy, and this port pads neither, so the picture's side must
+/// be a multiple of 2 x 32, not the reference's 32.
+const NATIVE_MULTIPLE: usize = 64;
 /// `BatchNorm` and `LayerNorm` epsilon (both modules' defaults).
 const NORM_EPS: f32 = 1e-5;
 /// Swin's window.
@@ -142,6 +160,67 @@ fn load_conv(
     })
 }
 
+/// The 1x1 read-out convolution at `name`, split by input channel into the
+/// part over the first `in_c - tail` channels (keeping the bias) and the part
+/// over the last `tail` (no bias).
+///
+/// Its input is the concatenation of two fields, so it is the sum of the two
+/// parts over each; the decoder uses that to run the first part before the
+/// field it reads is resampled to the picture's size.
+fn split_readout(
+    store: &StStore,
+    ops: &Ops,
+    name: &str,
+    tail: usize,
+) -> Result<(Conv, Conv), ImageGenError> {
+    let wname = format!("{name}.weight");
+    let shape = store.require(&wname)?.shape.clone();
+    let [out_c, in_c, 1, 1] = shape.as_slice() else {
+        return Err(ImageGenError::Checkpoint(format!(
+            "{wname} is {shape:?}, not a 1x1 read-out"
+        )));
+    };
+    let (out_c, in_c) = (
+        usize::try_from(*out_c).map_err(|e| ImageGenError::Checkpoint(e.to_string()))?,
+        usize::try_from(*in_c).map_err(|e| ImageGenError::Checkpoint(e.to_string()))?,
+    );
+    let head = in_c.checked_sub(tail).filter(|&h| h > 0).ok_or_else(|| {
+        ImageGenError::Checkpoint(format!(
+            "{wname} reads {in_c} channels, too few to split off {tail}"
+        ))
+    })?;
+    let w = store.f32_vec(&wname)?;
+    let bname = format!("{name}.bias");
+    let b = if store.contains(&bname) {
+        store.f32_vec(&bname)?
+    } else {
+        vec![0.0; out_c]
+    };
+    let (mut first, mut second) = (
+        Vec::with_capacity(out_c * head),
+        Vec::with_capacity(out_c * tail),
+    );
+    for row in w.chunks_exact(in_c) {
+        first.extend_from_slice(&row[..head]);
+        second.extend_from_slice(&row[head..]);
+    }
+    let conv = |w: &[f32], b: &[f32], in_c: usize| -> Result<Conv, ImageGenError> {
+        Ok(Conv {
+            w: ops.upload_f32("birefnet conv", w)?,
+            bias: ops.upload_f32("birefnet conv", b)?,
+            out_c,
+            in_c,
+            k: 1,
+            stride: 1,
+            pad: 0,
+        })
+    };
+    Ok((
+        conv(&first, &b, head)?,
+        conv(&second, &vec![0.0; out_c], tail)?,
+    ))
+}
+
 /// One modulated deformable convolution with its `BatchNorm` folded in.
 #[derive(Debug)]
 struct Deform {
@@ -202,6 +281,7 @@ struct SwinLayer {
 #[derive(Debug)]
 pub struct BiRefNet {
     ops: SplatOps,
+    input: InputSize,
     patch_embed: Conv,
     patch_norm: Affine,
     layers: Vec<SwinLayer>,
@@ -210,7 +290,35 @@ pub struct BiRefNet {
     blocks: [DecBlock; 4],
     lateral: [Conv; 3],
     gdt: [(Conv, Conv); 3],
-    conv_out: Conv,
+    /// The read-out 1x1 convolution split by its input channels: the half
+    /// that reads the decoder's last level (with the bias) and the half that
+    /// reads the picture's own features. See [`BiRefNet::decoder`].
+    readout: (Conv, Conv),
+}
+
+/// The size the network reads a picture at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputSize {
+    /// Every picture resampled to this square, as the splat pipeline's
+    /// reference does: its parity rests on it.
+    Fixed(usize),
+    /// The picture's own shape, as the dynamic checkpoint was trained on
+    /// (sides 256 to 2304): its aspect kept, scaled into that range, each
+    /// side rounded to the nearest multiple of 64.
+    Native,
+}
+
+impl InputSize {
+    /// The `(height, width)` the network reads a `h` x `w` picture at.
+    fn working(self, h: usize, w: usize) -> (usize, usize) {
+        match self {
+            Self::Fixed(side) => (side, side),
+            Self::Native => {
+                let (ww, wh) = native_working_size(w, h);
+                (wh, ww)
+            }
+        }
+    }
 }
 
 fn load_deform(store: &StStore, ops: &Ops, base: &str, k: usize) -> Result<Deform, ImageGenError> {
@@ -364,7 +472,11 @@ impl BiRefNet {
     ///
     /// [`ImageGenError::Checkpoint`] for a tensor of another shape, and
     /// [`ImageGenError::Backend`] for a device without the `splat` kernels.
-    pub(crate) fn load(path: &Path, ops: Arc<Ops>) -> Result<Self, ImageGenError> {
+    pub(crate) fn load(
+        path: &Path,
+        ops: Arc<Ops>,
+        input: InputSize,
+    ) -> Result<Self, ImageGenError> {
         let store = StStore::open_files(&[path.to_path_buf()])?;
         let o = &*ops;
         let dims = [192usize, 384, 768, 1536];
@@ -438,18 +550,20 @@ impl BiRefNet {
                 (1, 0, 1.0),
             )
         };
+        let ipt = [
+            simple("ipt_blk1")?,
+            simple("ipt_blk2")?,
+            simple("ipt_blk3")?,
+            simple("ipt_blk4")?,
+            simple("ipt_blk5")?,
+        ];
+        let img_c = ipt[0].conv_out.out_c;
         Ok(Self {
             patch_embed: load_conv(&store, o, "bb.patch_embed.proj", None, (4, 0, 1.0))?,
             patch_norm: Affine::load(&store, o, "bb.patch_embed.norm")?,
             layers,
             squeeze: load_dec_block(&store, o, "squeeze_module.0")?,
-            ipt: [
-                simple("ipt_blk1")?,
-                simple("ipt_blk2")?,
-                simple("ipt_blk3")?,
-                simple("ipt_blk4")?,
-                simple("ipt_blk5")?,
-            ],
+            ipt,
             blocks: [
                 load_dec_block(&store, o, "decoder.decoder_block1")?,
                 load_dec_block(&store, o, "decoder.decoder_block2")?,
@@ -458,8 +572,9 @@ impl BiRefNet {
             ],
             lateral: [lateral(2)?, lateral(3)?, lateral(4)?],
             gdt: [gdt(2)?, gdt(3)?, gdt(4)?],
-            conv_out: load_conv(&store, o, "decoder.conv_out1.0", None, (1, 0, 1.0))?,
+            readout: split_readout(&store, o, "decoder.conv_out1.0", img_c)?,
             ops: SplatOps::new(ops)?,
+            input,
         })
     }
 
@@ -467,8 +582,28 @@ impl BiRefNet {
         self.ops.ops()
     }
 
+    /// Hands the pool's dead buffers back to the device between stages.
+    ///
+    /// The device is drained first: work encoded but not yet run may still
+    /// read a buffer that went back to the pool, and freeing it under that
+    /// work answered an all-zero matte (measured on an M1 Max, the first
+    /// 4000 x 3000 picture after load). A drain per stage costs a few
+    /// milliseconds against a forward of seconds.
+    fn release_dead(&self) -> Result<(), ImageGenError> {
+        self.ops()
+            .backend()
+            .sync()
+            .map_err(|e| ImageGenError::Backend(e.to_string()))?;
+        self.ops().trim_pool();
+        Ok(())
+    }
+
     /// The matte's probabilities for a `(3, h, w)` picture in `[0, 1]`,
     /// `(h, w)` in `[0, 1]`.
+    ///
+    /// The picture is resampled to the working size and the matte back on the
+    /// host (see [`super::resample`]), so the device holds the working size
+    /// alone whatever the picture's.
     ///
     /// # Errors
     ///
@@ -480,55 +615,74 @@ impl BiRefNet {
         w: usize,
     ) -> Result<Vec<f32>, ImageGenError> {
         let ops = self.ops();
-        let input = ops.upload_scratch("birefnet input", rgb)?;
-        let square = Shape {
+        let (work_h, work_w) = self.input.working(h, w);
+        if work_h % NATIVE_MULTIPLE != 0 || work_w % NATIVE_MULTIPLE != 0 {
+            return Err(ImageGenError::Backend(format!(
+                "a {work_w}x{work_h} working size is off the remover's {NATIVE_MULTIPLE}-pixel grid"
+            )));
+        }
+        let work = Shape {
             c: 3,
-            h: SIDE,
-            w: SIDE,
+            h: work_h,
+            w: work_w,
         };
-        let x = self.resize(input.view(), Shape { c: 3, h, w }, square)?;
-        drop(input);
+        let mut normed = resize_bilinear_aligned(
+            rgb,
+            &ResizeDesc {
+                channels: 3,
+                in_h: h,
+                in_w: w,
+                out_h: work.h,
+                out_w: work.w,
+            },
+        );
         // The ImageNet affine, plane by plane, on the host: the decoder reads
-        // the normalised square there anyway to cut it into patches.
-        let mut normed = ops.download("birefnet input", x.view(), square.len())?;
-        for (c, plane) in normed.chunks_exact_mut(square.plane()).enumerate() {
+        // the normalised picture there anyway to cut it into patches.
+        for (c, plane) in normed.chunks_exact_mut(work.plane()).enumerate() {
             for v in plane {
                 *v = (*v - MEAN[c]) / STD[c];
             }
         }
         let x = ops.upload_scratch("birefnet input", &normed)?;
-        let logits = self.forward(&x, &normed)?;
+        let logits = self.forward(&x, &normed, work)?;
+        drop(x);
         self.ops
-            .sigmoid("birefnet out", logits.view(), logits.view(), square.plane())?;
-        let mask = self.resize(
-            logits.view(),
-            Shape { c: 1, ..square },
-            Shape { c: 1, h, w },
-        )?;
-        let out = ops.download("birefnet readback", mask.view(), h * w)?;
+            .sigmoid("birefnet out", logits.view(), logits.view(), work.plane())?;
+        let mask = ops.download("birefnet readback", logits.view(), work.plane())?;
+        drop(logits);
         ops.trim_pool();
+        let out = resize_bilinear_aligned(
+            &mask,
+            &ResizeDesc {
+                channels: 1,
+                in_h: work.h,
+                in_w: work.w,
+                out_h: h,
+                out_w: w,
+            },
+        );
         if out.iter().any(|v| !v.is_finite()) {
             return Err(ImageGenError::Backend("the matte is not finite".to_owned()));
         }
         Ok(out)
     }
 
-    /// The network on the normalised 1024 square (`x` on the device and
-    /// `host` its host copy, which the decoder cuts into patches): one logit
-    /// per pixel.
-    fn forward<'o>(&'o self, x: &DeviceBuffer, host: &[f32]) -> Result<Scratch<'o>, ImageGenError> {
-        let square = Shape {
-            c: 3,
-            h: SIDE,
-            w: SIDE,
-        };
-        let full = self.backbone(x.view(), square)?;
+    /// The network on the normalised picture at its working size `work`
+    /// (`x` on the device and `host` its host copy, which the decoder cuts
+    /// into patches): one logit per pixel of `work`.
+    fn forward<'o>(
+        &'o self,
+        x: &DeviceBuffer,
+        host: &[f32],
+        work: Shape,
+    ) -> Result<Scratch<'o>, ImageGenError> {
+        let full = self.backbone(x.view(), work)?;
         let half_shape = Shape {
             c: 3,
-            h: SIDE / 2,
-            w: SIDE / 2,
+            h: work.h / 2,
+            w: work.w / 2,
         };
-        let half_input = self.resize(x.view(), square, half_shape)?;
+        let half_input = self.resize(x.view(), work, half_shape)?;
         let half = self.backbone(half_input.view(), half_shape)?;
         drop(half_input);
         // Each level: its own answer, then the half-scale answer resampled up.
@@ -554,13 +708,19 @@ impl BiRefNet {
         drop(ups);
         let (p4, p4s) = self.dec_block(&self.squeeze, x4.view(), x4_shape)?;
         drop(x4);
-        self.decoder(host, &levels, (p4, p4s))
+        // The pool keeps every freed buffer for a later one of the same
+        // size, and the stages' sizes barely repeat: handed back between
+        // stages, the dead ones stop counting against the device.
+        self.release_dead()?;
+        self.decoder(host, work, &levels, (p4, p4s))
     }
 
-    /// The decoder: four levels from the squeezed coarsest field up to 1024.
+    /// The decoder: four levels from the squeezed coarsest field up to the
+    /// working size `work`.
     fn decoder<'o>(
         &'o self,
         host: &[f32],
+        work: Shape,
         levels: &[(Scratch<'o>, Shape)],
         start: (Scratch<'o>, Shape),
     ) -> Result<Scratch<'o>, ImageGenError> {
@@ -568,7 +728,7 @@ impl BiRefNet {
         // Level 4 (the coarsest) up to level 1: picture patches, the block,
         // the gate, then up a level plus the lateral of the level above.
         for level in (1..=4usize).rev() {
-            let (patches, pshape) = self.patches(host, ps)?;
+            let (patches, pshape) = self.patches(host, work, ps)?;
             let (conv_in, conv_in_s) = self.simple(&self.ipt[level], patches.view(), pshape)?;
             drop(patches);
             let (joined, js) = self.concat(&[(p.view(), ps), (conv_in.view(), conv_in_s)])?;
@@ -576,19 +736,7 @@ impl BiRefNet {
             let (out, os) = self.dec_block(&self.blocks[level - 1], joined.view(), js)?;
             drop(joined);
             if level == 1 {
-                // The finest level is resampled to the picture's side, joined
-                // by the picture itself, and read out.
-                let side = Shape {
-                    c: os.c,
-                    h: SIDE,
-                    w: SIDE,
-                };
-                let up = self.resize(out.view(), os, side)?;
-                let (patches, pshape) = self.patches(host, side)?;
-                let (img, imgs) = self.simple(&self.ipt[0], patches.view(), pshape)?;
-                let (joined, js) = self.concat(&[(up.view(), side), (img.view(), imgs)])?;
-                let (logits, _) = self.conv(&self.conv_out, joined.view(), js)?;
-                return Ok(logits);
+                return self.read_out(host, work, &out, os);
             }
             let (gdt_conv, gdt_head) = &self.gdt[level - 2];
             let (g, gs) = self.conv(gdt_conv, out.view(), os)?;
@@ -628,6 +776,7 @@ impl BiRefNet {
                 lat_s.c * lat_s.plane(),
             )?;
             p = summed;
+            self.release_dead()?;
             ps = Shape {
                 c: lat_s.c,
                 ..*lat_s
@@ -638,10 +787,60 @@ impl BiRefNet {
         ))
     }
 
-    /// The picture cut into patches the size of `target`'s grid, stacked on
-    /// channels: `(3 * g * g, target.h, target.w)` with `g = 1024 / target.h`.
-    fn patches(&self, host: &[f32], target: Shape) -> Result<(Scratch<'_>, Shape), ImageGenError> {
-        let (hg, wg) = (SIDE / target.h, SIDE / target.w);
+    /// The finest level's read-out: one logit per pixel of `work`.
+    ///
+    /// The reference resamples the level (`os.c` channels, a quarter of the
+    /// side) to the picture's size, joins the picture's own features, and
+    /// reads both out with a 1x1 convolution. A 1x1 convolution over a join
+    /// is the sum of its two halves over each part, and the half over the
+    /// level commutes with the bilinear resample (both are linear, and the
+    /// resample's weights sum to one, so the bias passes through), so the
+    /// level is read out at its own size and only its single channel is
+    /// resampled. The same logits to rounding, without the `os.c + 48 +
+    /// os.c + 48` channels at the picture's size the join would hold: about
+    /// 10 GiB at 2304 x 2304.
+    fn read_out(
+        &self,
+        host: &[f32],
+        work: Shape,
+        out: &Scratch<'_>,
+        os: Shape,
+    ) -> Result<Scratch<'_>, ImageGenError> {
+        self.release_dead()?;
+        let (head, tail) = &self.readout;
+        let (level, level_s) = self.conv(head, out.view(), os)?;
+        let side = Shape {
+            c: level_s.c,
+            ..work
+        };
+        let up = self.resize(level.view(), level_s, side)?;
+        drop(level);
+        let (patches, pshape) = self.patches(host, work, work)?;
+        let (img, imgs) = self.simple(&self.ipt[0], patches.view(), pshape)?;
+        drop(patches);
+        let (picture, _) = self.conv(tail, img.view(), imgs)?;
+        drop(img);
+        self.ops().add(
+            "birefnet read-out",
+            up.view(),
+            up.view(),
+            picture.view(),
+            side.len(),
+        )?;
+        Ok(up)
+    }
+
+    /// The picture (`host`, at the working size `work`) cut into patches the
+    /// size of `target`'s grid, stacked on channels:
+    /// `(3 * hg * wg, target.h, target.w)` with `hg = work.h / target.h` and
+    /// `wg = work.w / target.w`.
+    fn patches(
+        &self,
+        host: &[f32],
+        work: Shape,
+        target: Shape,
+    ) -> Result<(Scratch<'_>, Shape), ImageGenError> {
+        let (hg, wg) = (work.h / target.h, work.w / target.w);
         let (h, w) = (target.h, target.w);
         let mut out = vec![0.0f32; 3 * hg * wg * h * w];
         for c in 0..3 {
@@ -649,7 +848,7 @@ impl BiRefNet {
                 for gj in 0..wg {
                     let ch = (c * hg + gi) * wg + gj;
                     for y in 0..h {
-                        let src = (c * SIDE + gi * h + y) * SIDE + gj * w;
+                        let src = (c * work.h + gi * h + y) * work.w + gj * w;
                         out[(ch * h + y) * w..(ch * h + y + 1) * w]
                             .copy_from_slice(&host[src..src + w]);
                     }
@@ -1038,7 +1237,7 @@ impl BiRefNet {
 
 #[expect(
     clippy::cast_precision_loss,
-    reason = "a plane of at most 1024 x 1024 pixels is exact in f32"
+    reason = "a plane of at most 2304 x 2304 pixels is exact in f32"
 )]
 fn plane_f32(s: Shape) -> f32 {
     s.plane() as f32
@@ -1065,5 +1264,63 @@ impl BackgroundRemover for BiRefNet {
             .iter()
             .map(|p| (p.clamp(0.0, 1.0) * 255.0) as u8)
             .collect())
+    }
+}
+
+/// The working size for a `w` x `h` picture in [`InputSize::Native`] mode,
+/// as `(work_w, work_h)`: see [`InputSize::Native`].
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "picture sides are far below f64's exact-integer range, and the rounded count is non-negative"
+)]
+pub(crate) fn native_working_size(w: usize, h: usize) -> (usize, usize) {
+    let (long, short) = (w.max(h) as f64, w.min(h).max(1) as f64);
+    let (min, max) = (NATIVE_MIN_SIDE as f64, NATIVE_MAX_SIDE as f64);
+    // The long side's bound wins: an aspect too extreme for both keeps the
+    // ceiling and lets the short side clamp up to the floor below.
+    let scale = if long > max {
+        max / long
+    } else if short < min {
+        (min / short).min(max / long)
+    } else {
+        1.0
+    };
+    let side = |v: usize| {
+        let grid = (v as f64 * scale / NATIVE_MULTIPLE as f64).round() as usize;
+        (grid * NATIVE_MULTIPLE).clamp(NATIVE_MIN_SIDE, NATIVE_MAX_SIDE)
+    };
+    (side(w), side(h))
+}
+
+#[cfg(test)]
+mod native_size_tests {
+    use super::native_working_size;
+
+    #[test]
+    fn native_size_keeps_a_square_that_is_already_on_the_grid() {
+        assert_eq!(native_working_size(1024, 1024), (1024, 1024));
+    }
+
+    #[test]
+    fn native_size_scales_a_large_photo_down_to_the_trained_ceiling() {
+        assert_eq!(native_working_size(4000, 3000), (2304, 1728));
+    }
+
+    #[test]
+    fn native_size_scales_a_tiny_picture_up_to_the_floor() {
+        assert_eq!(native_working_size(100, 50), (512, 256));
+    }
+
+    #[test]
+    fn native_size_rounds_each_side_to_64() {
+        assert_eq!(native_working_size(1000, 700), (1024, 704));
+    }
+
+    #[test]
+    fn an_extreme_aspect_keeps_the_long_bound() {
+        assert_eq!(native_working_size(10000, 100), (2304, 256));
+        assert_eq!(native_working_size(100, 10000), (256, 2304));
     }
 }

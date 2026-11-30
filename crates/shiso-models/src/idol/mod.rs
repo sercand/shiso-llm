@@ -22,6 +22,7 @@ pub(crate) mod nn;
 pub mod octree;
 pub mod ply;
 pub mod preprocess;
+pub(crate) mod resample;
 pub mod sampler;
 pub(crate) mod splat_ops;
 

@@ -1,7 +1,9 @@
 //! The image thread: take a job, run it to its end, report.
 //!
-//! One generation at a time, in arrival order: a denoising step saturates the
-//! device, so interleaving two would make both slower and double the peak.
+//! One job at a time - a generation, an edit or a cut-out - in arrival
+//! order: a denoising step saturates the device, so interleaving two would
+//! make both slower and double the peak, and a cut-out beside a generation
+//! would need room the image model's residency was not planned around.
 //! The loop ends when every service handle is dropped, which is when the
 //! process is done serving.
 
@@ -11,24 +13,35 @@ use std::time::Instant;
 use shiso_vision::generator::ImageStepEvent;
 use tokio::sync::mpsc;
 
-use super::{GeneratorPanicked, ImageServiceDesc, Queued, refuse};
+use super::{GeneratorPanicked, ImageServiceDesc, NoCutout, Queued, Work, refuse};
 use crate::error::AppError;
 
 /// The thread body: runs until every service handle is gone.
 pub(super) fn run_worker(desc: &ImageServiceDesc, mut rx: mpsc::Receiver<Queued>) {
     let mut served: u64 = 0;
     while let Some(request) = rx.blocking_recv() {
-        let Queued {
-            job,
-            progress,
-            reply,
-        } = request;
+        let Queued { work, reply } = request;
         // A caller that hung up while its job waited is not worth a full
         // generation: nothing is listening for the answer any more.
         if reply.is_closed() {
             continue;
         }
         let began = Instant::now();
+        let (job, progress) = match work {
+            Work::Generate { job, progress } => (job, progress),
+            Work::Cutout { picture } => {
+                served += 1;
+                let outcome = run_cutout(desc, &picture, served);
+                tracing::info!(
+                    seconds = began.elapsed().as_secs_f64(),
+                    ok = outcome.is_ok(),
+                    kind = "cutout",
+                    "image job finished"
+                );
+                let _gone = reply.send(outcome);
+                continue;
+            }
+        };
         let emit = progress.as_ref().map(|sink| {
             move |event: ImageStepEvent| {
                 // A streaming caller that stopped reading does not stop the
@@ -52,29 +65,7 @@ pub(super) fn run_worker(desc: &ImageServiceDesc, mut rx: mpsc::Receiver<Queued>
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             desc.generator.generate(&job, progress_cb)
         }));
-        let outcome = match outcome {
-            Ok(Ok(image)) => Ok(image),
-            Ok(Err(error)) => Err(refuse(error)),
-            Err(payload) => {
-                // The payload is whatever `panic!` was handed; the two
-                // string forms are almost all of it, and the named fallback
-                // keeps a non-string payload (a `panic_any` of some struct,
-                // say) from erasing the fact of the panic from the log.
-                let detail = payload
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_owned())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "panicked with non-string payload".to_owned());
-                tracing::error!(
-                    detail = detail.as_str(),
-                    "an image generation panicked; the worker goes on"
-                );
-                Err(AppError::internal(
-                    "image generation panicked",
-                    GeneratorPanicked,
-                ))
-            }
-        };
+        let outcome = settle(outcome);
         if let Some(region) = region
             && let Some(sink) = desc.profile.as_ref()
         {
@@ -83,10 +74,68 @@ pub(super) fn run_worker(desc: &ImageServiceDesc, mut rx: mpsc::Receiver<Queued>
         tracing::info!(
             seconds = began.elapsed().as_secs_f64(),
             ok = outcome.is_ok(),
-            "image generation finished"
+            kind = "generation",
+            "image job finished"
         );
         // `Err` here is a caller that hung up mid-generation; there is
         // nowhere left to report to.
         let _gone = reply.send(outcome);
+    }
+}
+
+/// One cut-out on this thread, under the same panic guard and profile region
+/// a generation gets.
+fn run_cutout(
+    desc: &ImageServiceDesc,
+    picture: &[u8],
+    served: u64,
+) -> Result<shiso_vision::generator::GeneratedImage, AppError> {
+    let Some(cutout) = desc.cutout.as_ref() else {
+        return Err(AppError::internal(
+            "a cut-out reached a worker that serves no remover by name",
+            NoCutout,
+        ));
+    };
+    let region = desc
+        .profile
+        .as_ref()
+        .and_then(|sink| sink.begin(format!("{served:06}")));
+    let outcome = settle(catch_unwind(AssertUnwindSafe(|| {
+        shiso_models::matted::cut_out(cutout.remover.as_ref(), picture)
+    })));
+    if let Some(region) = region
+        && let Some(sink) = desc.profile.as_ref()
+    {
+        sink.end(region, "cutout");
+    }
+    outcome
+}
+
+/// A job's outcome as its caller's answer: the generator's own refusal
+/// mapped to its status, a panic to a 500 that keeps the thread alive.
+fn settle(
+    outcome: std::thread::Result<
+        Result<shiso_vision::generator::GeneratedImage, shiso_vision::generator::ImageGenError>,
+    >,
+) -> Result<shiso_vision::generator::GeneratedImage, AppError> {
+    match outcome {
+        Ok(Ok(image)) => Ok(image),
+        Ok(Err(error)) => Err(refuse(error)),
+        Err(payload) => {
+            // The payload is whatever `panic!` was handed; the two string
+            // forms are almost all of it, and the named fallback keeps a
+            // non-string payload (a `panic_any` of some struct, say) from
+            // erasing the fact of the panic from the log.
+            let detail = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "panicked with non-string payload".to_owned());
+            tracing::error!(
+                detail = detail.as_str(),
+                "an image job panicked; the worker goes on"
+            );
+            Err(AppError::internal("image job panicked", GeneratorPanicked))
+        }
     }
 }

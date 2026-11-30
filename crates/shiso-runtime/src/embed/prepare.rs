@@ -247,6 +247,7 @@ mod tests {
             dim: 4,
             truncations: vec![4],
             max_tokens: 16,
+            framing: 2,
             prompts: vec![
                 (
                     "SearchQuery".to_owned(),

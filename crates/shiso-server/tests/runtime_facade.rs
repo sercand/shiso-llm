@@ -146,6 +146,7 @@ fn image_runtime() -> Runtime {
         model_id: "mock-flux".to_owned(),
         max_queue: 4,
         profile: None,
+        cutout: None,
     })
     .expect("the image service starts");
     Runtime::from_state(AppState::without_language_model().with_image(service), None)

@@ -289,9 +289,12 @@ fn planar(image: &image::RgbImage) -> Vec<f32> {
 
 /// Opens the background remover.
 fn open_matte(path: &Path, ops: &Arc<Ops>) -> Result<Box<dyn BackgroundRemover>, ImageGenError> {
+    // The splat reference reads every picture at a 1024 square; its parity
+    // rests on the same here.
     Ok(Box::new(super::birefnet::BiRefNet::load(
         path,
         Arc::clone(ops),
+        super::birefnet::InputSize::Fixed(super::birefnet::FIXED_SIDE),
     )?))
 }
 

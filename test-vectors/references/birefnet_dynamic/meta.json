@@ -1,0 +1,11 @@
+{
+  "width": 1500,
+  "height": 1000,
+  "work_width": 1472,
+  "work_height": 1024,
+  "repo": "ZhengPeng7/BiRefNet_dynamic",
+  "revision": "280306042f57b7a33854319da62fd86aaa89ec4c",
+  "torch": "2.15.0",
+  "transformers": "5.24.1",
+  "alpha": "uint8, row-major, (pred.clamp(0, 1) * 255) truncated"
+}

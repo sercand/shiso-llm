@@ -35,6 +35,7 @@ fn make_test_recipe() -> Recipe {
         Role::Base,
         Component {
             provider: Provider::HuggingFace,
+            serve_as: None,
             repo: Some("shiso/test-model".to_string()),
             revision: Some(CommitSha::parse("3f1c2a9d8e7b6a5c4d3e2f1a0b9c8d7e6f5a4b3c").unwrap()),
             entry: None,
@@ -388,6 +389,7 @@ fn single_repo_variant() -> Variant {
         Role::Base,
         Component {
             provider: Provider::HuggingFace,
+            serve_as: None,
             repo: Some("shiso/test-gguf".to_string()),
             revision: Some(CommitSha::parse("3f1c2a9d8e7b6a5c4d3e2f1a0b9c8d7e6f5a4b3c").unwrap()),
             entry: Some("model.gguf".to_string()),
@@ -402,6 +404,7 @@ fn single_repo_variant() -> Variant {
         Role::Config,
         Component {
             provider: Provider::HuggingFace,
+            serve_as: None,
             repo: Some("shiso/test-upstream".to_string()),
             revision: Some(CommitSha::parse("3f1c2a9d8e7b6a5c4d3e2f1a0b9c8d7e6f5a4b3c").unwrap()),
             entry: Some("config.json".to_string()),
@@ -569,6 +572,7 @@ fn image_variant() -> Variant {
     };
     let component = |repo: &str, entry: Option<&str>, files: Vec<FileEntry>| Component {
         provider: Provider::HuggingFace,
+        serve_as: None,
         repo: Some(repo.to_string()),
         revision: Some(CommitSha::parse("3f1c2a9d8e7b6a5c4d3e2f1a0b9c8d7e6f5a4b3c").unwrap()),
         entry: entry.map(str::to_string),
@@ -960,6 +964,7 @@ fn hub_vocab_variant() -> Variant {
         Role::DraftVocab,
         Component {
             provider: Provider::Shiso,
+            serve_as: None,
             repo: None,
             revision: None,
             entry: Some("draft_vocab_counts.txt".to_string()),
@@ -1278,6 +1283,7 @@ fn image_matte_role_parses_and_names_its_flag() {
 fn image_matte_is_a_part_of_an_image_variant() {
     let matte = || Component {
         provider: Provider::HuggingFace,
+        serve_as: None,
         repo: Some("shiso/test-matte".to_string()),
         revision: Some(CommitSha::parse("3f1c2a9d8e7b6a5c4d3e2f1a0b9c8d7e6f5a4b3c").unwrap()),
         entry: Some("model.safetensors".to_string()),
@@ -1304,4 +1310,93 @@ fn image_matte_is_a_part_of_an_image_variant() {
     recipe.variants = vec![variant];
     let err = validate_recipe(&recipe, ValidationMode::Strict).unwrap_err();
     assert!(err.to_string().contains("requires 'image'"), "{err}");
+}
+
+/// An image variant with a background remover that answers to `serve_as`.
+fn image_recipe_serving_matte_as(serve_as: Option<&str>) -> Recipe {
+    let mut recipe = make_test_recipe();
+    let mut variant = image_variant();
+    variant.components.insert(
+        Role::ImageMatte,
+        Component {
+            provider: Provider::HuggingFace,
+            serve_as: serve_as.map(str::to_string),
+            repo: Some("shiso/test-matte".to_string()),
+            revision: Some(CommitSha::parse("3f1c2a9d8e7b6a5c4d3e2f1a0b9c8d7e6f5a4b3c").unwrap()),
+            entry: Some("model.safetensors".to_string()),
+            files: vec![FileEntry {
+                name: "model.safetensors".to_string(),
+                size: 10,
+                sha256: Sha256::parse(
+                    "4b6f1e3a479a044b7d1be20042a969f6e01a88ccb21f37e19392e2d9b69b567a",
+                )
+                .unwrap(),
+                binds: None,
+            }],
+        },
+    );
+    variant.requirements.disk_bytes += 10;
+    recipe.variants = vec![variant];
+    recipe
+}
+
+#[test]
+fn serve_as_round_trips_on_an_image_matte_component() {
+    let recipe = image_recipe_serving_matte_as(Some("birefnet-dynamic"));
+    validate_recipe(&recipe, ValidationMode::Strict).expect("a served remover");
+    let json = serde_json::to_string(&recipe).unwrap();
+    assert!(json.contains(r#""serve_as":"birefnet-dynamic""#), "{json}");
+    let back: Recipe = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        back.variants[0].components[&Role::ImageMatte]
+            .serve_as
+            .as_deref(),
+        Some("birefnet-dynamic")
+    );
+    // Absent is absent, not an empty name.
+    let plain = serde_json::to_string(&image_recipe_serving_matte_as(None)).unwrap();
+    assert!(!plain.contains("serve_as"), "{plain}");
+}
+
+#[test]
+fn serve_as_on_another_role_is_refused() {
+    let mut recipe = image_recipe_serving_matte_as(None);
+    recipe.variants[0]
+        .components
+        .get_mut(&Role::ImageAssets)
+        .expect("the image variant has assets")
+        .serve_as = Some("assets".to_string());
+    let err = validate_recipe(&recipe, ValidationMode::Strict).unwrap_err();
+    let text = err.to_string();
+    assert!(
+        text.contains("serve_as") && text.contains("image_assets"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_empty_serve_as_is_refused() {
+    for name in ["", "  "] {
+        let recipe = image_recipe_serving_matte_as(Some(name));
+        let err = validate_recipe(&recipe, ValidationMode::Strict).unwrap_err();
+        assert!(err.to_string().contains("serve_as"), "{name:?}: {err}");
+    }
+}
+
+#[test]
+fn serve_as_colliding_with_the_recipe_name_or_an_alias_is_refused() {
+    let mut recipe = image_recipe_serving_matte_as(None);
+    let own = recipe.name.as_str().to_string();
+    recipe.variants[0]
+        .components
+        .get_mut(&Role::ImageMatte)
+        .unwrap()
+        .serve_as = Some(own.clone());
+    let err = validate_recipe(&recipe, ValidationMode::Strict).unwrap_err();
+    assert!(err.to_string().contains(&own), "{err}");
+
+    let mut recipe = image_recipe_serving_matte_as(Some("remover"));
+    recipe.aliases = vec![ModelName::parse("remover").unwrap()];
+    let err = validate_recipe(&recipe, ValidationMode::Strict).unwrap_err();
+    assert!(err.to_string().contains("remover"), "{err}");
 }

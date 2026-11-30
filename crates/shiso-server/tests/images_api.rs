@@ -246,6 +246,7 @@ fn state_with_limits(
         model_id: "mock-flux".to_owned(),
         max_queue: 8,
         profile: None,
+        cutout: None,
     })
     .expect("starts image service");
     let state = Arc::new(AppState::without_language_model().with_image(service));
@@ -605,6 +606,7 @@ async fn a_buffered_request_that_meets_a_full_queue_is_all_or_nothing() {
         model_id: "mock-flux".to_owned(),
         max_queue: 1,
         profile: None,
+        cutout: None,
     })
     .expect("starts image service");
     // Occupy the worker first: the generator blocks inside this job until
@@ -721,6 +723,7 @@ async fn a_streamed_head_arrives_at_admission_not_at_the_first_partial() {
         model_id: "mock-flux".to_owned(),
         max_queue: 8,
         profile: None,
+        cutout: None,
     })
     .expect("starts image service");
     let state = Arc::new(AppState::without_language_model().with_image(service));
@@ -850,6 +853,7 @@ async fn a_stream_that_fails_after_its_first_image_ends_with_an_error_frame() {
         model_id: "mock-flux".to_owned(),
         max_queue: 8,
         profile: None,
+        cutout: None,
     })
     .expect("starts image service");
     let state = Arc::new(AppState::without_language_model().with_image(service));
@@ -1245,4 +1249,170 @@ async fn transparent_without_remover_is_400_even_streaming() {
     let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON");
     assert_eq!(body["error"]["param"], "background", "{body}");
     assert!(log.jobs.lock().expect("lock").is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The background remover, served by a name of its own.
+// ---------------------------------------------------------------------------
+
+/// Keeps the left half of every row.
+#[derive(Debug)]
+struct LeftHalf;
+impl shiso_vision::matte::BackgroundRemover for LeftHalf {
+    fn alpha(&self, rgb: &image::RgbImage) -> Result<Vec<u8>, String> {
+        let (w, h) = rgb.dimensions();
+        Ok((0..h)
+            .flat_map(|_| (0..w).map(move |x| if x < w / 2 { 255 } else { 0 }))
+            .collect())
+    }
+}
+
+fn state_with_cutout() -> (Arc<AppState>, Arc<RecordingGenerator>) {
+    let generator = Arc::new(RecordingGenerator::new(false, FLUX_LIKE));
+    let boxed: Arc<dyn ImageGenerator> = generator.clone();
+    let service = ImageService::start(ImageServiceDesc {
+        generator: boxed,
+        model_id: "mock-flux".to_owned(),
+        max_queue: 8,
+        profile: None,
+        cutout: Some(shiso_server::image::CutoutDesc {
+            remover: Arc::new(LeftHalf),
+            model_id: "birefnet-dynamic".to_owned(),
+        }),
+    })
+    .expect("starts image service");
+    (
+        Arc::new(AppState::without_language_model().with_image(service)),
+        generator,
+    )
+}
+
+fn data_url_jpeg(width: u32, height: u32) -> String {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        width,
+        height,
+        image::Rgb([90, 160, 30]),
+    ))
+    .write_to(&mut out, image::ImageFormat::Jpeg)
+    .expect("encode");
+    format!(
+        "data:image/jpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(out.into_inner())
+    )
+}
+
+fn reference(url: &str) -> serde_json::Value {
+    json!({"type": "image_url", "image_url": {"url": url}})
+}
+
+#[tokio::test]
+async fn a_cutout_request_without_a_prompt_answers_a_transparent_png() {
+    let (state, generator) = state_with_cutout();
+    let (status, body) = post_json(
+        state,
+        "/v1/images",
+        json!({
+            "model": "birefnet-dynamic",
+            "input_references": [reference(&data_url_jpeg(48, 24))],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["background"], "transparent");
+    assert_eq!(body["output_format"], "png");
+    assert_eq!(body["size"], "48x24");
+    assert_eq!(body["usage"]["total_tokens"], 0);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(body["data"][0]["b64_json"].as_str().expect("b64"))
+        .expect("base64");
+    let png = image::load_from_memory(&bytes).expect("a png").to_rgba8();
+    assert_eq!(png.dimensions(), (48, 24));
+    assert_eq!(png.get_pixel(40, 10)[3], 0);
+    assert!(generator.recorded().is_empty(), "the generator never ran");
+}
+
+#[tokio::test]
+async fn a_cutout_request_with_two_pictures_is_a_400_naming_input_references() {
+    let (state, _generator) = state_with_cutout();
+    let url = data_url_jpeg(8, 8);
+    let (status, body) = post_json(
+        state,
+        "/v1/images",
+        json!({
+            "model": "birefnet-dynamic",
+            "input_references": [reference(&url), reference(&url)],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["param"], "input_references");
+}
+
+#[tokio::test]
+async fn a_cutout_request_for_jpeg_is_a_400() {
+    let (state, _generator) = state_with_cutout();
+    let (status, body) = post_json(
+        state,
+        "/v1/images/generations",
+        json!({
+            "model": "birefnet-dynamic",
+            "output_format": "jpeg",
+            "input_references": [reference(&data_url_jpeg(8, 8))],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["param"], "output_format");
+}
+
+#[tokio::test]
+async fn a_streamed_cutout_sends_one_image_generation_completed_and_no_partials() {
+    let (state, _generator) = state_with_cutout();
+    let response = build_router(state)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/images")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "birefnet-dynamic",
+                        "prompt": "ignored",
+                        "stream": true,
+                        "input_references": [reference(&data_url_jpeg(16, 16))],
+                    })
+                    .to_string(),
+                ))
+                .expect("builds"),
+        )
+        .await
+        .expect("the router answers");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("the body reads");
+    let text = String::from_utf8(bytes.to_vec()).expect("text");
+    let names: Vec<&str> = sse_frames(&text)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(names, vec!["image_generation.completed", ""], "{text}");
+    assert!(!text.contains("partial_image"), "{text}");
+}
+
+#[tokio::test]
+async fn a_generation_without_a_prompt_is_still_a_400() {
+    let (state, generator) = state_with_cutout();
+    let (status, body) = post_json(state, "/v1/images", json!({"model": "mock-flux"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(generator.recorded().is_empty());
+}
+
+#[tokio::test]
+async fn models_lists_the_image_model_and_the_cutout() {
+    let (state, _generator) = state_with_cutout();
+    let ids = model_ids(state).await;
+    assert!(ids.contains(&"mock-flux".to_owned()), "{ids:?}");
+    assert!(ids.contains(&"birefnet-dynamic".to_owned()), "{ids:?}");
 }

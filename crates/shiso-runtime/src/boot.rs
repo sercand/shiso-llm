@@ -185,7 +185,7 @@ pub fn boot_image(args: &ServeOptions) -> Result<Option<image::ImageService>, Bo
         );
     }
     let generator: Arc<dyn shiso_vision::generator::ImageGenerator> = Arc::new(
-        shiso_models::matted::MattedGenerator::new(generator, remover),
+        shiso_models::matted::MattedGenerator::new(generator, remover.clone()),
     );
     // Every weight this process will read for generation is resident now, so
     // whatever the backend kept to make those imports fast can go.
@@ -200,6 +200,25 @@ pub fn boot_image(args: &ServeOptions) -> Result<Option<image::ImageService>, Bo
         seconds = started.elapsed().as_secs_f64(),
         "the image model is resident"
     );
+    // The remover answers by a name of its own only when one was given
+    // (`--image-matte-id`, or the recipe's `serve_as`); otherwise it only
+    // post-processes the generator's pictures, as before.
+    let cutout = match (remover, args.image_matte_id.clone()) {
+        (Some(remover), Some(id)) => {
+            if id == model_id {
+                return Err(refuse!(
+                    "--image-matte-id '{id}' is the image model's own name; the remover needs \
+                     a name of its own"
+                ));
+            }
+            tracing::info!(id = %id, "the background remover is served by name");
+            Some(image::CutoutDesc {
+                remover,
+                model_id: id,
+            })
+        }
+        _ => None,
+    };
     let service = image::ImageService::start(image::ImageServiceDesc {
         generator,
         model_id,
@@ -209,6 +228,7 @@ pub fn boot_image(args: &ServeOptions) -> Result<Option<image::ImageService>, Bo
             .as_deref()
             .map(|dir| profile::ProfileSink::new(dir, Arc::clone(&backend)))
             .transpose()?,
+        cutout,
     })
     .context("starting image service worker")?;
     // The operator's flags are judged against the model that actually loaded:

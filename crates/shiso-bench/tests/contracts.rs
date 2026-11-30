@@ -650,12 +650,26 @@ fn residency_choices(residency: shiso_models::image_registry::ImageResidency) ->
 const _: fn(shiso_models::image_registry::ImageResidency) -> u8 = residency_choices;
 
 /// What the worker thread is started with, read apart: the generator as the
-/// trait object the server holds, its wire name, and the queue ceiling.
-type ImageServiceDescFields = (std::sync::Arc<dyn ImageGenerator>, String, usize);
+/// trait object the server holds, its wire name, the queue ceiling, and the
+/// background remover with the name it answers to, when served by one.
+type ImageServiceDescFields = (
+    std::sync::Arc<dyn ImageGenerator>,
+    String,
+    usize,
+    Option<(
+        std::sync::Arc<dyn shiso_vision::matte::BackgroundRemover>,
+        String,
+    )>,
+);
 fn image_service_desc_fields(
     desc: shiso_server::image::ImageServiceDesc,
 ) -> ImageServiceDescFields {
-    (desc.generator, desc.model_id, desc.max_queue)
+    (
+        desc.generator,
+        desc.model_id,
+        desc.max_queue,
+        desc.cutout.map(|cutout| (cutout.remover, cutout.model_id)),
+    )
 }
 const _: fn(shiso_server::image::ImageServiceDesc) -> ImageServiceDescFields =
     image_service_desc_fields;

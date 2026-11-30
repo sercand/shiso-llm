@@ -94,6 +94,7 @@ fn state(max_references: usize) -> (Arc<AppState>, Arc<EditMock>) {
         model_id: "mock-editor".to_owned(),
         max_queue: 4,
         profile: None,
+        cutout: None,
     })
     .expect("starts image service");
     (
@@ -390,4 +391,93 @@ async fn multipart_edit_reads_background_fields() {
         mock.jobs.lock().expect("lock")[0].background,
         shiso_vision::generator::Background::Opaque
     );
+}
+
+// ---------------------------------------------------------------------------
+// The background remover on the edit route.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct LeftHalf;
+impl shiso_vision::matte::BackgroundRemover for LeftHalf {
+    fn alpha(&self, rgb: &image::RgbImage) -> Result<Vec<u8>, String> {
+        let (w, h) = rgb.dimensions();
+        Ok((0..h)
+            .flat_map(|_| (0..w).map(move |x| if x < w / 2 { 255 } else { 0 }))
+            .collect())
+    }
+}
+
+fn cutout_state() -> (Arc<AppState>, Arc<EditMock>) {
+    let mock = Arc::new(EditMock {
+        max_references: 10,
+        jobs: Mutex::new(Vec::new()),
+    });
+    let generator: Arc<dyn ImageGenerator> = mock.clone();
+    let service = ImageService::start(ImageServiceDesc {
+        generator,
+        model_id: "mock-editor".to_owned(),
+        max_queue: 4,
+        profile: None,
+        cutout: Some(shiso_server::image::CutoutDesc {
+            remover: Arc::new(LeftHalf),
+            model_id: "birefnet-dynamic".to_owned(),
+        }),
+    })
+    .expect("starts image service");
+    (
+        Arc::new(AppState::without_language_model().with_image(service)),
+        mock,
+    )
+}
+
+fn real_png(width: u32, height: u32) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        width,
+        height,
+        image::Rgb([1, 2, 3]),
+    ))
+    .write_to(&mut out, image::ImageFormat::Png)
+    .expect("encode");
+    out.into_inner()
+}
+
+#[tokio::test]
+async fn a_cutout_on_the_edit_route_needs_no_prompt_field() {
+    let (state, mock) = cutout_state();
+    let picture = real_png(20, 10);
+    let (status, body) = edit(state, &[picture], "image", &[("model", "birefnet-dynamic")]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["background"], "transparent");
+    assert_eq!(body["size"], "20x10");
+    assert!(
+        mock.jobs.lock().expect("lock").is_empty(),
+        "the generator never ran"
+    );
+}
+
+#[tokio::test]
+async fn a_cutout_on_the_edit_route_with_no_picture_names_image() {
+    let (state, _mock) = cutout_state();
+    let (status, body) = edit(state, &[], "image", &[("model", "birefnet-dynamic")]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["param"], "image");
+}
+
+#[tokio::test]
+async fn a_streamed_cutout_on_the_edit_route_sends_one_completed_event() {
+    let (state, _mock) = cutout_state();
+    let picture = real_png(12, 12);
+    let parts: Vec<(&str, &[u8])> = vec![
+        ("image", picture.as_slice()),
+        ("model", b"birefnet-dynamic"),
+        ("stream", b"true"),
+    ];
+    let (content_type, body) = multipart(&parts);
+    let (status, text) = send_text(state, &content_type, body).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("event: image_edit.completed"), "{text}");
+    assert!(!text.contains("partial_image"), "{text}");
+    assert!(!text.contains("image_generation."), "{text}");
 }

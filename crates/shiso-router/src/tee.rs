@@ -45,11 +45,20 @@ pub(crate) enum Dialect {
     /// recovered from a bounded tail window rather than a whole parse.
     Splat,
     Anthropic,
+    /// The input token counts (`/v1/responses/input_tokens`,
+    /// `/v1/messages/count_tokens`): nothing is generated or billed, and the
+    /// body's `input_tokens` is the answer, not usage, so nothing is read
+    /// from it and the request carries no token limit to clamp.
+    TokenCount,
 }
 
 impl Dialect {
     pub(crate) fn for_path(path: &str) -> Dialect {
-        if path.ends_with("/v1/messages") {
+        if path.ends_with("/v1/responses/input_tokens")
+            || path.ends_with("/v1/messages/count_tokens")
+        {
+            Dialect::TokenCount
+        } else if path.ends_with("/v1/messages") {
             Dialect::Anthropic
         } else if path.ends_with("/v1/responses") {
             Dialect::OpenAiResponses
@@ -695,6 +704,7 @@ fn apply_event(dialect: Dialect, ext: &mut Extracted, v: &Value) {
         // Streamed usage is cumulative over the request's images, so the
         // last completed frame's value is the total.
         Dialect::Images | Dialect::Splat => apply_openai_usage(ext, &v["usage"]),
+        Dialect::TokenCount => {}
         Dialect::Anthropic => match v["type"].as_str() {
             Some("message_start") => {
                 apply_anthropic_usage(ext, &v["message"]["usage"]);

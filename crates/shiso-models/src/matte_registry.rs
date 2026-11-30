@@ -34,14 +34,36 @@ pub fn open_background_remover(
 ) -> Result<Arc<dyn BackgroundRemover>, ImageGenError> {
     let weights = weights_file(path)?;
     let ops = Arc::new(Ops::new(backend)?);
+    // The image route's pictures are any shape, which the dynamic checkpoint
+    // was trained on: read at their own, not squashed to a square.
     Ok(Arc::new(crate::idol::birefnet::BiRefNet::load(
-        &weights, ops,
+        &weights,
+        ops,
+        crate::idol::birefnet::InputSize::Native,
     )?))
 }
+
+/// The most device memory one native-size picture's forward takes beyond the
+/// weights, at the trained ceiling (2304 x 2304). Not part of
+/// [`resident_bytes`]: see there.
+///
+/// Measured on an M1 Max (64 GB), 2026-11-30, by sampling the device's
+/// allocated size every millisecond through one forward
+/// (`the_native_remover_peak_at_the_trained_ceiling_fits_the_reservation`):
+/// 5481 to 7222 MiB over five runs, the spread being the pool and the
+/// driver's deferred frees. The largest reading plus headroom. For scale,
+/// 1024 x 1024 takes about 1.3 GiB and 1536 x 1536 about 3.3 GiB.
+pub(crate) const NATIVE_PEAK_BYTES: u64 = 8 << 30;
 
 /// The device bytes the remover at `path` holds once loaded: its weights
 /// ship in fp16 and run widened to f32, so twice the file. Known before it
 /// loads, so an image model sharing the device can leave the room.
+///
+/// One picture's forward (up to about 7 GiB at 2304 x 2304) is not
+/// counted: the remover runs on the image worker between generations, never
+/// beside one, and its working buffers are handed back when the cut-out
+/// ends, so it reuses the room the image model's own working buffers leave
+/// free between jobs.
 ///
 /// # Errors
 ///

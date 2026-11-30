@@ -23,6 +23,7 @@
 //! carried for a feature nobody has asked for - so the path falls through to
 //! the router's 404, which is honest about what this server does.
 
+pub mod count_tokens;
 pub mod messages;
 pub mod messages_encode;
 pub mod messages_sse;

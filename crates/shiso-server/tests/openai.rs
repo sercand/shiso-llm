@@ -1093,3 +1093,42 @@ async fn streaming_with_prompt_logprobs_is_refused() {
         );
     }
 }
+
+/// The input token count is the prompt a response over the same input is
+/// charged for, in the `response.input_tokens` object, with the context
+/// beside it; an embedding task named for a language model is refused.
+#[tokio::test]
+async fn an_input_token_count_is_the_prompt_a_response_would_be_charged_for() {
+    let state = state(vec![10, 11]);
+    let (status, answered) = call(
+        &state,
+        post("/v1/responses", &greedy(json!({"input": "w1 w2"}))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    let (status, counted) = call(
+        &state,
+        post(
+            "/v1/responses/input_tokens",
+            &json!({"model": "test-model", "input": "w1 w2"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{counted}");
+    assert_eq!(counted["object"], "response.input_tokens");
+    assert_eq!(
+        counted["input_tokens"], answered["usage"]["input_tokens"],
+        "{counted}"
+    );
+    assert_eq!(counted["max_input_tokens"], CTX);
+
+    let (status, refused) = call(
+        &state,
+        post(
+            "/v1/responses/input_tokens",
+            &json!({"input": "w1", "input_type": "search_query"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+}
