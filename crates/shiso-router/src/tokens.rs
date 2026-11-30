@@ -47,8 +47,10 @@ pub fn synthetic_key_name(token_id: &str) -> Option<&'static str> {
 /// response carried, which a per-image price bills; version 11 added model
 /// organization metadata (`models.model_type`, `models.tags`) and per-target
 /// full URL overrides (`model_targets.url`); version 12 added per-target
-/// OpenAI image API conversion (`model_targets.convert_to_openai_image_api`).
-const SCHEMA_VERSION: i64 = 12;
+/// OpenAI image API conversion (`model_targets.convert_to_openai_image_api`);
+/// version 13 replaced that flag with `model_targets.image_api`
+/// (`none`/`openai`/`fal`) and added `model_targets.edit_url` for fal.
+const SCHEMA_VERSION: i64 = 13;
 
 /// A client API key as stored — everything except the secret, which exists
 /// only as a SHA-256 hash. Records are immutable snapshots: admin updates
@@ -502,7 +504,8 @@ fn migrate(conn: &Connection) -> Result<()> {
             weight                    INTEGER NOT NULL DEFAULT 1,
             pricing                   TEXT,
             fallback_only             INTEGER NOT NULL DEFAULT 0,
-            convert_to_openai_image_api INTEGER NOT NULL DEFAULT 0
+            image_api                 TEXT NOT NULL DEFAULT 'none',
+            edit_url                  TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_targets_model   ON model_targets(model, position);
         CREATE INDEX IF NOT EXISTS idx_targets_backend ON model_targets(backend);",
@@ -586,13 +589,24 @@ fn migrate(conn: &Connection) -> Result<()> {
         ),
         ("url", "ALTER TABLE model_targets ADD COLUMN url TEXT"),
         (
-            "convert_to_openai_image_api",
-            "ALTER TABLE model_targets ADD COLUMN convert_to_openai_image_api INTEGER NOT NULL DEFAULT 0",
+            "image_api",
+            "ALTER TABLE model_targets ADD COLUMN image_api TEXT NOT NULL DEFAULT 'none'",
         ),
+        ("edit_url", "ALTER TABLE model_targets ADD COLUMN edit_url TEXT"),
     ] {
         if !target_cols.contains(col) {
             conn.execute(ddl, [])?;
         }
+    }
+    // v12 stored OpenAI conversion as a bool. The dead column is left in
+    // place (dropping a column means rebuilding the table); only rows that
+    // still say 'none' are carried over, so re-running this is harmless.
+    if target_cols.contains("convert_to_openai_image_api") {
+        conn.execute(
+            "UPDATE model_targets SET image_api = 'openai'
+             WHERE convert_to_openai_image_api = 1 AND image_api = 'none'",
+            [],
+        )?;
     }
 
     // v2–v6 databases have request_logs without the service tier. Nullable
@@ -803,6 +817,39 @@ mod tests {
             id: id.into(),
             ..KeyRecord::new(name.into())
         }
+    }
+
+    #[test]
+    fn v12_bool_migrates_to_image_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE model_targets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, model TEXT NOT NULL,
+                    position INTEGER NOT NULL, backend TEXT NOT NULL, rename TEXT, url TEXT,
+                    weight INTEGER NOT NULL DEFAULT 1, pricing TEXT,
+                    fallback_only INTEGER NOT NULL DEFAULT 0,
+                    convert_to_openai_image_api INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO model_targets (model, position, backend, convert_to_openai_image_api)
+                 VALUES ('a', 0, 'b', 1), ('c', 0, 'b', 0);",
+            )
+            .unwrap();
+        }
+        let _db = Db::open(&path).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        let got: Vec<(String, String)> = conn
+            .prepare("SELECT model, image_api FROM model_targets ORDER BY model")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            got,
+            vec![("a".into(), "openai".into()), ("c".into(), "none".into())]
+        );
     }
 
     #[test]

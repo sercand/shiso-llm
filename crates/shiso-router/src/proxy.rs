@@ -414,7 +414,7 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
             .then_some(backend.max_tokens_cap)
             .flatten();
         let (upstream_path, out_body) =
-            if path == "/v1/images" && target.convert_to_openai_image_api {
+            if path == "/v1/images" && target.image_api == crate::catalog::ImageApi::Openai {
                 match convert_openrouter_image_to_openai(&body, rename) {
                     Ok((converted_path, converted_body)) => (converted_path, converted_body),
                     Err(e) => return Err(reject(&state, row, started, e, tracer.as_deref())),

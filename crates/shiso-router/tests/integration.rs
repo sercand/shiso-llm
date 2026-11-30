@@ -130,7 +130,9 @@ struct TestTargetSeed {
     #[serde(default)]
     fallback_only: bool,
     #[serde(default)]
-    convert_to_openai_image_api: bool,
+    image_api: shiso_router::catalog::ImageApi,
+    #[serde(default)]
+    edit_url: Option<String>,
 }
 
 fn default_weight() -> u32 {
@@ -190,7 +192,8 @@ fn seed_test_db(db: &Db, config_body: &str) {
                     weight: t.weight,
                     pricing: t.pricing,
                     fallback_only: t.fallback_only,
-                    convert_to_openai_image_api: t.convert_to_openai_image_api,
+                    image_api: t.image_api,
+                    edit_url: t.edit_url,
                 })
                 .collect(),
         };

@@ -122,7 +122,15 @@ impl Routing {
                     weight: t.weight,
                     pricing: t.pricing.as_ref().map(Pricing::from_cfg).or(model_pricing),
                     fallback_only: t.fallback_only,
-                    convert_to_openai_image_api: t.convert_to_openai_image_api,
+                    image_api: t.image_api,
+                    edit_url: t
+                        .edit_url
+                        .as_deref()
+                        .map(Url::parse)
+                        .transpose()
+                        .with_context(|| {
+                            format!("model {:?}: target {:?}: invalid edit_url", m.name, t.backend)
+                        })?,
                 });
             }
             if targets.is_empty() {
@@ -334,7 +342,8 @@ mod tests {
                 weight: 1,
                 pricing: None,
                 fallback_only: false,
-                convert_to_openai_image_api: false,
+                image_api: catalog::ImageApi::None,
+                    edit_url: None,
             }],
         }
     }
