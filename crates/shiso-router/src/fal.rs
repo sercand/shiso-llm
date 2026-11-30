@@ -195,10 +195,17 @@ pub(crate) fn convert_response(
 ) -> Result<Bytes, AppError> {
     let bad = |why: &str| AppError::BadGateway(format!("fal response: {why}"));
     let value: Value = serde_json::from_slice(body).map_err(|_| bad("not JSON"))?;
-    let images = value
-        .get("images")
-        .and_then(Value::as_array)
-        .ok_or_else(|| bad("missing images"))?;
+    let Some(images) = value.get("images").and_then(Value::as_array) else {
+        // A queue receipt means the target points at queue.fal.run; say so
+        // rather than leaving the operator to guess.
+        if value.get("request_id").is_some() {
+            return Err(bad(
+                "got a queue receipt (request_id) instead of images; the target's URL must use \
+                 the synchronous host https://fal.run/…, not https://queue.fal.run/…",
+            ));
+        }
+        return Err(bad("missing images"));
+    };
     let data = images
         .iter()
         .map(|img| {
@@ -409,6 +416,20 @@ mod tests {
             v["data"],
             json!([{"url":"https://fal.media/a.png"},{"url":"data:image/png;base64,AA"}])
         );
+    }
+
+    #[test]
+    fn queue_receipt_names_the_sync_host() {
+        let r = convert_response(
+            br#"{"status":"IN_QUEUE","request_id":"abc","status_url":"https://queue.fal.run/x/requests/abc/status"}"#,
+            true,
+            0,
+        );
+        let Err(AppError::BadGateway(msg)) = r else {
+            panic!("expected BadGateway, got {r:?}");
+        };
+        assert!(msg.contains("fal.run"), "{msg}");
+        assert!(msg.contains("queue"), "{msg}");
     }
 
     #[test]

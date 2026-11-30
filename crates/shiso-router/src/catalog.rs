@@ -690,6 +690,21 @@ pub(crate) fn validate_model(m: &ModelDef, known_backends: &[String]) -> Result<
                 )
             })?;
         }
+        // fal's queue host answers a POST with a request receipt, not
+        // images; the router speaks only the synchronous host.
+        if t.image_api == ImageApi::Fal {
+            for (field, url) in [("url", &t.url), ("edit_url", &t.edit_url)] {
+                if let Some(u) = url
+                    && let Some(rest) = u.strip_prefix("https://queue.fal.run/")
+                {
+                    return Err(format!(
+                        "model {:?}: target {:?} {field} uses fal's queue API, which returns a \
+                         request id instead of images; use https://fal.run/{rest}",
+                        m.name, t.backend
+                    ));
+                }
+            }
+        }
         if t.image_api == ImageApi::Fal && t.url.is_none() {
             return Err(format!(
                 "model {:?}: target {:?} image_api = fal needs url (the generate endpoint)",
@@ -1845,6 +1860,18 @@ mod tests {
         let mut edit_without_fal = ok.clone();
         edit_without_fal.targets[0].image_api = ImageApi::Openai;
         assert!(validate_model(&edit_without_fal, &known).is_err());
+
+        let mut queue = ok.clone();
+        queue.targets[0].url = Some("https://queue.fal.run/google/nano-banana-2.1".into());
+        let err = validate_model(&queue, &known).unwrap_err();
+        assert!(
+            err.contains("https://fal.run/google/nano-banana-2.1"),
+            "{err}"
+        );
+        let mut queue_edit = ok.clone();
+        queue_edit.targets[0].edit_url =
+            Some("https://queue.fal.run/google/nano-banana-2.1/edit".into());
+        assert!(validate_model(&queue_edit, &known).is_err());
 
         let mut bad_edit = ok.clone();
         bad_edit.targets[0].edit_url = Some("not-a-url".into());
