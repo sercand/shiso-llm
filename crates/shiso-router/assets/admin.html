@@ -1071,10 +1071,12 @@ const CHAT_ENDPOINTS = [
   { path: "/v1/messages", label: "Messages (Anthropic)", kind: "anthropic" },
   { path: "/v1/embeddings", label: "Embeddings", kind: "openai" },
   { path: "/v1/audio/transcriptions", label: "Transcription (audio)", kind: "openai" },
+  { path: "/v1/images", label: "Images (generate / edit)", kind: "openai" },
   { path: "/v1/decisions", label: "Decisions (scoring)", kind: "openai" },
   { path: "/v1/systemone", label: "System One (scoring)", kind: "openai" },
 ];
 const TRANSCRIPTIONS = "/v1/audio/transcriptions";
+const IMAGES = "/v1/images";
 const DECISIONS = "/v1/decisions";
 const SYSTEMONE = "/v1/systemone";
 const isScoring = p => p === DECISIONS || p === SYSTEMONE;
@@ -1083,6 +1085,14 @@ const TRANSCRIPTION_FORMATS = [
   ["", "json (default)"], ["text", "text"], ["verbose_json", "verbose_json"],
   ["diarized_json", "diarized_json (speakers)"], ["srt", "srt"], ["vtt", "vtt"],
 ];
+/// `IMAGE_RESPONSE_FORMATS` in `admin/playground.rs`; "" omits the field so
+/// models that reject `response_format` on the wire work out of the box.
+const IMAGE_FORMATS = [["", "provider default"], ["b64_json", "b64_json"], ["url", "url"]];
+const IMAGE_QUALITIES = [
+  ["", "provider default"], ["auto", "auto"], ["low", "low"],
+  ["medium", "medium"], ["high", "high"], ["standard", "standard"], ["hd", "hd"],
+];
+const IMAGE_SIZES = ["1024x1024", "1536x1024", "1024x1536", "1792x1024", "1024x1792", "512x512", "auto"];
 
 // Survives tab switches: the transcript is worth keeping while you go and
 // fix a backend, and picking up where you left off is the point.
@@ -1091,6 +1101,8 @@ const CHAT = {
   // Transcription: the picked File itself (a file input can't be refilled
   // after a repaint, so it is kept here), plus its options.
   audio: null, language: "", response_format: "", keywords: "",
+  // Image generation options (all optional; blank omits the field on the wire).
+  img_size: "", img_quality: "", img_n: "", img_format: "",
   // Scoring: the structured question list; the wire JSON is built from it
   // at send time, so the operator never types JSON.
   questions: [],
@@ -1106,10 +1118,13 @@ const endpointsOn = name => {
   const b = backendNamed(name);
   return b ? CHAT_ENDPOINTS.filter(e => b.kinds.includes(e.kind)) : [];
 };
+function targetFor(model, backend) {
+  return (CATALOG.find(m => m.name === model) || { targets: [] }).targets.find(t => t.backend === backend) || null;
+}
 /// What the backend will actually be asked for: a target rename, else the
 /// model name itself.
 function upstreamModelFor(model, backend) {
-  const t = (CATALOG.find(m => m.name === model) || { targets: [] }).targets.find(t => t.backend === backend);
+  const t = targetFor(model, backend);
   return (t && t.model) || model;
 }
 
@@ -1142,8 +1157,26 @@ function chatPathOptions() {
 function chatPreview() {
   const b = backendNamed(CHAT.backend);
   if (!b || !CHAT.model || !CHAT.path) return `<span class="text-warn">Pick a provider, model and API type.</span>`;
-  const upstream = upstreamModelFor(CHAT.model, CHAT.backend);
-  return `POST <span class="text-ink">${esc(b.base_url.replace(/\/$/, ""))}${esc(CHAT.path)}</span>
+  const t = targetFor(CHAT.model, CHAT.backend);
+  const upstream = (t && t.model) || CHAT.model;
+  const base = b.base_url.replace(/\/$/, "");
+  let endpointHtml;
+  let imgApi = "";
+  if (CHAT.path === IMAGES && t && t.image_api === "fal") {
+    const editing = CHAT.images.length > 0;
+    const url = editing ? t.edit_url : t.url;
+    endpointHtml = url
+      ? `<span class="text-ink">${esc(url)}</span>`
+      : `<span class="text-warn">${editing ? "no fal edit_url configured" : "no fal url configured"}</span>`;
+    imgApi = ` · <span class="text-ink">fal</span> ${editing ? "edit" : "generate"}`;
+  } else if (CHAT.path === IMAGES && t && t.image_api === "openai") {
+    const sub = CHAT.images.length > 0 ? "/v1/images/edits" : "/v1/images/generations";
+    endpointHtml = `<span class="text-ink">${esc(t.url || `${base}${sub}`)}</span>`;
+    imgApi = ` · <span class="text-ink">openai</span> ${CHAT.images.length > 0 ? "edit" : "generate"}`;
+  } else {
+    endpointHtml = `<span class="text-ink">${esc((t && t.url) ? t.url : `${base}${CHAT.path}`)}</span>`;
+  }
+  return `POST ${endpointHtml}${imgApi}
     · model <span class="text-ink">${esc(upstream)}</span>
     ${upstream !== CHAT.model ? `<span class="text-ink-2">(renamed from ${esc(CHAT.model)})</span>` : ""}
     · billed to <span class="text-ink">admin console</span>`;
@@ -1296,6 +1329,47 @@ function paintComposer() {
     $("#chat-format").addEventListener("change", e => { CHAT.response_format = e.target.value; });
     $("#chat-keywords").addEventListener("input", e => { CHAT.keywords = e.target.value; });
     $("#chat-send").addEventListener("click", sendTranscription);
+  } else if (CHAT.path === IMAGES) {
+    const editing = CHAT.images.length > 0;
+    box.innerHTML = `<div class="p-3">
+      <div class="grid gap-3 md:grid-cols-4">
+        <label class="s-label block">Size
+          ${input("chat-img-size", 'id="chat-img-size" list="chat-img-sizes" placeholder="provider default"', CHAT.img_size)}
+          <datalist id="chat-img-sizes">${IMAGE_SIZES.map(s => `<option value="${s}">`).join("")}</datalist></label>
+        <label class="s-label block">Quality
+          <select id="chat-img-quality" class="${SELECT_CLS}">${options(IMAGE_QUALITIES, CHAT.img_quality)}</select></label>
+        <label class="s-label block">Count (n)
+          ${input("chat-img-n", 'id="chat-img-n" type="number" min="1" max="10" step="1" placeholder="provider default"', CHAT.img_n)}</label>
+        <label class="s-label block">Response format
+          <select id="chat-img-format" class="${SELECT_CLS}">${options(IMAGE_FORMATS, CHAT.img_format)}</select></label>
+      </div>
+      <div class="mt-3">
+        <div class="text-xs font-medium text-ink-2">Reference images <span class="font-normal">(optional — leave empty to generate, attach to edit)</span></div>
+        <input id="chat-images" type="file" accept="image/*" multiple
+          class="mt-1 block w-full text-sm text-ink file:mr-3 file:rounded-lg file:border-0 file:bg-fill file:px-3 file:py-1.5 file:text-sm file:text-ink hover:file:bg-fill-hover">
+        <div id="chat-img-chips" class="mt-2"></div>
+      </div>
+      <textarea id="chat-input" rows="3" placeholder="Prompt… (Enter to send, Shift+Enter for a newline)"
+        class="mt-3 w-full resize-y rounded-lg border border-line bg-canvas px-3 py-2 text-sm outline-none focus:border-primary"></textarea>
+      <div class="mt-2 flex items-center justify-between">
+        <span class="text-xs text-ink-2">Calls <code>/v1/images</code>; the router converts to generate or edit per target based on whether reference images are attached.</span>
+        ${sendBtn(editing ? "Edit" : "Generate")}
+      </div>
+    </div>`;
+    $("#chat-img-size").addEventListener("input", e => { CHAT.img_size = e.target.value; });
+    $("#chat-img-quality").addEventListener("change", e => { CHAT.img_quality = e.target.value; });
+    $("#chat-img-n").addEventListener("input", e => { CHAT.img_n = e.target.value; });
+    $("#chat-img-format").addEventListener("change", e => { CHAT.img_format = e.target.value; });
+    $("#chat-images").addEventListener("change", e => {
+      CHAT.images.push(...e.target.files);
+      e.target.value = "";
+      paintImageChips();
+    });
+    paintImageChips();
+    $("#chat-send").addEventListener("click", sendImages);
+    $("#chat-input").addEventListener("keydown", e => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendImages(); }
+    });
   } else {
     const scoring = isScoring(CHAT.path);
     box.innerHTML = `<div class="p-3">
@@ -1369,7 +1443,7 @@ async function renderChat() {
             ${input("chat-temp", 'id="chat-temp" type="number" min="0" step="any" placeholder="provider default"', CHAT.temperature)}</label>
         </div>
         <p class="mt-1 text-xs text-ink-2">Anthropic requires a token cap; without one the console sends 1024.
-          Embeddings ignore both and send your newest message as the input. Transcription and the scoring endpoints ignore the token cap.</p>
+          Embeddings and image generation ignore these options and send your newest message as the input/prompt. Transcription and the scoring endpoints ignore the token cap.</p>
       </details>
       <div id="chat-preview" class="mt-3 border-t border-line pt-3 font-mono text-xs text-ink-2">${chatPreview()}</div>
     </div>`, "mt-4")}
@@ -1401,8 +1475,8 @@ async function renderChat() {
 function conversation() {
   const out = [];
   for (const m of CHAT.messages) {
-    // Transcriptions share the screen but are not conversation turns.
-    if (m.audio) continue;
+    // Transcriptions and image generations share the screen but are not conversation turns.
+    if (m.audio || m.image_gen) continue;
     if (m.role !== "assistant") out.push({ role: "user", content: m.content });
     else if (m.ok) out.push({ role: "assistant", content: m.content, reasoning: m.reasoning || null });
     else out.pop();
@@ -1450,12 +1524,21 @@ const num = v => (String(v).trim() === "" ? null : Number(v));
 function paintImageChips() {
   const box = $("#chat-img-chips");
   if (!box) return;
+  const emptyHint = CHAT.path === IMAGES
+    ? "png, jpg, webp… attach one or more to switch from generate to edit"
+    : "png, jpg, webp… sent with your message";
   box.innerHTML = CHAT.images.map((f, i) =>
     `<span class="s-pill mr-1 mb-1 inline-block">${esc(f.name)} · ${fmtBytes(f.size)}` +
     `<button data-i="${i}" class="s-btn s-btn--ghost s-btn--sm ml-1 text-bad" aria-label="remove ${esc(f.name)}">×</button></span>`
-  ).join("") || '<span class="text-xs text-ink-2">png, jpg, webp… sent with your message</span>';
+  ).join("") || `<span class="text-xs text-ink-2">${emptyHint}</span>`;
   box.querySelectorAll("button[data-i]").forEach(b =>
     b.addEventListener("click", () => { CHAT.images.splice(Number(b.dataset.i), 1); paintImageChips(); }));
+  if (CHAT.path === IMAGES) {
+    const preview = $("#chat-preview");
+    if (preview) preview.innerHTML = chatPreview();
+    const send = $("#chat-send");
+    if (send) send.textContent = CHAT.images.length ? "Edit" : "Generate";
+  }
 }
 
 /// Reads a File as bare base64 (the data URL minus its prefix).
@@ -1501,6 +1584,49 @@ async function sendTranscription() {
   }, { audio: true });
 }
 
+async function sendImages() {
+  const box = $("#chat-input");
+  const text = box.value.trim();
+  if (!text || CHAT.busy) return;
+  if (!CHAT.backend || !CHAT.model || !CHAT.path) return toast("Pick a provider, model and API type first.");
+
+  let images = null;
+  if (CHAT.images.length) {
+    try {
+      images = await Promise.all(CHAT.images.map(async f => ({
+        filename: f.name, content_type: f.type || null, data: await fileBase64(f),
+      })));
+    } catch (e) {
+      return toast(`Could not read an image: ${e.message}`);
+    }
+  }
+
+  const size = CHAT.img_size.trim();
+  const quality = CHAT.img_quality;
+  const n = num(CHAT.img_n);
+  const fmt = CHAT.img_format;
+  const meta = [
+    images ? `${images.length} ref${images.length === 1 ? "" : "s"}` : "",
+    size, quality, n ? `n=${n}` : "", fmt,
+  ].filter(Boolean);
+  CHAT.messages.push({
+    role: "user", image_gen: true,
+    content: meta.length ? `${text}\n[${meta.join(" · ")}]` : text,
+  });
+  box.value = "";
+  CHAT.busy = true;
+  paintTranscript();
+
+  await runPlayground({
+    messages: [{ role: "user", content: text }],
+    n,
+    size: size || null,
+    quality: quality || null,
+    response_format: fmt || null,
+    ...(images ? { images } : {}),
+  }, { image_gen: true });
+}
+
 /// One console call: sends the shared selections plus `extra`, appends the
 /// reply (merged with `tag`) to the transcript, then fetches its log row.
 async function runPlayground(extra, tag = {}) {
@@ -1524,6 +1650,7 @@ async function runPlayground(extra, tag = {}) {
       ok: res.status >= 200 && res.status < 300,
       content: res.text || "",
       reasoning: res.reasoning || null,
+      images: res.images || [],
       status: res.status,
       duration_ms: res.duration_ms,
       request_id: res.request_id,
@@ -1575,11 +1702,21 @@ function replyMeta(m) {
       bits.push(`<span class="${IN_TEXT}">${fmtInt(l.prompt_tokens)}</span> →
         <span class="${OUT_TEXT}">${fmtInt(l.completion_tokens)}</span> tok`);
     }
+    if (l.image_count != null) bits.push(`${fmtInt(l.image_count)} img`);
     if (l.cost != null) bits.push(fmtCost(l.cost));
     if (l.finish_reason) bits.push(esc(l.finish_reason));
     bits.push(`<a class="" onclick='openLog(${esc(JSON.stringify(l.id))})'>log</a>`);
   }
   return `<div class="mt-2 flex flex-wrap items-center gap-2 border-t border-line pt-2 text-[11px] text-ink-2">${bits.join('<span class="text-ink-2/60">·</span>')}</div>`;
+}
+
+/// Keeps `<details>raw response</details>` responsive when an image response
+/// carries multi-megabyte `b64_json` payloads.
+function formatRawBody(body) {
+  return JSON.stringify(body, (k, v) =>
+    k === "b64_json" && typeof v === "string" && v.length > 120
+      ? `<base64, ${fmtInt(v.length)} chars>`
+      : v, 2);
 }
 
 function chatBubble(m) {
@@ -1595,15 +1732,28 @@ function chatBubble(m) {
         <div class="mt-1 max-h-64 overflow-auto whitespace-pre-wrap text-xs text-ink-2">${esc(m.reasoning.text)}</div>
       </details>`
     : "";
+  const gallery = m.images && m.images.length
+    ? `<div class="mt-2 grid gap-2 ${m.images.length > 1 ? "sm:grid-cols-2" : ""}">
+        ${m.images.map((img, idx) => `<figure class="space-y-1">
+          <a href="${esc(img.url)}" target="_blank" rel="noopener noreferrer" class="block">
+            <img src="${esc(img.url)}" alt="Generated image ${idx + 1}" class="max-h-96 max-w-full rounded-lg border border-line bg-canvas object-contain">
+          </a>
+          <div class="flex items-center justify-between gap-2 text-[11px] text-ink-2">
+            ${img.revised_prompt ? `<span class="truncate" title="${esc(img.revised_prompt)}">${esc(img.revised_prompt)}</span>` : `<span>Image ${idx + 1}</span>`}
+            <a href="${esc(img.url)}" download="generated-${idx + 1}.png" class="shrink-0 underline">download</a>
+          </div>
+        </figure>`).join("")}
+      </div>`
+    : "";
   const body = thought + (m.content
     ? `<div class="whitespace-pre-wrap text-sm ${m.ok ? "text-ink" : "text-bad"}">${esc(m.content)}</div>`
-    : `<div class="text-sm text-ink-2">No text in the response — see the raw body.</div>`);
+    : (!gallery ? `<div class="text-sm text-ink-2">No text in the response — see the raw body.</div>` : "")) + gallery;
   return `<div class="flex justify-start">
     <div class="max-w-[85%] rounded-xl border ${tone} px-3 py-2">
       ${body}
       ${m.body !== undefined ? `<details class="mt-2">
         <summary class="cursor-pointer text-[11px] text-ink-2">raw response</summary>
-        <pre class="s-code mt-1 max-h-64 text-ink-2">${esc(JSON.stringify(m.body, null, 2))}</pre>
+        <pre class="s-code mt-1 max-h-64 text-ink-2">${esc(formatRawBody(m.body))}</pre>
       </details>` : ""}
       ${replyMeta(m)}
     </div>
