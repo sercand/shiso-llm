@@ -1227,3 +1227,30 @@ fn the_native_remover_runs_at_the_trained_extremes() {
         );
     }
 }
+
+#[test]
+#[ignore = "needs BiRefNet_dynamic (SHISO_TEST_MODEL_BIREFNET), its reference fixtures and a Metal device"]
+fn the_first_large_native_matte_after_load_is_not_empty() {
+    use crate::idol::birefnet::{BiRefNet, InputSize};
+    use shiso_vision::matte::BackgroundRemover;
+
+    // Freeing the pool's buffers between stages without draining the device
+    // first answered an all-zero matte for the first large picture after
+    // load. The reference picture scaled to 4000 x 3000 is read at 2304 x
+    // 1728; its subject covers about 16% of it.
+    let case = "first large native matte";
+    let dir = need!(case, checkpoint("SHISO_TEST_MODEL_BIREFNET"));
+    let png = need!(case, dynamic_fixture("input.png"));
+    let backend = need!(case, device());
+    let ops = Arc::new(Ops::new(&backend).expect("the diffusion kernel set"));
+    let net = BiRefNet::load(&dir.join("model.safetensors"), ops, InputSize::Native)
+        .expect("the remover loads");
+    let src = image::open(&png).expect("the fixture picture").to_rgb8();
+    let rgb = image::imageops::resize(&src, 4000, 3000, image::imageops::FilterType::Triangle);
+    let alpha = net.alpha(&rgb).expect("the remover runs");
+    let share = alpha.iter().filter(|v| **v > 128).count() as f64 / alpha.len() as f64;
+    assert!(
+        (0.12..0.20).contains(&share),
+        "{share} of the matte is kept; the subject covers about 0.16"
+    );
+}

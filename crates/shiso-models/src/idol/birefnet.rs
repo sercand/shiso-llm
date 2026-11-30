@@ -582,6 +582,22 @@ impl BiRefNet {
         self.ops.ops()
     }
 
+    /// Hands the pool's dead buffers back to the device between stages.
+    ///
+    /// The device is drained first: work encoded but not yet run may still
+    /// read a buffer that went back to the pool, and freeing it under that
+    /// work answered an all-zero matte (measured on an M1 Max, the first
+    /// 4000 x 3000 picture after load). A drain per stage costs a few
+    /// milliseconds against a forward of seconds.
+    fn release_dead(&self) -> Result<(), ImageGenError> {
+        self.ops()
+            .backend()
+            .sync()
+            .map_err(|e| ImageGenError::Backend(e.to_string()))?;
+        self.ops().trim_pool();
+        Ok(())
+    }
+
     /// The matte's probabilities for a `(3, h, w)` picture in `[0, 1]`,
     /// `(h, w)` in `[0, 1]`.
     ///
@@ -695,7 +711,7 @@ impl BiRefNet {
         // The pool keeps every freed buffer for a later one of the same
         // size, and the stages' sizes barely repeat: handed back between
         // stages, the dead ones stop counting against the device.
-        self.ops().trim_pool();
+        self.release_dead()?;
         self.decoder(host, work, &levels, (p4, p4s))
     }
 
@@ -760,7 +776,7 @@ impl BiRefNet {
                 lat_s.c * lat_s.plane(),
             )?;
             p = summed;
-            self.ops().trim_pool();
+            self.release_dead()?;
             ps = Shape {
                 c: lat_s.c,
                 ..*lat_s
@@ -790,7 +806,7 @@ impl BiRefNet {
         out: &Scratch<'_>,
         os: Shape,
     ) -> Result<Scratch<'_>, ImageGenError> {
-        self.ops().trim_pool();
+        self.release_dead()?;
         let (head, tail) = &self.readout;
         let (level, level_s) = self.conv(head, out.view(), os)?;
         let side = Shape {
