@@ -147,6 +147,9 @@ pub struct RouteQos {
     /// Deadline for `x-router-qos: background` traffic.
     pub background_max_wait_ms: Option<i64>,
     pub on_shed_without_fallback: OnShedWithoutFallback,
+    /// Bound on waiting for a target's response head, streaming requests
+    /// only; `None` = the HTTP client's read timeout is the only bound.
+    pub upstream_timeout_ms: Option<i64>,
 }
 
 /// All targets for one model route, with smooth weighted round-robin state

@@ -234,6 +234,14 @@ Neither header is in the outbound allowlist, so neither reaches a backend. With 
 configured and none requested, a request waits indefinitely — exactly the pre-scheduling
 behavior.
 
+A deadline bounds the *predicted queue wait on a grouped backend*, before the request is sent.
+It says nothing about a provider that accepts a request and then goes quiet. That is
+`upstream_timeout_ms` on the model: how long a streaming request may wait for a target's
+response head. Past it the attempt is dropped and the next target is tried, or the request
+fails with a 502. Unset, the only bound is the HTTP client's 10-minute read timeout.
+Non-streaming requests are never bounded by it, because their head only arrives once
+generation has finished.
+
 Before a request is enqueued, the router estimates its wait:
 
 ```
@@ -311,7 +319,7 @@ All endpoints require `Authorization: Bearer <admin token>`. When `admin_listen`
 
 Backends additionally accept `scheduling_class`, `exclusive_group_id`, `max_concurrency`,
 `max_tokens_cap` and `tok_s_estimate`; models accept `qos_max_wait_ms`,
-`qos_background_max_wait_ms` and `on_shed_without_fallback`, and their targets accept
+`qos_background_max_wait_ms`, `on_shed_without_fallback` and `upstream_timeout_ms`, and their targets accept
 `fallback_only`. See [Device-aware scheduling](#device-aware-scheduling).
 
 Catalog writes are validated (unknown backend in a target, zero weight, both key sources set, unset `api_key_env`, …) and are applied to the live routing table before the response returns; the previous table stays in use if the rebuild fails.

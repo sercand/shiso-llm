@@ -1,6 +1,6 @@
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Extension;
 use axum::body::Body;
@@ -510,7 +510,24 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
         // Admitted: from here the wait is the provider's, not ours.
         active.set_upstream();
 
-        let result = request.send().await;
+        // Bounded only for a stream: its head arrives as soon as the
+        // provider has accepted the request, so a silent one is a stall.
+        // A non-streaming head arrives after the whole generation, and
+        // cutting that off would fail long but healthy completions.
+        let head_timeout = route
+            .qos
+            .upstream_timeout_ms
+            .filter(|_| streaming)
+            .map(|ms| Duration::from_millis(ms.max(0) as u64));
+        let result = match head_timeout {
+            Some(limit) => match tokio::time::timeout(limit, request.send()).await {
+                Ok(sent) => sent.map_err(|e| e.to_string()),
+                // Dropping the send future closes the connection, so the
+                // stalled attempt is not left running behind the retry.
+                Err(_) => Err(format!("no response head within {}ms", limit.as_millis())),
+            },
+            None => request.send().await.map_err(|e| e.to_string()),
+        };
         if let (Some(t), Ok(resp)) = (&tracer, &result) {
             t.upstream_response(
                 &backend.name,
@@ -595,7 +612,7 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
                     t.event("failing over", &format!("{}: {e}", backend.name));
                 }
                 attempt_notes.push(format!("{}: {e}", backend.name));
-                last_err = Some(e.to_string());
+                last_err = Some(e);
             }
         }
     }
@@ -1686,6 +1703,7 @@ mod tests {
             max_wait_ms: Some(2_000),
             background_max_wait_ms: Some(60_000),
             on_shed_without_fallback: OnShedWithoutFallback::Wait,
+            upstream_timeout_ms: None,
         };
         let with = |pairs: &[(&str, &str)]| {
             let mut h = HeaderMap::new();

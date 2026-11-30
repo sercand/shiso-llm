@@ -410,6 +410,11 @@ pub struct ModelDef {
     /// Action when QoS deadline is missed and route has no fallback.
     #[serde(default)]
     pub on_shed_without_fallback: OnShedWithoutFallback,
+    /// How long a streaming request may wait for a target's response head
+    /// before that attempt is abandoned and the next target tried, in
+    /// milliseconds. `None` leaves only the HTTP client's read timeout.
+    #[serde(default)]
+    pub upstream_timeout_ms: Option<i64>,
     /// Upstream targets for this model route.
     pub targets: Vec<TargetDef>,
 }
@@ -725,6 +730,7 @@ pub(crate) fn validate_model(m: &ModelDef, known_backends: &[String]) -> Result<
     for (field, value) in [
         ("qos.max_wait_ms", m.qos_max_wait_ms),
         ("qos.background_max_wait_ms", m.qos_background_max_wait_ms),
+        ("upstream_timeout_ms", m.upstream_timeout_ms),
     ] {
         if let Some(v) = value
             && v <= 0
@@ -1068,8 +1074,9 @@ fn write_backend(conn: &Connection, def: &BackendDef) -> Result<()> {
 fn write_model(conn: &Connection, def: &ModelDef) -> Result<()> {
     conn.execute(
         "INSERT INTO models (name, aliases, private, model_type, tags, pricing, qos_max_wait_ms,
-                             qos_background_max_wait_ms, on_shed_without_fallback)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                             qos_background_max_wait_ms, on_shed_without_fallback,
+                             upstream_timeout_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         rusqlite::params![
             def.name,
             string_list_to_sql(&def.aliases, "model aliases")?,
@@ -1080,6 +1087,7 @@ fn write_model(conn: &Connection, def: &ModelDef) -> Result<()> {
             def.qos_max_wait_ms,
             def.qos_background_max_wait_ms,
             def.on_shed_without_fallback.as_str(),
+            def.upstream_timeout_ms,
         ],
     )?;
     for (i, t) in def.targets.iter().enumerate() {
@@ -1170,7 +1178,7 @@ fn read_backends(conn: &Connection) -> Result<Vec<BackendDef>> {
 fn read_models(conn: &Connection) -> Result<Vec<ModelDef>> {
     let mut stmt = conn.prepare(
         "SELECT name, aliases, private, model_type, tags, pricing, qos_max_wait_ms,
-                qos_background_max_wait_ms, on_shed_without_fallback
+                qos_background_max_wait_ms, on_shed_without_fallback, upstream_timeout_ms
          FROM models ORDER BY name",
     )?;
     let mut models: Vec<ModelDef> = stmt
@@ -1210,6 +1218,7 @@ fn read_models(conn: &Connection) -> Result<Vec<ModelDef>> {
                 qos_max_wait_ms: row.get(6)?,
                 qos_background_max_wait_ms: row.get(7)?,
                 on_shed_without_fallback,
+                upstream_timeout_ms: row.get(9)?,
                 targets: Vec::new(),
             })
         })?
@@ -1368,6 +1377,7 @@ mod tests {
             }),
             qos_max_wait_ms: None,
             qos_background_max_wait_ms: None,
+            upstream_timeout_ms: None,
             on_shed_without_fallback: OnShedWithoutFallback::Wait,
             targets: vec![TargetDef {
                 backend: backend.into(),

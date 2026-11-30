@@ -2163,13 +2163,15 @@ function targetChip(t) {
 
 /// Inline deadline note shown under targets only when QoS is configured.
 function qosBadge(m) {
-  if (m.qos_max_wait_ms == null && m.qos_background_max_wait_ms == null) return "";
+  const head = m.upstream_timeout_ms == null ? ""
+    : `<div class="mt-0.5 text-xs text-ink-2">response timeout: ${m.upstream_timeout_ms} ms</div>`;
+  if (m.qos_max_wait_ms == null && m.qos_background_max_wait_ms == null) return head;
   const parts = [];
   if (m.qos_max_wait_ms != null) parts.push(`${m.qos_max_wait_ms} ms`);
   if (m.qos_background_max_wait_ms != null) parts.push(`bg ${m.qos_background_max_wait_ms} ms`);
   const noFallback = m.targets.some(t => t.fallback_only)
     ? "" : ` <span class="text-warn">(${esc(m.on_shed_without_fallback)}, no fallback)</span>`;
-  return `<div class="mt-0.5 text-xs text-ink-2">deadline: ${parts.join(" / ")}${noFallback}</div>`;
+  return `<div class="mt-0.5 text-xs text-ink-2">deadline: ${parts.join(" / ")}${noFallback}</div>${head}`;
 }
 
 function matchesModelFilter(m) {
@@ -2448,7 +2450,8 @@ function openModelForm(name) {
         a private one. Private models are also hidden from that key's model list.</p>
       <div class="text-sm">Default pricing${priceFields("m_", m && m.pricing, showImage)}</div>
       <details class="s-inset p-3"
-        ${m && (m.qos_max_wait_ms != null || m.qos_background_max_wait_ms != null) ? "open" : ""}>
+        ${m && (m.qos_max_wait_ms != null || m.qos_background_max_wait_ms != null
+          || m.upstream_timeout_ms != null) ? "open" : ""}>
         <summary class="cursor-pointer text-sm text-ink">Deadlines (QoS)</summary>
         <div class="mt-3 grid grid-cols-3 gap-3">
           <label class="s-label block">Max wait (ms)
@@ -2468,6 +2471,13 @@ function openModelForm(name) {
           grouped backend before it is sent to a fallback target instead. Background is what
           <code>x-router-qos: background</code> selects; a client may also send
           <code>x-router-max-wait-ms</code>. Blank means wait indefinitely.</p>
+        <label class="s-label mt-3 block">Upstream response timeout (ms)
+          ${input("upstream_timeout_ms", 'type="number" min="1" step="1" placeholder="client default (10 min)"',
+            m && m.upstream_timeout_ms != null ? m.upstream_timeout_ms : "")}</label>
+        <p class="mt-2 text-xs text-ink-2">How long a <em>streaming</em> request may wait for a
+          target to start responding once it has been sent. Past this the attempt is dropped and
+          the next target is tried, or the request fails with a 502. Non-streaming requests are
+          not bounded: their response only starts when generation is finished.</p>
       </details>
       <div class="text-sm">
         <div class="flex items-center justify-between">Targets
@@ -2516,6 +2526,7 @@ function openModelForm(name) {
         qos_max_wait_ms: ms("qos_max_wait_ms"),
         qos_background_max_wait_ms: ms("qos_background_max_wait_ms"),
         on_shed_without_fallback: form.on_shed_without_fallback.value,
+        upstream_timeout_ms: ms("upstream_timeout_ms"),
       };
       const payload = { aliases, private: form.private.checked, model_type, tags, pricing, targets, ...qos };
       if (m) {
