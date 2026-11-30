@@ -49,11 +49,13 @@ const ENDPOINTS: &[(&str, BackendKind)] = &[
     ("/v1/embeddings", BackendKind::Openai),
     ("/v1/messages", BackendKind::Anthropic),
     ("/v1/audio/transcriptions", BackendKind::Openai),
+    ("/v1/images", BackendKind::Openai),
     ("/v1/decisions", BackendKind::Openai),
     ("/v1/systemone", BackendKind::Openai),
 ];
 
 const TRANSCRIPTIONS: &str = "/v1/audio/transcriptions";
+const IMAGES: &str = "/v1/images";
 const DECISIONS: &str = "/v1/decisions";
 const SYSTEMONE: &str = "/v1/systemone";
 
@@ -77,12 +79,21 @@ const RESPONSE_FORMATS: &[&str] = &[
     "diarized_json",
 ];
 
+/// `response_format` values `/v1/images` accepts. Unset lets the provider pick
+/// its default (which matters for models that reject `response_format` on the
+/// wire).
+const IMAGE_RESPONSE_FORMATS: &[&str] = &["b64_json", "url"];
+
 /// Anthropic requires `max_tokens`; the others are happy without one.
 const DEFAULT_MAX_TOKENS: u32 = 1024;
 
 /// Console replies are read into memory, so they are capped. Generous
 /// enough for an embedding vector, small enough not to be a lever.
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Image generation responses often carry one or more base64-encoded PNGs
+/// that exceed `MAX_RESPONSE_BYTES`.
+const MAX_IMAGE_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -130,14 +141,22 @@ pub(crate) struct PlaygroundRequest {
     /// JSON error on the whole console request.
     #[serde(default)]
     pub questions: Option<String>,
-    /// The pictures to score, for the scoring endpoints: with any,
-    /// `/v1/decisions` sends `input` as one user message whose parts are the
-    /// turn's text and one `input_image` data URL per picture, and
-    /// `/v1/systemone` sends them as clef's `images` array of
-    /// `{"content_type", "base64"}` items. Without any, decisions sends the
-    /// string form and systemone sends no `images` key.
+    /// The pictures to score (for `/v1/decisions` and `/v1/systemone`) or
+    /// reference images to edit (for `/v1/images`). With any on `/v1/images`,
+    /// they are sent as `input_references` so the proxy routes the call as an
+    /// edit; without any, it routes as generation.
     #[serde(default)]
     pub images: Vec<Image>,
+    /// Number of images to generate, for `/v1/images`.
+    #[serde(default)]
+    pub n: Option<u32>,
+    /// Output image size (e.g. `1024x1024` or `auto`), for `/v1/images`.
+    #[serde(default)]
+    pub size: Option<String>,
+    /// Output image quality (e.g. `auto`, `low`, `medium`, `high`,
+    /// `standard`, `hd`), for `/v1/images`.
+    #[serde(default)]
+    pub quality: Option<String>,
 }
 
 /// An uploaded picture, as the browser read it.
@@ -202,6 +221,18 @@ pub(crate) struct Reasoning {
     pub items: Vec<Value>,
 }
 
+/// One picture returned by `/v1/images`, ready for the UI to render in the
+/// transcript.
+#[derive(Serialize, Debug, PartialEq)]
+pub(crate) struct GeneratedImage {
+    /// Either an `http(s)://` URL from the upstream or a `data:image/...;base64,...`
+    /// URI built from `b64_json`.
+    pub url: String,
+    /// The provider's rewritten prompt, when it returned one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revised_prompt: Option<String>,
+}
+
 #[derive(Serialize)]
 pub(crate) struct PlaygroundResponse {
     /// Id of the `request_logs` row for this call. The row is written
@@ -224,6 +255,9 @@ pub(crate) struct PlaygroundResponse {
     /// the assistant turn and sends it back with the next request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<Reasoning>,
+    /// Pictures returned by `/v1/images/generations`, when any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<GeneratedImage>,
 }
 
 pub(crate) async fn playground(
@@ -284,7 +318,12 @@ pub(crate) async fn playground(
     };
 
     let status = response.status().as_u16();
-    let bytes = to_bytes(response.into_body(), MAX_RESPONSE_BYTES)
+    let max_bytes = if req.path == IMAGES {
+        MAX_IMAGE_RESPONSE_BYTES
+    } else {
+        MAX_RESPONSE_BYTES
+    };
+    let bytes = to_bytes(response.into_body(), max_bytes)
         .await
         .map_err(|e| AppError::Internal(format!("reading upstream response: {e}")))?;
     let duration_ms = started.elapsed().as_millis() as i64;
@@ -302,6 +341,11 @@ pub(crate) async fn playground(
     } else {
         None
     };
+    let images = if ok {
+        extract_images(&req.path, &body)
+    } else {
+        Vec::new()
+    };
 
     Ok(Json(PlaygroundResponse {
         request_id,
@@ -310,6 +354,7 @@ pub(crate) async fn playground(
         body,
         text,
         reasoning,
+        images,
     }))
 }
 
@@ -360,6 +405,23 @@ fn validate(req: &PlaygroundRequest) -> Result<(), AppError> {
         }
     } else if req.messages.is_empty() {
         return Err(AppError::BadRequest("send at least one message".into()));
+    }
+    if req.path == IMAGES {
+        if req.n == Some(0) {
+            return Err(AppError::BadRequest("n must be at least 1".into()));
+        }
+        if let Some(f) = req
+            .response_format
+            .as_deref()
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            && !IMAGE_RESPONSE_FORMATS.contains(&f)
+        {
+            return Err(AppError::BadRequest(format!(
+                "response_format must be one of {} (got {f:?})",
+                IMAGE_RESPONSE_FORMATS.join(", ")
+            )));
+        }
     }
     for m in &req.messages {
         if !matches!(m.role.as_str(), "user" | "assistant") {
@@ -433,6 +495,51 @@ fn build_body(req: &PlaygroundRequest) -> Result<Value, AppError> {
             // the system prompt and token cap do not apply.
             let input = newest_user(req, "embeddings")?;
             obj.insert("input".into(), json!(input.content));
+            return Ok(body);
+        }
+        IMAGES => {
+            // Unified image endpoint: the newest user turn is the prompt;
+            // optional reference images go in `input_references` so the proxy
+            // converts to generation (none) or edit (one or more) per target.
+            let prompt = newest_user(req, "images")?;
+            obj.insert("prompt".into(), json!(prompt.content));
+            if !req.images.is_empty() {
+                let refs: Vec<Value> = req
+                    .images
+                    .iter()
+                    .map(|image| {
+                        Ok(json!({
+                            "type": "image_url",
+                            "image_url": {
+                                "url": format!("data:{};base64,{}", image_media_type(image)?, image.data),
+                            },
+                        }))
+                    })
+                    .collect::<Result<_, AppError>>()?;
+                obj.insert("input_references".into(), Value::Array(refs));
+            }
+            if let Some(n) = req.n {
+                obj.insert("n".into(), json!(n));
+            }
+            if let Some(size) = req.size.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("size".into(), json!(size));
+            }
+            if let Some(quality) = req
+                .quality
+                .as_deref()
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+            {
+                obj.insert("quality".into(), json!(quality));
+            }
+            if let Some(fmt) = req
+                .response_format
+                .as_deref()
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+            {
+                obj.insert("response_format".into(), json!(fmt));
+            }
             return Ok(body);
         }
         DECISIONS => {
@@ -990,6 +1097,15 @@ fn extract_text(path: &str, body: &Value) -> Option<String> {
             let count = body["data"].as_array().map_or(1, Vec::len);
             Some(format!("{count} embedding vector(s), {dims} dimensions"))
         }
+        IMAGES => {
+            let count = body["data"].as_array()?.len();
+            (count > 0).then(|| {
+                format!(
+                    "Generated {count} image{}",
+                    if count == 1 { "" } else { "s" }
+                )
+            })
+        }
         // One line per answer, in question order: the chosen value, a
         // predicate's yes probability, or the expected score - whichever the
         // answer carries. An unnamed question answers by position.
@@ -1045,6 +1161,63 @@ fn extract_text(path: &str, body: &Value) -> Option<String> {
             (!lines.is_empty()).then(|| lines.join("\n"))
         }
         _ => None,
+    }
+}
+
+/// Pulls generated pictures out of an `/v1/images` response so the console can
+/// display them directly. Only `http(s)://` and `data:image/` URLs are
+/// accepted; base64 payloads are wrapped as `data:<mime>;base64,...` using
+/// `output_format` when present or magic-byte sniffing otherwise.
+fn extract_images(path: &str, body: &Value) -> Vec<GeneratedImage> {
+    if path != IMAGES {
+        return Vec::new();
+    }
+    let Some(items) = body["data"].as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let revised_prompt = item["revised_prompt"].as_str().map(str::to_string);
+        if let Some(url) = item["url"].as_str().map(str::trim).filter(|u| {
+            u.starts_with("https://") || u.starts_with("http://") || u.starts_with("data:image/")
+        }) {
+            out.push(GeneratedImage {
+                url: url.to_string(),
+                revised_prompt,
+            });
+        } else if let Some(b64) = item["b64_json"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mime = image_mime(body, b64);
+            out.push(GeneratedImage {
+                url: format!("data:{mime};base64,{b64}"),
+                revised_prompt,
+            });
+        }
+    }
+    out
+}
+
+fn image_mime(body: &Value, b64: &str) -> &'static str {
+    match body["output_format"].as_str() {
+        Some("png") => return "image/png",
+        Some("jpeg" | "jpg") => return "image/jpeg",
+        Some("webp") => return "image/webp",
+        Some("gif") => return "image/gif",
+        _ => {}
+    }
+    if b64.starts_with("iVBOR") {
+        "image/png"
+    } else if b64.starts_with("/9j/") {
+        "image/jpeg"
+    } else if b64.starts_with("UklGR") {
+        "image/webp"
+    } else if b64.starts_with("R0lGOD") {
+        "image/gif"
+    } else {
+        "image/png"
     }
 }
 
@@ -1107,6 +1280,9 @@ mod tests {
             keywords: None,
             questions: None,
             images: Vec::new(),
+            n: None,
+            size: None,
+            quality: None,
         }
     }
 
@@ -1716,5 +1892,119 @@ mod tests {
         assert!(extract_reasoning("/v1/chat/completions", &reply).is_none());
         let reply = json!({"output": [{"type": "message", "content": []}]});
         assert!(extract_reasoning("/v1/responses", &reply).is_none());
+    }
+
+    #[test]
+    fn image_generation_body_uses_newest_user_prompt_and_optional_knobs() {
+        let mut r = req(IMAGES);
+        r.n = Some(2);
+        r.size = Some(" 1024x1024 ".into());
+        r.quality = Some("high".into());
+        r.response_format = Some("url".into());
+        r.temperature = Some(0.5);
+        validate(&r).unwrap();
+        let b = build_body(&r).unwrap();
+        assert_eq!(
+            b,
+            json!({
+                "model": "m",
+                "prompt": "again",
+                "n": 2,
+                "size": "1024x1024",
+                "quality": "high",
+                "response_format": "url",
+            })
+        );
+    }
+
+    #[test]
+    fn image_edit_body_attaches_input_references_as_data_urls() {
+        let mut r = req(IMAGES);
+        r.images = vec![Image {
+            filename: "ref.png".into(),
+            content_type: Some("image/png".into()),
+            data: "iVBORw0KGgo=".into(),
+        }];
+        validate(&r).unwrap();
+        let b = build_body(&r).unwrap();
+        assert_eq!(
+            b,
+            json!({
+                "model": "m",
+                "prompt": "again",
+                "input_references": [{
+                    "type": "image_url",
+                    "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=" },
+                }],
+            })
+        );
+    }
+
+    #[test]
+    fn image_generation_body_omits_unset_options() {
+        let mut r = req(IMAGES);
+        r.size = Some("  ".into());
+        r.quality = Some("".into());
+        r.response_format = Some(" ".into());
+        validate(&r).unwrap();
+        let b = build_body(&r).unwrap();
+        assert_eq!(b, json!({ "model": "m", "prompt": "again" }));
+    }
+
+    #[test]
+    fn image_generation_validation() {
+        assert_eq!(endpoint_kind(IMAGES).unwrap(), BackendKind::Openai);
+        let mut r = req(IMAGES);
+        r.n = Some(0);
+        assert!(validate(&r).is_err());
+
+        let mut r = req(IMAGES);
+        r.response_format = Some("json".into());
+        assert!(validate(&r).is_err());
+
+        let mut r = req(IMAGES);
+        r.response_format = Some("b64_json".into());
+        validate(&r).unwrap();
+
+        let mut r = req(IMAGES);
+        r.messages.clear();
+        assert!(validate(&r).is_err());
+    }
+
+    #[test]
+    fn extract_images_handles_b64_urls_and_rejects_unsafe_schemes() {
+        let reply = json!({
+            "data": [
+                { "b64_json": "iVBORw0KGgo=", "revised_prompt": "a red fox" },
+                { "b64_json": "/9j/4AAQSkZJRg==" },
+                { "url": "https://cdn.example.com/pic.png" },
+                { "url": "javascript:alert(1)" },
+            ]
+        });
+        assert_eq!(
+            extract_text(IMAGES, &reply).as_deref(),
+            Some("Generated 4 images")
+        );
+        assert_eq!(
+            extract_images(IMAGES, &reply),
+            vec![
+                GeneratedImage {
+                    url: "data:image/png;base64,iVBORw0KGgo=".into(),
+                    revised_prompt: Some("a red fox".into()),
+                },
+                GeneratedImage {
+                    url: "data:image/jpeg;base64,/9j/4AAQSkZJRg==".into(),
+                    revised_prompt: None,
+                },
+                GeneratedImage {
+                    url: "https://cdn.example.com/pic.png".into(),
+                    revised_prompt: None,
+                },
+            ]
+        );
+        assert_eq!(
+            extract_text(IMAGES, &json!({"data": [{"url": "https://x"}]})).as_deref(),
+            Some("Generated 1 image")
+        );
     }
 }

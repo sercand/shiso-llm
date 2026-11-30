@@ -2303,6 +2303,206 @@ async fn admin_console_transcribes_through_the_proxy() {
     assert_eq!(rows[0]["completion_tokens"], 4);
 }
 
+/// The console's unified `/v1/images` mode: sends generation (no reference
+/// images) and editing (with reference images) through the proxy for both
+/// `openai` and `fal` targets, extracts the returned images for rendering, and
+/// logs `image_count` under the admin console key.
+#[tokio::test]
+async fn admin_console_generates_and_edits_images_through_the_proxy() {
+    let openai_mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/images/generations"))
+        .and(header("authorization", "Bearer ok"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "model": "gpt-image-1",
+            "prompt": "a red fox",
+            "n": 1,
+            "size": "1024x1024",
+            "quality": "high",
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "created": 1_700_000_000,
+            "data": [{
+                "b64_json": "iVBORw0KGgo=",
+                "revised_prompt": "a vibrant red fox"
+            }]
+        })))
+        .mount(&openai_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/images/edits"))
+        .and(header("authorization", "Bearer ok"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "model": "gpt-image-1",
+            "prompt": "make it snowy",
+            "images": [{ "image_url": "data:image/png;base64,iVBORw0KGgo=" }],
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "created": 1_700_000_001,
+            "data": [{ "b64_json": "iVBORw0KGgo=" }]
+        })))
+        .mount(&openai_mock)
+        .await;
+
+    let fal_mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/fal-ai/nano-banana"))
+        .and(header("authorization", "Key fk"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "prompt": "a blue whale",
+            "num_images": 1,
+            "image_size": { "width": 512, "height": 512 },
+            "sync_mode": true,
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "images": [{ "url": "data:image/png;base64,iVBORw0KGgo=" }]
+        })))
+        .mount(&fal_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/fal-ai/nano-banana/edit"))
+        .and(header("authorization", "Key fk"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "prompt": "add a rainbow",
+            "image_urls": ["data:image/png;base64,iVBORw0KGgo="],
+            "sync_mode": true,
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "images": [{ "url": "data:image/png;base64,iVBORw0KGgo=" }]
+        })))
+        .mount(&fal_mock)
+        .await;
+
+    let config = format!(
+        "{}{}\
+[[models]]\n\
+name = \"img-openai\"\n\
+[[models.targets]]\n\
+backend = \"b1\"\n\
+model = \"gpt-image-1\"\n\
+image_api = \"openai\"\n\
+\n\
+[[models]]\n\
+name = \"fal.io/nano-banana\"\n\
+[[models.targets]]\n\
+backend = \"fal\"\n\
+url = \"{}/fal-ai/nano-banana\"\n\
+edit_url = \"{}/fal-ai/nano-banana/edit\"\n\
+image_api = \"fal\"\n",
+        backend_toml("b1", &openai_mock.uri(), "ok"),
+        backend_toml("fal", &fal_mock.uri(), "fk"),
+        fal_mock.uri(),
+        fal_mock.uri(),
+    );
+    let router = TestRouter::start(&config).await;
+
+    // 1. OpenAI generate (no reference images)
+    let (status, body) = router
+        .admin(
+            reqwest::Method::POST,
+            "/admin/playground",
+            Some(serde_json::json!({
+                "backend": "b1",
+                "model": "img-openai",
+                "path": "/v1/images",
+                "messages": [{ "role": "user", "content": "a red fox" }],
+                "n": 1,
+                "size": "1024x1024",
+                "quality": "high",
+            })),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["status"], 200, "{body}");
+    assert_eq!(body["text"], "Generated 1 image");
+    assert_eq!(
+        body["images"],
+        serde_json::json!([{
+            "url": "data:image/png;base64,iVBORw0KGgo=",
+            "revised_prompt": "a vibrant red fox",
+        }])
+    );
+
+    // 2. OpenAI edit (with reference image)
+    let (status, body) = router
+        .admin(
+            reqwest::Method::POST,
+            "/admin/playground",
+            Some(serde_json::json!({
+                "backend": "b1",
+                "model": "img-openai",
+                "path": "/v1/images",
+                "messages": [{ "role": "user", "content": "make it snowy" }],
+                "images": [{
+                    "filename": "fox.png",
+                    "content_type": "image/png",
+                    "data": "iVBORw0KGgo=",
+                }],
+            })),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["status"], 200, "{body}");
+    assert_eq!(
+        body["images"],
+        serde_json::json!([{ "url": "data:image/png;base64,iVBORw0KGgo=" }])
+    );
+
+    // 3. fal generate (no reference images)
+    let (status, body) = router
+        .admin(
+            reqwest::Method::POST,
+            "/admin/playground",
+            Some(serde_json::json!({
+                "backend": "fal",
+                "model": "fal.io/nano-banana",
+                "path": "/v1/images",
+                "messages": [{ "role": "user", "content": "a blue whale" }],
+                "n": 1,
+                "size": "512x512",
+            })),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["status"], 200, "{body}");
+    assert_eq!(
+        body["images"],
+        serde_json::json!([{ "url": "data:image/png;base64,iVBORw0KGgo=" }])
+    );
+
+    // 4. fal edit (with reference image)
+    let (status, body) = router
+        .admin(
+            reqwest::Method::POST,
+            "/admin/playground",
+            Some(serde_json::json!({
+                "backend": "fal",
+                "model": "fal.io/nano-banana",
+                "path": "/v1/images",
+                "messages": [{ "role": "user", "content": "add a rainbow" }],
+                "images": [{
+                    "filename": "whale.png",
+                    "content_type": "image/png",
+                    "data": "iVBORw0KGgo=",
+                }],
+            })),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["status"], 200, "{body}");
+    assert_eq!(
+        body["images"],
+        serde_json::json!([{ "url": "data:image/png;base64,iVBORw0KGgo=" }])
+    );
+
+    let rows = router.wait_for_logs(4).await;
+    for row in &rows {
+        assert_eq!(row["token_id"], "admin");
+        assert_eq!(row["path"], "/v1/images");
+        assert_eq!(row["image_count"], 1);
+    }
+}
+
 /// The model/provider analytics surface: grouping by backend, the two
 /// detail endpoints and their breakdowns, and the logs backend filter.
 #[tokio::test]
