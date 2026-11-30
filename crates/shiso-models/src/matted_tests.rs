@@ -302,3 +302,122 @@ fn inner_is_always_asked_for_png() {
     );
     assert!(!generator.has_remover());
 }
+
+/// A remover for any size: keeps the top half of the rows, cuts the rest,
+/// and records the picture it was handed.
+#[derive(Debug, Default)]
+struct HalfRemover {
+    seen: Mutex<Option<image::RgbImage>>,
+}
+
+impl BackgroundRemover for HalfRemover {
+    fn alpha(&self, rgb: &image::RgbImage) -> Result<Vec<u8>, String> {
+        *self.seen.lock().expect("lock") = Some(rgb.clone());
+        let (w, h) = rgb.dimensions();
+        Ok((0..h)
+            .flat_map(|y| (0..w).map(move |_| if y < h / 2 { 255 } else { 0 }))
+            .collect())
+    }
+}
+
+fn encoded(format: image::ImageFormat, img: &image::DynamicImage) -> Vec<u8> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, format).expect("encode");
+    out.into_inner()
+}
+
+#[test]
+fn a_cut_out_is_a_png_at_the_input_size_with_the_removers_alpha() {
+    let picture = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        64,
+        32,
+        image::Rgb([30, 140, 90]),
+    ));
+    let remover = HalfRemover::default();
+    let made = super::matted::cut_out(&remover, &encoded(image::ImageFormat::Jpeg, &picture))
+        .expect("cuts out");
+    assert_eq!((made.width, made.height), (64, 32));
+    assert_eq!(made.media_type, "image/png");
+    assert!(made.transparent);
+    assert_eq!(
+        (
+            made.prompt_tokens,
+            made.image_input_tokens,
+            made.completion_tokens
+        ),
+        (0, 0, 0)
+    );
+    let back = image::load_from_memory(&made.bytes)
+        .expect("a png")
+        .to_rgba8();
+    assert_eq!(back.dimensions(), (64, 32));
+    assert!(back.rows().take(16).flatten().all(|p| p[3] == 255));
+    assert!(back.rows().skip(16).flatten().all(|p| p[3] == 0));
+}
+
+#[test]
+fn a_transparent_input_is_flattened_over_white_before_the_remover_sees_it() {
+    let mut rgba = image::RgbaImage::from_pixel(8, 8, image::Rgba([128, 0, 128, 0]));
+    rgba.put_pixel(0, 0, image::Rgba([10, 20, 30, 255]));
+    let bytes = encoded(
+        image::ImageFormat::Png,
+        &image::DynamicImage::ImageRgba8(rgba),
+    );
+    let remover = HalfRemover::default();
+    super::matted::cut_out(&remover, &bytes).expect("cuts out");
+    let seen = remover
+        .seen
+        .lock()
+        .expect("lock")
+        .clone()
+        .expect("the remover ran");
+    assert_eq!(seen.get_pixel(0, 0).0, [10, 20, 30]);
+    assert_eq!(
+        seen.get_pixel(5, 5).0,
+        [255, 255, 255],
+        "the hidden purple stays hidden"
+    );
+}
+
+#[test]
+fn a_picture_over_the_pixel_cap_is_refused() {
+    // A real 8001x8001 PNG of one flat colour is small on the wire and
+    // 256 MB decoded: the refusal must come from the header.
+    let big = image::DynamicImage::ImageLuma8(image::GrayImage::new(8001, 8001));
+    let bytes = encoded(image::ImageFormat::Png, &big);
+    let remover = HalfRemover::default();
+    let error = super::matted::cut_out(&remover, &bytes).expect_err("refused");
+    let ImageGenError::ReferenceImage(message) = &error else {
+        panic!("{error:?}");
+    };
+    assert!(message.contains("8001x8001"), "{message}");
+    assert!(message.contains("64000000"), "{message}");
+    assert!(
+        remover.seen.lock().expect("lock").is_none(),
+        "the remover never ran"
+    );
+    assert_eq!(
+        super::matted::cutout_dimensions(&bytes).map_err(|e| e.to_string()),
+        Err(error.to_string())
+    );
+}
+
+#[test]
+fn undecodable_bytes_are_a_reference_error() {
+    let remover = HalfRemover::default();
+    let error = super::matted::cut_out(&remover, b"nope").expect_err("refused");
+    assert!(
+        matches!(error, ImageGenError::ReferenceImage(_)),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn the_cutout_dimensions_are_read_from_the_header() {
+    let picture = image::DynamicImage::ImageRgb8(image::RgbImage::new(40, 30));
+    let webp = encoded(image::ImageFormat::WebP, &picture);
+    assert_eq!(
+        super::matted::cutout_dimensions(&webp).expect("read"),
+        (40, 30)
+    );
+}

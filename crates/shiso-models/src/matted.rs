@@ -21,7 +21,12 @@
 //! | transparent | no | the remover's matte of the picture over white, PNG |
 //!
 //! Every path that loses alpha composites over white first and never simply
-//! drops the channel. Previews pass through unmatted: matting each one would
+//! drops the channel.
+//!
+//! [`cut_out`] is the remover on its own, for a picture a caller uploads:
+//! whatever alpha the picture carries is composited over white and replaced
+//! by the remover's, for the reason the table's last row gives, and the
+//! answer is always a PNG at the picture's own size. Previews pass through unmatted: matting each one would
 //! multiply the remover's cost by the step count.
 
 use std::sync::Arc;
@@ -34,6 +39,113 @@ use shiso_vision::matte::BackgroundRemover;
 
 use crate::background::is_transparent;
 use crate::diffusion::encode::{Channels, composite_over_white, encode_image};
+
+/// The most pixels a picture handed to [`cut_out`] may have: the splat
+/// preprocessing's ceiling, which bounds the host's decode. The device side is
+/// bounded by the remover's own working size, whatever this is.
+pub const MAX_CUTOUT_PIXELS: u64 = 64_000_000;
+
+/// The `(width, height)` of the encoded picture `encoded`, read from its
+/// header alone.
+///
+/// # Errors
+///
+/// [`ImageGenError::ReferenceImage`] for bytes no decoder recognises, or a
+/// picture over [`MAX_CUTOUT_PIXELS`].
+pub fn cutout_dimensions(encoded: &[u8]) -> Result<(u32, u32), ImageGenError> {
+    let (width, height) = reader(encoded)?
+        .into_dimensions()
+        .map_err(|e| ImageGenError::ReferenceImage(format!("reading the picture: {e}")))?;
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_CUTOUT_PIXELS {
+        return Err(ImageGenError::ReferenceImage(format!(
+            "a {width}x{height} picture is {pixels} pixels, over the {MAX_CUTOUT_PIXELS}-pixel \
+             limit for a cut-out"
+        )));
+    }
+    Ok((width, height))
+}
+
+/// A decoder for `encoded`, its format guessed from its bytes.
+fn reader(encoded: &[u8]) -> Result<image::ImageReader<std::io::Cursor<&[u8]>>, ImageGenError> {
+    image::ImageReader::new(std::io::Cursor::new(encoded))
+        .with_guessed_format()
+        .map_err(|e| ImageGenError::ReferenceImage(format!("reading the picture: {e}")))
+}
+
+/// The remover's cut-out of the encoded picture `encoded`: a PNG at the
+/// picture's own size, its colour kept and its alpha the remover's.
+///
+/// # Errors
+///
+/// [`ImageGenError::ReferenceImage`] for what [`cutout_dimensions`] refuses
+/// or bytes that do not decode, [`ImageGenError::BackgroundRemoval`] when the
+/// remover fails, [`ImageGenError::Encoding`] when the PNG does not encode.
+pub fn cut_out(
+    remover: &dyn BackgroundRemover,
+    encoded: &[u8],
+) -> Result<GeneratedImage, ImageGenError> {
+    // The header first: a picture over the cap is refused before its pixels
+    // cost a decode.
+    let (width, height) = cutout_dimensions(encoded)?;
+    let rgba = reader(encoded)?
+        .decode()
+        .map_err(|e| ImageGenError::ReferenceImage(format!("decoding the picture: {e}")))?
+        .to_rgba8()
+        .into_raw();
+    // An alpha the picture already carries is not trusted: the colour under
+    // its transparent pixels is whatever the tool that made it left there,
+    // and the caller asked for this remover's cut-out, not that one.
+    let matted = matte_rgb(remover, composite_over_white(&rgba), width, height)?;
+    let transparent = is_transparent(&matted);
+    let bytes = encode_image(
+        &matted,
+        width,
+        height,
+        Channels::Rgba,
+        ImageOutputFormat::Png,
+        None,
+    )?;
+    Ok(GeneratedImage {
+        bytes,
+        media_type: ImageOutputFormat::Png.mime_type(),
+        width,
+        height,
+        prompt_tokens: 0,
+        image_input_tokens: 0,
+        completion_tokens: 0,
+        transparent,
+    })
+}
+
+/// The remover's matte of `rgb` (`width` x `height`, already over white),
+/// as interleaved RGBA8.
+fn matte_rgb(
+    remover: &dyn BackgroundRemover,
+    rgb: Vec<u8>,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, ImageGenError> {
+    let picture = image::RgbImage::from_raw(width, height, rgb).ok_or_else(|| {
+        ImageGenError::BackgroundRemoval(format!(
+            "a {width}x{height} picture does not match its pixel buffer"
+        ))
+    })?;
+    let alpha = remover
+        .alpha(&picture)
+        .map_err(ImageGenError::BackgroundRemoval)?;
+    if alpha.len() != picture.pixels().len() {
+        return Err(ImageGenError::BackgroundRemoval(format!(
+            "the remover answered {} alpha values for {width}x{height} pixels",
+            alpha.len()
+        )));
+    }
+    Ok(picture
+        .pixels()
+        .zip(alpha)
+        .flat_map(|(p, a)| [p[0], p[1], p[2], a])
+        .collect())
+}
 
 /// An image generator with the background post-processing step in front.
 #[derive(Debug)]
@@ -67,25 +179,7 @@ impl MattedGenerator {
             .remover
             .as_ref()
             .ok_or(ImageGenError::NoBackgroundRemover)?;
-        let picture = image::RgbImage::from_raw(width, height, rgb).ok_or_else(|| {
-            ImageGenError::BackgroundRemoval(format!(
-                "a {width}x{height} picture does not match its pixel buffer"
-            ))
-        })?;
-        let alpha = remover
-            .alpha(&picture)
-            .map_err(ImageGenError::BackgroundRemoval)?;
-        if alpha.len() != picture.pixels().len() {
-            return Err(ImageGenError::BackgroundRemoval(format!(
-                "the remover answered {} alpha values for {width}x{height} pixels",
-                alpha.len()
-            )));
-        }
-        Ok(picture
-            .pixels()
-            .zip(alpha)
-            .flat_map(|(p, a)| [p[0], p[1], p[2], a])
-            .collect())
+        matte_rgb(remover.as_ref(), rgb, width, height)
     }
 }
 
