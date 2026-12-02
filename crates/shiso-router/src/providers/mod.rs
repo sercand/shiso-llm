@@ -14,6 +14,9 @@ pub mod generic;
 pub mod mistral;
 pub mod openai;
 pub mod openrouter;
+pub mod runtime;
+
+pub use runtime::{AuthStatus, BackendRuntimeView, Eligibility, ProviderRuntime};
 
 use std::collections::BTreeMap;
 use std::fmt;

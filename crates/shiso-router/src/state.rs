@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use crate::catalog::{
 use crate::config::Config;
 use crate::limits::UsageTracker;
 use crate::logging::LogSink;
-use crate::providers::ProviderType;
+use crate::providers::{ProviderRuntime, ProviderType};
 use crate::sched::Scheduler;
 use crate::tokens::{Db, TokenCache};
 
@@ -226,6 +226,10 @@ pub struct Inner {
     /// `routing` for the same reason the scheduler is: a catalog edit must
     /// not empty it under requests that are still running.
     pub active: Arc<ActiveRegistry>,
+    /// Mutable per-backend provider state (auth status, budget snapshots,
+    /// rate-limit cooldowns) and session affinity pins. Survives catalog
+    /// reloads; removed backends are pruned on `reload_routing`.
+    pub runtime: Arc<ProviderRuntime>,
     /// Admin API token.
     pub admin_token: String,
     /// Request body size ceiling in bytes.
@@ -278,6 +282,9 @@ impl AppState {
         usage_tracker.warm_all(&db, entries.iter().map(|(_, r)| r))?;
         let token_cache = TokenCache::new(entries);
         let scheduler = Arc::new(Scheduler::from_routing(&routing));
+        let runtime = Arc::new(ProviderRuntime::new(Duration::from_secs(
+            cfg.session_affinity_ttl_secs,
+        )));
 
         Ok(AppState(Arc::new(Inner {
             http,
@@ -288,6 +295,7 @@ impl AppState {
             usage_tracker,
             scheduler,
             active: ActiveRegistry::new(),
+            runtime,
             admin_token,
             max_body_bytes: cfg.max_body_bytes,
             admin_on_main: cfg.admin_listen.is_none(),
@@ -308,7 +316,9 @@ impl AppState {
         let routing = Routing::build(catalog::load_all(&self.db)?)?;
         // Reconcile before publishing: a request picking up the new
         // snapshot must find the scheduler already aware of its backends.
+        let keep_names: HashSet<String> = routing.backends.iter().map(|b| b.name.clone()).collect();
         self.0.scheduler.reconcile(&routing);
+        self.0.runtime.prune_backends(&keep_names);
         *self.0.routing.write().unwrap() = Arc::new(routing);
         Ok(())
     }
