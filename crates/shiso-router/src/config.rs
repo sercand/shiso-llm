@@ -47,10 +47,17 @@ pub struct Config {
     pub admin_token: Option<String>,
     /// Environment variable containing the admin API token.
     pub admin_token_env: Option<String>,
+    /// Time-to-live in seconds for session affinity backend pinning.
+    #[serde(default = "default_session_affinity_ttl_secs")]
+    pub session_affinity_ttl_secs: u64,
 }
 
 fn default_max_body_bytes() -> usize {
     1024 * 1024 * 1024
+}
+
+fn default_session_affinity_ttl_secs() -> u64 {
+    3600
 }
 
 /// Settings that can override the config file (e.g. from command-line args).
@@ -221,6 +228,7 @@ admin_token = "secret"
     fn happy_path() {
         let cfg = parse(&base_config()).unwrap();
         assert_eq!(cfg.max_body_bytes, 1024 * 1024 * 1024);
+        assert_eq!(cfg.session_affinity_ttl_secs, 3600);
         assert_eq!(cfg.resolved_admin_token().unwrap(), "secret");
     }
 

@@ -2,26 +2,41 @@
 //! routing snapshot, so changes take effect without a restart. Stored API
 //! keys are never echoed back — responses carry `has_api_key` instead.
 
+use std::sync::Arc;
+use std::time::Instant;
+
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Deserializer};
 
 use crate::catalog::{
-    self, BackendDef, BackendView, DeleteBackend, SchedulingClass, default_inject_usage,
+    self, BackendDef, BackendView, DeleteBackend, SchedulingClass, default_budget_reset_interval,
+    default_inject_usage,
 };
 use crate::config::BackendKind;
 use crate::error::AppError;
+use crate::limits::ResetInterval;
+use crate::providers::{
+    BudgetSnapshot, LoginStatusView, MistralAuthMode, ProviderConfig, ProviderDescriptor,
+    ProviderType, mistral_login, poll_backend_budget,
+};
 use crate::state::AppState;
 
 use super::keys::blocking;
+
+fn default_provider_config_json() -> serde_json::Value {
+    serde_json::json!({})
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateBackendRequest {
     pub name: String,
-    pub kinds: Vec<BackendKind>,
-    pub base_url: String,
+    #[serde(default)]
+    pub kinds: Option<Vec<BackendKind>>,
+    #[serde(default)]
+    pub base_url: Option<String>,
     #[serde(default)]
     pub anthropic_base_url: Option<String>,
     #[serde(default)]
@@ -42,6 +57,14 @@ pub(crate) struct CreateBackendRequest {
     pub max_tokens_cap: Option<i64>,
     #[serde(default)]
     pub tok_s_estimate: Option<f64>,
+    #[serde(default)]
+    pub provider_type: ProviderType,
+    #[serde(default = "default_provider_config_json")]
+    pub provider_config: serde_json::Value,
+    #[serde(default)]
+    pub budget_limit_usd: Option<f64>,
+    #[serde(default = "default_budget_reset_interval")]
+    pub budget_reset_interval: ResetInterval,
 }
 
 /// PATCH body: absent field = leave unchanged, `null` = clear (for the
@@ -74,6 +97,12 @@ pub(crate) struct UpdateBackendRequest {
     pub max_tokens_cap: Option<Option<i64>>,
     #[serde(deserialize_with = "some_option")]
     pub tok_s_estimate: Option<Option<f64>>,
+    /// Immutable after creation; supplying a different value returns `400 Bad Request`.
+    pub provider_type: Option<ProviderType>,
+    pub provider_config: Option<serde_json::Value>,
+    #[serde(deserialize_with = "some_option")]
+    pub budget_limit_usd: Option<Option<f64>>,
+    pub budget_reset_interval: Option<ResetInterval>,
 }
 
 #[expect(
@@ -89,13 +118,34 @@ where
     Ok(Some(Option::<T>::deserialize(d)?))
 }
 
+fn backend_view(state: &AppState, def: &BackendDef) -> BackendView {
+    def.view_with_runtime(state.runtime.view(def, Instant::now()))
+}
+
+fn mistral_auth_mode(cfg: &ProviderConfig) -> Option<MistralAuthMode> {
+    match cfg {
+        ProviderConfig::Mistral(m) => Some(m.auth_mode),
+        _ => None,
+    }
+}
+
+pub(crate) async fn list_providers() -> Json<Vec<ProviderDescriptor>> {
+    Json(
+        ProviderType::all()
+            .iter()
+            .map(|pt| pt.driver().descriptor())
+            .collect(),
+    )
+}
+
 pub(crate) async fn list_backends(State(state): State<AppState>) -> Json<Vec<BackendView>> {
+    let now = Instant::now();
     Json(
         state
             .routing()
             .backends
             .iter()
-            .map(BackendDef::view)
+            .map(|b| b.view_with_runtime(state.runtime.view(b, now)))
             .collect(),
     )
 }
@@ -109,7 +159,7 @@ pub(crate) async fn get_backend(
         .backends
         .iter()
         .find(|b| b.name == name)
-        .map(|b| Json(b.view()))
+        .map(|b| Json(backend_view(&state, b)))
         .ok_or(AppError::NotFound)
 }
 
@@ -117,10 +167,34 @@ pub(crate) async fn create_backend(
     State(state): State<AppState>,
     Json(req): Json<CreateBackendRequest>,
 ) -> Result<(StatusCode, Json<BackendView>), AppError> {
+    let provider_config = ProviderConfig::from_json(req.provider_type, &req.provider_config)
+        .map_err(AppError::BadRequest)?;
+    let descriptor = req.provider_type.driver().descriptor();
+
+    let base_url = match blank_to_none(req.base_url) {
+        Some(url) => url,
+        None => descriptor
+            .default_base_url
+            .map(str::to_string)
+            .ok_or_else(|| {
+                AppError::BadRequest("base_url is required for generic backends".to_string())
+            })?,
+    };
+
+    let kinds = match req.kinds {
+        Some(kinds) => kinds,
+        None if req.provider_type != ProviderType::Generic => descriptor.supported_kinds.to_vec(),
+        None => {
+            return Err(AppError::BadRequest(
+                "kinds is required for generic backends".to_string(),
+            ));
+        }
+    };
+
     let def = BackendDef {
         name: req.name.trim().to_string(),
-        kinds: req.kinds,
-        base_url: req.base_url.trim().to_string(),
+        kinds,
+        base_url,
         anthropic_base_url: blank_to_none(req.anthropic_base_url),
         api_key: blank_to_none(req.api_key),
         api_key_env: blank_to_none(req.api_key_env),
@@ -131,6 +205,10 @@ pub(crate) async fn create_backend(
         max_concurrency: req.max_concurrency,
         max_tokens_cap: req.max_tokens_cap,
         tok_s_estimate: req.tok_s_estimate,
+        provider_type: req.provider_type,
+        provider_config,
+        budget_limit_usd: req.budget_limit_usd,
+        budget_reset_interval: req.budget_reset_interval,
     };
     validate(&state, &def)?;
 
@@ -143,7 +221,16 @@ pub(crate) async fn create_backend(
         )));
     }
     reload(&state).await?;
-    Ok((StatusCode::CREATED, Json(def.view())))
+    if def.budget_limit_usd.is_some() {
+        let db = state.db.clone();
+        let runtime = Arc::clone(&state.runtime);
+        let def_seed = def.clone();
+        blocking(move || {
+            runtime.seed_local_budgets(&db, &[def_seed], time::OffsetDateTime::now_utc())
+        })
+        .await?;
+    }
+    Ok((StatusCode::CREATED, Json(backend_view(&state, &def))))
 }
 
 pub(crate) async fn update_backend(
@@ -159,6 +246,18 @@ pub(crate) async fn update_backend(
         .cloned()
         .ok_or(AppError::NotFound)?;
 
+    if let Some(requested_type) = req.provider_type
+        && requested_type != def.provider_type
+    {
+        return Err(AppError::BadRequest(format!(
+            "backend {name:?}: provider_type is immutable (cannot change from {} to {})",
+            def.provider_type, requested_type
+        )));
+    }
+
+    let mut auth_changed = false;
+    let mut budget_changed = false;
+
     if let Some(kinds) = req.kinds {
         def.kinds = kinds;
     }
@@ -173,12 +272,14 @@ pub(crate) async fn update_backend(
         if def.api_key.is_some() {
             def.api_key_env = None;
         }
+        auth_changed = true;
     }
     if let Some(api_key_env) = req.api_key_env {
         def.api_key_env = blank_to_none(api_key_env);
         if def.api_key_env.is_some() {
             def.api_key = None;
         }
+        auth_changed = true;
     }
     if let Some(version) = req.anthropic_version {
         def.anthropic_version = blank_to_none(version);
@@ -201,6 +302,26 @@ pub(crate) async fn update_backend(
     if let Some(v) = req.tok_s_estimate {
         def.tok_s_estimate = v;
     }
+    if let Some(raw_config) = req.provider_config {
+        let new_config = ProviderConfig::from_json(def.provider_type, &raw_config)
+            .map_err(AppError::BadRequest)?;
+        if mistral_auth_mode(&def.provider_config) != mistral_auth_mode(&new_config) {
+            auth_changed = true;
+        }
+        def.provider_config = new_config;
+    }
+    if let Some(limit) = req.budget_limit_usd
+        && def.budget_limit_usd != limit
+    {
+        def.budget_limit_usd = limit;
+        budget_changed = true;
+    }
+    if let Some(interval) = req.budget_reset_interval
+        && def.budget_reset_interval != interval
+    {
+        def.budget_reset_interval = interval;
+        budget_changed = true;
+    }
     validate(&state, &def)?;
 
     let db = state.db.clone();
@@ -209,7 +330,33 @@ pub(crate) async fn update_backend(
         return Err(AppError::NotFound);
     }
     reload(&state).await?;
-    Ok(Json(def.view()))
+    if auth_changed {
+        state.runtime.cancel_login(&name);
+        state.runtime.clear_backend_state(&name);
+        if let Some(resolved) = state.routing().resolved_backend(&name).cloned()
+            && resolved.api_key.as_deref().is_some_and(|k| !k.is_empty())
+            && resolved
+                .provider_type
+                .driver()
+                .descriptor()
+                .supports_budget_poll
+        {
+            let state_for_budget = state.clone();
+            tokio::spawn(async move {
+                let _ = poll_backend_budget(&state_for_budget, &resolved).await;
+            });
+        }
+    }
+    if budget_changed {
+        let db = state.db.clone();
+        let runtime = Arc::clone(&state.runtime);
+        let def_seed = def.clone();
+        blocking(move || {
+            runtime.seed_local_budgets(&db, &[def_seed], time::OffsetDateTime::now_utc())
+        })
+        .await?;
+    }
+    Ok(Json(backend_view(&state, &def)))
 }
 
 pub(crate) async fn delete_backend(
@@ -220,6 +367,7 @@ pub(crate) async fn delete_backend(
     let name_clone = name.clone();
     match blocking(move || catalog::delete_backend(&db, &name_clone)).await? {
         DeleteBackend::Deleted => {
+            state.runtime.cancel_login(&name);
             reload(&state).await?;
             Ok(StatusCode::NO_CONTENT)
         }
@@ -229,6 +377,88 @@ pub(crate) async fn delete_backend(
             models.join(", ")
         ))),
     }
+}
+
+pub(crate) async fn start_backend_login(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<LoginStatusView>, AppError> {
+    let def = state
+        .routing()
+        .backends
+        .iter()
+        .find(|b| b.name == name)
+        .cloned()
+        .ok_or(AppError::NotFound)?;
+
+    let is_vibe_login = def.provider_type == ProviderType::Mistral
+        && matches!(
+            def.provider_config,
+            ProviderConfig::Mistral(ref cfg) if cfg.auth_mode == MistralAuthMode::VibeLogin
+        );
+    if !is_vibe_login {
+        return Err(AppError::BadRequest(format!(
+            "backend {name:?} does not use mistral vibe_login auth mode"
+        )));
+    }
+
+    let view = mistral_login::start_login(&state, &def).await?;
+    Ok(Json(view))
+}
+
+pub(crate) async fn get_backend_login_status(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<LoginStatusView>, AppError> {
+    if !state.routing().backends.iter().any(|b| b.name == name) {
+        return Err(AppError::NotFound);
+    }
+    Ok(Json(state.runtime.login_status(&name)))
+}
+
+pub(crate) async fn cancel_backend_login(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<LoginStatusView>, AppError> {
+    if !state.routing().backends.iter().any(|b| b.name == name) {
+        return Err(AppError::NotFound);
+    }
+    Ok(Json(state.runtime.cancel_login(&name)))
+}
+
+pub(crate) async fn refresh_backend_budget(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<BudgetSnapshot>, AppError> {
+    let backend = state
+        .routing()
+        .resolved_backend(&name)
+        .cloned()
+        .ok_or(AppError::NotFound)?;
+
+    if !backend
+        .provider_type
+        .driver()
+        .descriptor()
+        .supports_budget_poll
+    {
+        return Err(AppError::BadRequest(format!(
+            "provider {} does not support budget polling",
+            backend.provider_type
+        )));
+    }
+    if backend.api_key.as_deref().is_none_or(str::is_empty) {
+        return Err(AppError::BadRequest(format!(
+            "backend {name:?} has no API key configured"
+        )));
+    }
+
+    let snapshot = poll_backend_budget(&state, &backend).await.ok_or_else(|| {
+        AppError::BadRequest(format!(
+            "budget polling is unavailable for backend {name:?}"
+        ))
+    })?;
+    Ok(Json(snapshot))
 }
 
 /// Structural validation plus an eager check that a referenced environment

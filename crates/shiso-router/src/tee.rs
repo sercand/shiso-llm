@@ -14,8 +14,9 @@ use serde_json::Value;
 
 use crate::active::ActiveGuard;
 use crate::balancer::{BilledUsage, Pricing};
-use crate::limits::RequestUsage;
+use crate::limits::{RequestUsage, ResetInterval};
 use crate::logging::{LogRow, LogSink};
+use crate::providers::ProviderRuntime;
 use crate::sched::SlotGuard;
 use crate::tokens::KeyRecord;
 use crate::trace::Tracer;
@@ -105,6 +106,9 @@ pub(crate) struct LogContext {
     /// so the active panel empties on completion, error and client
     /// disconnect alike with no explicit removal call.
     pub active: Option<ActiveGuard>,
+    /// When the backend has a local USD budget configured, records completed
+    /// request cost into the runtime's local budget tracker on finalize.
+    pub local_budget: Option<(Arc<ProviderRuntime>, ResetInterval)>,
 }
 
 /// Normalized usage extracted from a response. `prompt_tokens` always
@@ -126,6 +130,8 @@ pub(crate) struct Usage {
     pub image_count: Option<i64>,
     pub finish_reason: Option<String>,
     pub error: Option<String>,
+    /// Captured `/v1/responses` response ID (from JSON body or SSE events).
+    pub response_id: Option<String>,
 }
 
 const MAX_SSE_LINE: usize = 64 * 1024;
@@ -150,6 +156,7 @@ const PRE_FILTER: &[&str] = &[
     "stop_reason",
     "message_start",
     "message_delta",
+    "response.created",
     "response.completed",
     "response.incomplete",
     "response.failed",
@@ -195,6 +202,7 @@ struct Extracted {
     image_output_tokens: Option<i64>,
     finish_reason: Option<String>,
     body_error: Option<String>,
+    response_id: Option<String>,
 }
 
 pub(crate) struct UsageAccumulator {
@@ -320,6 +328,11 @@ impl UsageAccumulator {
     #[must_use]
     pub(crate) fn saw_token(&self) -> bool {
         self.saw_token
+    }
+
+    /// Takes the captured `/v1/responses` response ID if one has been observed.
+    pub(crate) fn take_response_id(&mut self) -> Option<String> {
+        self.ext.response_id.take()
     }
 
     pub(crate) fn push(&mut self, chunk: &[u8]) {
@@ -472,6 +485,7 @@ impl UsageAccumulator {
             image_count: self.images.map(|images| images.count()),
             finish_reason: ext.finish_reason,
             error: ext.body_error,
+            response_id: ext.response_id,
         }
     }
 }
@@ -680,15 +694,29 @@ fn apply_event(dialect: Dialect, ext: &mut Extracted, v: &Value) {
         Dialect::OpenAiResponses => {
             // Streaming events wrap the response object; the non-streaming
             // body IS the response object.
-            let resp = if v["response"].is_object() {
-                &v["response"]
-            } else {
-                v
-            };
-            if let Some(status) = resp["status"].as_str() {
-                ext.finish_reason = Some(status.to_string());
+            let is_envelope = v["response"].is_object();
+            let resp = if is_envelope { &v["response"] } else { v };
+            if ext.response_id.is_none()
+                && (!is_envelope
+                    || matches!(
+                        v["type"].as_str(),
+                        Some("response.created" | "response.completed")
+                    ))
+                && let Some(id) = resp["id"].as_str().filter(|s| !s.is_empty())
+            {
+                ext.response_id = Some(id.to_string());
             }
-            apply_openai_usage(ext, &resp["usage"]);
+            let is_prologue_event = is_envelope
+                && matches!(
+                    v["type"].as_str(),
+                    Some("response.created" | "response.in_progress")
+                );
+            if !is_prologue_event {
+                if let Some(status) = resp["status"].as_str() {
+                    ext.finish_reason = Some(status.to_string());
+                }
+                apply_openai_usage(ext, &resp["usage"]);
+            }
         }
         // Embeddings report only `prompt_tokens`/`total_tokens` and have no
         // notion of a finish reason.
@@ -789,6 +817,20 @@ struct TeeState {
     ctx: LogContext,
     sink: LogSink,
     first_byte_ms: Option<i64>,
+    on_response_id: Option<Box<dyn FnOnce(String) + Send>>,
+}
+
+/// Parameters for constructing a [`TeeStream`].
+pub(crate) struct TeeDesc<S> {
+    pub inner: S,
+    pub acc: UsageAccumulator,
+    pub ctx: LogContext,
+    pub sink: LogSink,
+    pub expected_len: Option<u64>,
+    /// Optional one-shot callback invoked with the captured `response.id` on
+    /// successful `/v1/responses` requests (from SSE `response.created` /
+    /// `response.completed` frames or the non-streaming JSON body).
+    pub on_response_id: Option<Box<dyn FnOnce(String) + Send>>,
 }
 
 /// Wraps the upstream byte stream: bytes pass through unchanged; the log
@@ -805,22 +847,17 @@ pub(crate) struct TeeStream<S> {
 }
 
 impl<S> TeeStream<S> {
-    pub(crate) fn new(
-        inner: S,
-        acc: UsageAccumulator,
-        ctx: LogContext,
-        sink: LogSink,
-        expected_len: Option<u64>,
-    ) -> Self {
+    pub(crate) fn new(desc: TeeDesc<S>) -> Self {
         TeeStream {
-            inner,
+            inner: desc.inner,
             state: Some(TeeState {
-                acc,
-                ctx,
-                sink,
+                acc: desc.acc,
+                ctx: desc.ctx,
+                sink: desc.sink,
                 first_byte_ms: None,
+                on_response_id: desc.on_response_id,
             }),
-            expected_len,
+            expected_len: desc.expected_len,
             forwarded: 0,
         }
     }
@@ -831,6 +868,7 @@ impl<S> TeeStream<S> {
             mut ctx,
             sink,
             first_byte_ms,
+            mut on_response_id,
         }) = self.state.take()
         else {
             return;
@@ -838,6 +876,12 @@ impl<S> TeeStream<S> {
         let forwarded = self.forwarded;
         let status_2xx = ctx.row.status.is_some_and(|s| (200..300).contains(&s));
         let usage = acc.finish(status_2xx);
+        if status_2xx
+            && let Some(id) = usage.response_id
+            && let Some(cb) = on_response_id.take()
+        {
+            cb(id);
+        }
 
         ctx.row.duration_ms = Some(ctx.started.elapsed().as_millis() as i64);
         if ctx.row.ttfb_ms.is_none() {
@@ -912,6 +956,14 @@ impl<S> TeeStream<S> {
             slot.observe_completion(ctx.row.completion_tokens);
         }
 
+        if let Some(cost) = ctx.row.cost
+            && cost > 0.0
+            && let Some((runtime, interval)) = &ctx.local_budget
+            && let Some(backend) = &ctx.row.backend
+        {
+            runtime.record_spend(backend, cost, *interval, time::OffsetDateTime::now_utc());
+        }
+
         sink.accrue(
             &ctx.key,
             ctx.parent.as_deref(),
@@ -942,6 +994,18 @@ where
                         state.first_byte_ms = Some(state.ctx.started.elapsed().as_millis() as i64);
                     }
                     state.acc.push(&chunk);
+                    if let Some(id) = state.acc.take_response_id()
+                        && let Some(cb) = state.on_response_id.take()
+                    {
+                        let status_2xx = state
+                            .ctx
+                            .row
+                            .status
+                            .is_some_and(|s| (200..300).contains(&s));
+                        if status_2xx {
+                            cb(id);
+                        }
+                    }
                     if state.ctx.row.ttfb_ms.is_none() && state.acc.saw_token() {
                         state.ctx.row.ttfb_ms =
                             Some(state.ctx.started.elapsed().as_millis() as i64);

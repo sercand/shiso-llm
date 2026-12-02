@@ -51,8 +51,12 @@ pub fn synthetic_key_name(token_id: &str) -> Option<&'static str> {
 /// version 13 replaced that flag with `model_targets.image_api`
 /// (`none`/`openai`/`fal`) and added `model_targets.edit_url` for fal;
 /// version 14 added `models.upstream_timeout_ms`, the bound on waiting for a
-/// streaming target's response head.
-const SCHEMA_VERSION: i64 = 14;
+/// streaming target's response head; version 15 added typed provider columns
+/// (`backends.provider_type`, `backends.provider_config`) and per-target
+/// failover priority (`model_targets.priority`); version 16 added optional
+/// local per-backend USD credit limits (`backends.budget_limit_usd`,
+/// `backends.budget_reset_interval`).
+const SCHEMA_VERSION: i64 = 16;
 
 /// A client API key as stored — everything except the secret, which exists
 /// only as a SHA-256 hash. Records are immutable snapshots: admin updates
@@ -483,7 +487,11 @@ fn migrate(conn: &Connection) -> Result<()> {
             exclusive_group_id TEXT,
             max_concurrency    INTEGER,
             max_tokens_cap     INTEGER,
-            tok_s_estimate     REAL
+            tok_s_estimate     REAL,
+            provider_type         TEXT NOT NULL DEFAULT 'generic',
+            provider_config       TEXT NOT NULL DEFAULT '{}',
+            budget_limit_usd      REAL,
+            budget_reset_interval TEXT NOT NULL DEFAULT 'monthly'
         );
         CREATE TABLE IF NOT EXISTS models (
             name                    TEXT PRIMARY KEY,
@@ -508,7 +516,8 @@ fn migrate(conn: &Connection) -> Result<()> {
             pricing                   TEXT,
             fallback_only             INTEGER NOT NULL DEFAULT 0,
             image_api                 TEXT NOT NULL DEFAULT 'none',
-            edit_url                  TEXT
+            edit_url                  TEXT,
+            priority                  INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_targets_model   ON model_targets(model, position);
         CREATE INDEX IF NOT EXISTS idx_targets_backend ON model_targets(backend);",
@@ -548,6 +557,22 @@ fn migrate(conn: &Connection) -> Result<()> {
         (
             "anthropic_base_url",
             "ALTER TABLE backends ADD COLUMN anthropic_base_url TEXT",
+        ),
+        (
+            "provider_type",
+            "ALTER TABLE backends ADD COLUMN provider_type TEXT NOT NULL DEFAULT 'generic'",
+        ),
+        (
+            "provider_config",
+            "ALTER TABLE backends ADD COLUMN provider_config TEXT NOT NULL DEFAULT '{}'",
+        ),
+        (
+            "budget_limit_usd",
+            "ALTER TABLE backends ADD COLUMN budget_limit_usd REAL",
+        ),
+        (
+            "budget_reset_interval",
+            "ALTER TABLE backends ADD COLUMN budget_reset_interval TEXT NOT NULL DEFAULT 'monthly'",
         ),
     ] {
         if !existing.contains(col) {
@@ -602,6 +627,10 @@ fn migrate(conn: &Connection) -> Result<()> {
         (
             "edit_url",
             "ALTER TABLE model_targets ADD COLUMN edit_url TEXT",
+        ),
+        (
+            "priority",
+            "ALTER TABLE model_targets ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
         ),
     ] {
         if !target_cols.contains(col) {
@@ -1553,5 +1582,95 @@ mod tests {
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(timeout, None);
+    }
+
+    #[test]
+    fn migrates_legacy_backends_and_targets_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        {
+            let db = Db::open(&path).unwrap();
+            db.with_write(|conn| {
+                conn.execute(
+                    "INSERT INTO backends (name, kinds, base_url, inject_usage, scheduling_class)
+                     VALUES ('legacy-b', '[\"openai\"]', 'https://api.example.com', 1, 'unrestricted')",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO models (name, private, on_shed_without_fallback)
+                     VALUES ('legacy-m', 0, 'wait')",
+                    [],
+                )?;
+                conn.execute(
+                    "INSERT INTO model_targets (model, position, backend, weight, fallback_only, image_api)
+                     VALUES ('legacy-m', 0, 'legacy-b', 1, 0, 'none')",
+                    [],
+                )?;
+                conn.execute("ALTER TABLE backends DROP COLUMN provider_type", [])?;
+                conn.execute("ALTER TABLE backends DROP COLUMN provider_config", [])?;
+                conn.execute("ALTER TABLE model_targets DROP COLUMN priority", [])?;
+                conn.pragma_update(None, "user_version", 14i64)?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let version: i64 = db
+            .with_read(|conn| Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let catalog = crate::catalog::load_all(&db).unwrap();
+        assert_eq!(catalog.backends.len(), 1);
+        assert_eq!(
+            catalog.backends[0].provider_type,
+            crate::providers::ProviderType::Generic
+        );
+        assert_eq!(
+            catalog.backends[0].provider_config,
+            crate::providers::ProviderConfig::Generic
+        );
+        assert_eq!(catalog.models.len(), 1);
+        assert_eq!(catalog.models[0].targets.len(), 1);
+        assert_eq!(catalog.models[0].targets[0].priority, 0);
+    }
+
+    #[test]
+    fn v16_adds_local_budget_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v15.db");
+        {
+            let db = Db::open(&path).unwrap();
+            db.with_write(|conn| {
+                conn.execute(
+                    "INSERT INTO backends (name, kinds, base_url, inject_usage, scheduling_class)
+                     VALUES ('legacy-b', '[\"anthropic\"]', 'https://api.anthropic.com', 1, 'unrestricted')",
+                    [],
+                )?;
+                let cols = table_columns(conn, "backends")?;
+                if cols.contains("budget_limit_usd") {
+                    conn.execute("ALTER TABLE backends DROP COLUMN budget_limit_usd", [])?;
+                }
+                if cols.contains("budget_reset_interval") {
+                    conn.execute("ALTER TABLE backends DROP COLUMN budget_reset_interval", [])?;
+                }
+                conn.pragma_update(None, "user_version", 15i64)?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let version: i64 = db
+            .with_read(|conn| Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(version, 16);
+
+        let catalog = crate::catalog::load_all(&db).unwrap();
+        assert_eq!(catalog.backends.len(), 1);
+        assert_eq!(catalog.backends[0].budget_limit_usd, None);
+        assert_eq!(
+            catalog.backends[0].budget_reset_interval,
+            ResetInterval::Monthly
+        );
     }
 }

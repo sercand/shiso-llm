@@ -1,4 +1,6 @@
+use std::collections::VecDeque;
 use std::ops::Range;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,8 +10,10 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::Response;
 use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use url::Url;
+use uuid::Uuid;
 
 use crate::active::ActiveGuard;
 use crate::balancer::{Backend, BilledUsage, RouteQos, Target};
@@ -19,11 +23,157 @@ use crate::error::AppError;
 use crate::fal::{self, FalOp};
 use crate::logging::{LogRow, LogSink};
 use crate::multipart;
+use crate::providers::{
+    AuthContext, FailureClass, ProviderConfig, ProviderDriver, poll_backend_budget, session_uuid,
+};
 use crate::sched::SlotGuard;
 use crate::state::AppState;
-use crate::tee::{Dialect, LogContext, TeeStream, UsageAccumulator};
+use crate::tee::{Dialect, LogContext, TeeDesc, TeeStream, UsageAccumulator};
 use crate::tokens::KeyRecord;
 use crate::trace::Tracer;
+
+/// Maximum number of bytes read from a non-2xx upstream response body to pass
+/// to [`ProviderDriver::classify_error`]. Remaining bytes are chained back
+/// into the relayed response stream untouched if the response is returned to
+/// the client.
+const ERROR_BODY_CAP: usize = 64 * 1024;
+
+/// Session affinity hints extracted from inbound request headers and JSON body.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct SessionHint {
+    /// Client-supplied session key (first non-empty header or body field).
+    pub session_key: Option<String>,
+    /// Previous response ID on `/v1/responses` endpoints, used to look up the
+    /// pinned backend in `ProviderRuntime`.
+    pub previous_response_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ConversationField {
+    Id(String),
+    Obj {
+        #[serde(default)]
+        id: Option<String>,
+    },
+    Other(serde::de::IgnoredAny),
+}
+
+impl ConversationField {
+    fn into_id(self) -> Option<String> {
+        match self {
+            Self::Id(s) => Some(s),
+            Self::Obj { id } => id,
+            Self::Other(_) => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct SessionMetadataProbe {
+    #[serde(default)]
+    user_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SessionMetadataField {
+    Obj(SessionMetadataProbe),
+    Other(serde::de::IgnoredAny),
+}
+
+impl SessionMetadataField {
+    fn into_user_id(self) -> Option<String> {
+        match self {
+            Self::Obj(m) => m.user_id,
+            Self::Other(_) => None,
+        }
+    }
+}
+
+/// Lightweight probe for session affinity fields so large prompts or base64
+/// image arrays are skipped by serde without materializing a JSON DOM.
+#[derive(Deserialize, Default)]
+struct SessionBodyProbe {
+    #[serde(default)]
+    prompt_cache_key: Option<String>,
+    #[serde(default)]
+    conversation: Option<ConversationField>,
+    #[serde(default)]
+    previous_response_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    metadata: Option<SessionMetadataField>,
+}
+
+/// Extracts session affinity hints from inbound HTTP headers and optional
+/// raw JSON request body, following the precedence order:
+/// 1. HTTP headers: `x-session-id`, then `session_id`
+/// 2. `/v1/responses` & `/v1/responses/input_tokens`: `prompt_cache_key`,
+///    `conversation`, and `previous_response_id`
+/// 3. `/v1/messages` & `/v1/messages/count_tokens`: `metadata.user_id`
+/// 4. `/v1/chat/completions`: `prompt_cache_key`, `session_id`
+///
+/// On non-`/v1/responses` endpoints, body parsing is skipped completely when
+/// HTTP headers already provide `session_key`.
+pub(crate) fn extract_session_hint(
+    headers: &HeaderMap,
+    path: &str,
+    json_body: Option<&[u8]>,
+) -> SessionHint {
+    let header_str = |name: &str| -> Option<String> {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let clean_str = |s: Option<String>| -> Option<String> {
+        s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    };
+
+    let mut session_key = header_str("x-session-id").or_else(|| header_str("session_id"));
+    let mut previous_response_id = None;
+
+    let is_responses = matches!(path, "/v1/responses" | "/v1/responses/input_tokens");
+    let wants_body = is_responses
+        || (session_key.is_none()
+            && matches!(
+                path,
+                "/v1/messages" | "/v1/messages/count_tokens" | "/v1/chat/completions"
+            ));
+
+    if wants_body
+        && let Some(raw) = json_body
+        && let Ok(body) = serde_json::from_slice::<SessionBodyProbe>(raw)
+    {
+        match path {
+            "/v1/responses" | "/v1/responses/input_tokens" => {
+                if session_key.is_none() {
+                    session_key = clean_str(body.prompt_cache_key).or_else(|| {
+                        clean_str(body.conversation.and_then(ConversationField::into_id))
+                    });
+                }
+                previous_response_id = clean_str(body.previous_response_id);
+            }
+            "/v1/messages" | "/v1/messages/count_tokens" if session_key.is_none() => {
+                session_key = clean_str(body.metadata.and_then(SessionMetadataField::into_user_id));
+            }
+            "/v1/chat/completions" if session_key.is_none() => {
+                session_key =
+                    clean_str(body.prompt_cache_key).or_else(|| clean_str(body.session_id));
+            }
+            _ => {}
+        }
+    }
+
+    SessionHint {
+        session_key,
+        previous_response_id,
+    }
+}
 
 /// Minimal probe: routing needs `model` (and `stream` for usage injection),
 /// and the scheduler needs whatever generated-token limit the client asked
@@ -278,26 +428,68 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
     // speaks it are eligible (a route may mix kinds to serve the same
     // model name on both APIs).
     let kind = required_kind(&path);
-    let candidates = match &dispatch {
-        Some(d) => route.targets_on(&d.pin_backend, kind),
-        None => route.candidates(kind),
+
+    // Extract session affinity hints from headers and (when needed) a
+    // lightweight streaming probe of the JSON body, then resolve any pinned
+    // backend in ProviderRuntime.
+    let session_hint = extract_session_hint(
+        &headers,
+        &path,
+        form_model.is_none().then_some(body.as_ref()),
+    );
+    let now_inst = Instant::now();
+    let mut session_key = session_hint.session_key;
+    let mut pinned_backend = session_key
+        .as_deref()
+        .and_then(|k| state.runtime.lookup_session(model, k, now_inst));
+    if pinned_backend.is_none()
+        && let Some(prev_id) = session_hint.previous_response_id.as_deref()
+        && let Some((resp_backend, resp_session)) = state.runtime.lookup_response(prev_id, now_inst)
+    {
+        pinned_backend = Some(resp_backend);
+        if session_key.is_none() {
+            session_key = resp_session;
+        }
+    }
+    let resolved_uuid = session_uuid(session_key.as_deref());
+
+    let (primary_candidates, fallback_candidates, skipped) = match &dispatch {
+        Some(d) => (
+            route.targets_on(&d.pin_backend, kind),
+            Vec::new(),
+            Vec::new(),
+        ),
+        None => {
+            let primary = route.candidates_prioritized(kind, pinned_backend.as_deref(), |b| {
+                state.runtime.eligibility(b, now_inst)
+            });
+            let fallback = route
+                .fallback_candidates_prioritized(kind, |b| state.runtime.eligibility(b, now_inst));
+            let mut skipped = primary.skipped;
+            skipped.extend(fallback.skipped);
+            (primary.attempts, fallback.attempts, skipped)
+        }
     };
-    // A route can be fallback-only for *this endpoint* even though
-    // validation guarantees it is not fallback-only overall (its normal
-    // target may speak the other wire format). Serving from the fallback
-    // beats a 404.
-    let fallbacks = match &dispatch {
-        Some(_) => Vec::new(),
-        None => route.fallback_candidates(kind),
-    };
-    if candidates.is_empty() && fallbacks.is_empty() {
-        let err = AppError::NoBackendForEndpoint(match &dispatch {
-            Some(d) => format!(
-                "model {:?} has no target on backend {:?} serving {path}",
-                probe.model, d.pin_backend
-            ),
-            None => format!("model {:?} has no backend serving {path}", probe.model),
-        });
+    if primary_candidates.is_empty() && fallback_candidates.is_empty() {
+        let err = if !skipped.is_empty() {
+            let reasons: Vec<String> = skipped
+                .iter()
+                .map(|(name, reason)| format!("{name} ({reason})"))
+                .collect();
+            AppError::ServiceUnavailable(format!(
+                "no eligible backend for model {:?}: {}",
+                probe.model,
+                reasons.join(", ")
+            ))
+        } else {
+            AppError::NoBackendForEndpoint(match &dispatch {
+                Some(d) => format!(
+                    "model {:?} has no target on backend {:?} serving {path}",
+                    probe.model, d.pin_backend
+                ),
+                None => format!("model {:?} has no backend serving {path}", probe.model),
+            })
+        };
         return Err(reject(&state, row, started, err, tracer.as_deref()));
     }
 
@@ -309,11 +501,16 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
     // The slot rides along with the held response: relaying its body still
     // reads from the upstream connection, so the backend is not free until
     // that is done.
-    let mut last_5xx: Option<(reqwest::Response, usize, SlotGuard)> = None;
+    let mut last_failed: Option<(UpstreamResponse, usize, SlotGuard)> = None;
     let mut last_err: Option<String> = None;
     let mut attempt_notes: Vec<String> = Vec::new();
+    for (name, reason) in &skipped {
+        attempt_notes.push(format!("{name}: skipped ({reason})"));
+    }
 
-    // Admission control, before anything is enqueued. The console's pinned
+    // Admission control, evaluated per-candidate when a grouped target is
+    // reached so a session-pinned remote target at index 0 is attempted
+    // before checking a grouped target's queue. The console's pinned
     // dispatch deliberately opts out: a setup test waits however long it
     // has to rather than quietly reporting the fallback's behavior.
     let deadline = dispatch
@@ -321,17 +518,67 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
         .then(|| deadline_ms(&headers, &route.qos))
         .flatten();
 
-    let mut attempts: Vec<usize> = Vec::new();
+    // A route can be fallback-only for *this endpoint* (e.g. normal targets
+    // speak the other wire format, or all primary targets were excluded).
+    // Serving from the fallback beats a 404/503.
+    let (mut queue, mut pending_fallbacks): (VecDeque<usize>, Option<Vec<usize>>) =
+        if primary_candidates.is_empty() {
+            (fallback_candidates.into(), None)
+        } else {
+            let pending = (!fallback_candidates.is_empty()).then_some(fallback_candidates);
+            (primary_candidates.into(), pending)
+        };
     let mut shed: Vec<usize> = Vec::new();
     // Once a device has told us it is too busy, its other members will say
     // the same thing — they contend for the same lease, so shedding from
     // moe-local to dense-local would be pointless.
     let mut shed_groups: Vec<String> = Vec::new();
-    for idx in candidates {
-        let backend = &route.targets[idx].backend;
-        if let (Some(deadline), Some(group)) = (deadline, backend.lease_group()) {
+    let mut attempted_any = false;
+    let mut replaying_shed = false;
+
+    // Failover is safe: nothing is sent to the client until an upstream
+    // responds, and the status line arrives before any body bytes. Once a
+    // response head has been relayed the stream is committed — a mid-stream
+    // upstream failure terminates the client stream (and is logged), it
+    // can never retry.
+    loop {
+        let Some(idx) = queue.pop_front() else {
+            if !attempted_any && !shed.is_empty() && !replaying_shed {
+                match route.qos.on_shed_without_fallback {
+                    // Silently dropping the deadline would make it a lie, so the
+                    // operator chose which way to break the promise.
+                    OnShedWithoutFallback::Wait => {
+                        attempt_notes.push("no fallback target; waiting past the deadline".into());
+                        replaying_shed = true;
+                        queue.extend(std::mem::take(&mut shed));
+                        continue;
+                    }
+                    OnShedWithoutFallback::Error => {
+                        let err = AppError::DeadlineExceeded(format!(
+                            "model {:?} would exceed its {}ms wait deadline and has no fallback target",
+                            probe.model,
+                            deadline.unwrap_or(0)
+                        ));
+                        if !attempt_notes.is_empty() {
+                            row.error = Some(attempt_notes.join("; "));
+                        }
+                        return Err(reject(&state, row, started, err, tracer.as_deref()));
+                    }
+                }
+            }
+            break;
+        };
+
+        let target = &route.targets[idx];
+        let backend = &target.backend;
+
+        if !replaying_shed && let (Some(deadline), Some(group)) = (deadline, backend.lease_group())
+        {
             if shed_groups.iter().any(|g| g == group) {
                 shed.push(idx);
+                if let Some(fb) = pending_fallbacks.take() {
+                    queue.extend(fb);
+                }
                 continue;
             }
             let est = state.scheduler.est_drain_ms(backend, requested_tokens);
@@ -356,48 +603,14 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
                 ));
                 shed_groups.push(group.to_string());
                 shed.push(idx);
+                if let Some(fb) = pending_fallbacks.take() {
+                    queue.extend(fb);
+                }
                 continue;
             }
         }
-        attempts.push(idx);
-    }
 
-    if !shed.is_empty() {
-        // Reachable only from here: a fallback is what a shed sheds *to*.
-        // Appending rather than replacing keeps ordinary failover working
-        // when some candidate did pass admission.
-        attempts.extend(fallbacks);
-    }
-    if attempts.is_empty() {
-        match route.qos.on_shed_without_fallback {
-            // Silently dropping the deadline would make it a lie, so the
-            // operator chose which way to break the promise.
-            OnShedWithoutFallback::Wait => {
-                attempt_notes.push("no fallback target; waiting past the deadline".into());
-                attempts = shed;
-            }
-            OnShedWithoutFallback::Error => {
-                let err = AppError::DeadlineExceeded(format!(
-                    "model {:?} would exceed its {}ms wait deadline and has no fallback target",
-                    probe.model,
-                    deadline.unwrap_or(0)
-                ));
-                if !attempt_notes.is_empty() {
-                    row.error = Some(attempt_notes.join("; "));
-                }
-                return Err(reject(&state, row, started, err, tracer.as_deref()));
-            }
-        }
-    }
-
-    // Failover is safe: nothing is sent to the client until an upstream
-    // responds, and the status line arrives before any body bytes. Once a
-    // response head has been relayed the stream is committed — a mid-stream
-    // upstream failure terminates the client stream (and is logged), it
-    // can never retry.
-    for idx in attempts {
-        let target = &route.targets[idx];
-        let backend = &target.backend;
+        attempted_any = true;
         // Re-recorded per attempt: after a failover the panel must name the
         // backend now being waited on, not the one that failed.
         active.set_attempt(&backend.name);
@@ -419,6 +632,8 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
         // response must be converted back, and how.
         let mut fal_b64: Option<bool> = None;
         let mut fal_url: Option<Url> = None;
+        let driver = backend.provider_type.driver();
+        let needs_decoration = driver.needs_body_decoration(&backend.provider_config, &path);
         let (upstream_path, out_body) = if target.image_api == ImageApi::Fal
             && matches!(
                 path.as_str(),
@@ -462,6 +677,11 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
                 force_flex,
                 dialect,
                 form_model: form_model.clone(),
+                decorate: needs_decoration.then_some((
+                    driver,
+                    &backend.provider_config,
+                    resolved_uuid,
+                )),
             };
             let b = match prepare_body(&body, &edits) {
                 Ok(b) => b,
@@ -477,9 +697,17 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
                 Err(e) => return Err(reject(&state, row, started, e, tracer.as_deref())),
             },
         };
-        let mut out_headers = upstream_headers(&headers, backend, kind, force_flex);
+        let mut out_headers = upstream_headers(
+            &headers,
+            backend,
+            kind,
+            force_flex,
+            session_key.as_deref(),
+            resolved_uuid,
+        );
         if fal_b64.is_some() {
-            // fal authenticates with `Key <secret>`, not a bearer token.
+            // fal authenticates with `Key <secret>`, not a bearer token; keep
+            // this override for legacy `generic` backends with `image_api = fal`.
             out_headers.remove(header::AUTHORIZATION);
             if let Some(key) = &backend.api_key {
                 let mut value = HeaderValue::try_from(format!("Key {key}")).expect("valid key");
@@ -538,59 +766,82 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
         }
 
         match result {
-            Ok(resp) if resp.status().is_server_error() => {
-                tracing::warn!(
+            Ok(resp) if resp.status().is_success() => {
+                tracing::debug!(
                     backend = %backend.name,
                     model = %probe.model,
                     status = %resp.status(),
-                    "upstream returned 5xx, failing over"
+                    "proxied"
                 );
-                if let Some(t) = &tracer {
-                    t.event(
-                        "failing over",
-                        &format!("{} returned {}", backend.name, resp.status()),
-                    );
+                state.runtime.record_success(&backend.name);
+                if !target.fallback_only
+                    && let Some(ref sk) = session_key
+                {
+                    state
+                        .runtime
+                        .pin_session(model, sk, &backend.name, Instant::now());
                 }
-                attempt_notes.push(format!("{}: HTTP {}", backend.name, resp.status().as_u16()));
-                last_5xx = Some((resp, idx, slot));
-            }
-            // Any non-5xx response (including 4xx) is relayed immediately:
-            // client errors are deterministic and not worth retrying.
-            Ok(resp) => {
-                tracing::debug!(backend = %backend.name, model = %probe.model, status = %resp.status(), "proxied");
+
                 // fal's success body is rewritten to the OpenAI image shape
                 // before the tee sees it, so image counting and billing read
-                // what the client receives. Errors pass through untouched.
+                // what the client receives.
                 let resp = match fal_b64 {
-                    Some(want_b64) if resp.status().is_success() => {
-                        match fal_to_openai_response(resp, want_b64).await {
-                            Ok(r) => r,
-                            Err((e, images)) => {
-                                drop(slot);
-                                // fal produced and charged for these
-                                // pictures; bill them even though the
-                                // client gets an error.
-                                let mut row = row;
-                                row.backend = Some(backend.name.clone());
-                                row.image_count = images;
-                                row.cost = match (&target.pricing, images) {
-                                    (Some(p), Some(n)) if n > 0 => Some(p.cost_usd(&BilledUsage {
-                                        images: n,
-                                        ..Default::default()
-                                    })),
-                                    _ => None,
-                                };
-                                return Err(reject(&state, row, started, e, tracer.as_deref()));
+                    Some(want_b64) => match fal_to_openai_response(resp, want_b64).await {
+                        Ok(r) => r,
+                        Err((e, images)) => {
+                            drop(slot);
+                            // fal produced and charged for these
+                            // pictures; bill them even though the
+                            // client gets an error.
+                            let mut row = row;
+                            row.backend = Some(backend.name.clone());
+                            row.image_count = images;
+                            row.cost = match (&target.pricing, images) {
+                                (Some(p), Some(n)) if n > 0 => Some(p.cost_usd(&BilledUsage {
+                                    images: n,
+                                    ..Default::default()
+                                })),
+                                _ => None,
+                            };
+                            if let Some(cost) = row.cost
+                                && cost > 0.0
+                                && backend.budget_limit_usd.is_some()
+                            {
+                                state.runtime.record_spend(
+                                    &backend.name,
+                                    cost,
+                                    backend.budget_reset_interval,
+                                    time::OffsetDateTime::now_utc(),
+                                );
                             }
+                            return Err(reject(&state, row, started, e, tracer.as_deref()));
                         }
-                    }
-                    _ => resp,
+                    },
+                    None => resp,
                 };
+
+                let on_response_id: Option<Box<dyn FnOnce(String) + Send>> =
+                    if !target.fallback_only && path == "/v1/responses" {
+                        let runtime = Arc::clone(&state.runtime);
+                        let backend_name = backend.name.clone();
+                        let sk = session_key.clone();
+                        Some(Box::new(move |resp_id: String| {
+                            runtime.pin_response(
+                                &resp_id,
+                                &backend_name,
+                                sk.as_deref(),
+                                Instant::now(),
+                            );
+                        }))
+                    } else {
+                        None
+                    };
+
                 return Ok(relay(RelayDesc {
                     state: &state,
                     row,
                     started,
-                    upstream: resp,
+                    upstream: UpstreamResponse::from_reqwest(resp),
                     target,
                     model,
                     attempt_notes,
@@ -599,7 +850,132 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
                     trace: tracer,
                     slot,
                     active,
+                    on_response_id,
                 }));
+            }
+            Ok(resp) => {
+                let (prefix, upstream) = read_error_prefix(resp).await;
+                let status = upstream.status;
+                let class = driver.classify_error(status, &upstream.headers, &prefix);
+                match class {
+                    FailureClass::ClientError => {
+                        tracing::debug!(
+                            backend = %backend.name,
+                            model = %probe.model,
+                            status = %status,
+                            "upstream returned client error, relaying immediately"
+                        );
+                        return Ok(relay(RelayDesc {
+                            state: &state,
+                            row,
+                            started,
+                            upstream,
+                            target,
+                            model,
+                            attempt_notes,
+                            key,
+                            parent,
+                            trace: tracer,
+                            slot,
+                            active,
+                            on_response_id: None,
+                        }));
+                    }
+                    FailureClass::BudgetExhausted => {
+                        tracing::warn!(
+                            backend = %backend.name,
+                            model = %probe.model,
+                            status = %status,
+                            "upstream reported budget exhausted, failing over"
+                        );
+                        state.runtime.record_budget_exhausted(&backend.name);
+                        let poll_state = state.clone();
+                        let poll_backend = Arc::clone(backend);
+                        tokio::spawn(async move {
+                            let _ = poll_backend_budget(&poll_state, &poll_backend).await;
+                        });
+                        if let Some(t) = &tracer {
+                            t.event(
+                                "failing over",
+                                &format!("{} budget exhausted ({})", backend.name, status),
+                            );
+                        }
+                        attempt_notes.push(format!(
+                            "{}: budget exhausted (HTTP {})",
+                            backend.name,
+                            status.as_u16()
+                        ));
+                        last_failed = Some((upstream, idx, slot));
+                    }
+                    FailureClass::RateLimited { retry_after } => {
+                        let cooldown = state.runtime.record_rate_limit(
+                            &backend.name,
+                            retry_after,
+                            Instant::now(),
+                        );
+                        tracing::warn!(
+                            backend = %backend.name,
+                            model = %probe.model,
+                            status = %status,
+                            cooldown_secs = cooldown.as_secs(),
+                            "upstream rate-limited request, failing over"
+                        );
+                        if let Some(t) = &tracer {
+                            t.event(
+                                "failing over",
+                                &format!(
+                                    "{} rate limited ({}, cooldown {}s)",
+                                    backend.name,
+                                    status,
+                                    cooldown.as_secs()
+                                ),
+                            );
+                        }
+                        attempt_notes.push(format!(
+                            "{}: rate limited (HTTP {})",
+                            backend.name,
+                            status.as_u16()
+                        ));
+                        last_failed = Some((upstream, idx, slot));
+                    }
+                    FailureClass::AuthExpired => {
+                        tracing::warn!(
+                            backend = %backend.name,
+                            model = %probe.model,
+                            status = %status,
+                            "upstream rejected credentials, marking auth_expired and failing over"
+                        );
+                        state.runtime.mark_auth_expired(&backend.name);
+                        if let Some(t) = &tracer {
+                            t.event(
+                                "failing over",
+                                &format!("{} auth expired ({})", backend.name, status),
+                            );
+                        }
+                        attempt_notes.push(format!(
+                            "{}: auth expired (HTTP {})",
+                            backend.name,
+                            status.as_u16()
+                        ));
+                        last_failed = Some((upstream, idx, slot));
+                    }
+                    FailureClass::ServerError => {
+                        tracing::warn!(
+                            backend = %backend.name,
+                            model = %probe.model,
+                            status = %status,
+                            "upstream returned 5xx, failing over"
+                        );
+                        if let Some(t) = &tracer {
+                            t.event(
+                                "failing over",
+                                &format!("{} returned {}", backend.name, status),
+                            );
+                        }
+                        attempt_notes.push(format!("{}: HTTP {}", backend.name, status.as_u16()));
+                        last_failed = Some((upstream, idx, slot));
+                    }
+                }
             }
             Err(e) => {
                 tracing::warn!(
@@ -617,15 +993,15 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
         }
     }
 
-    if let Some((resp, idx, slot)) = last_5xx {
-        // The 5xx response that gets relayed already appears in
+    if let Some((upstream, idx, slot)) = last_failed {
+        // The failed response that gets relayed already appears in
         // attempt_notes; relay() records the notes on the log row.
         let target = &route.targets[idx];
         return Ok(relay(RelayDesc {
             state: &state,
             row,
             started,
-            upstream: resp,
+            upstream,
             target,
             model,
             attempt_notes,
@@ -634,6 +1010,7 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
             trace: tracer,
             slot,
             active,
+            on_response_id: None,
         }));
     }
     if !attempt_notes.is_empty() {
@@ -669,11 +1046,98 @@ fn reject(
     err
 }
 
+struct UpstreamResponse {
+    status: StatusCode,
+    headers: HeaderMap,
+    content_length: Option<u64>,
+    body: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+}
+
+impl UpstreamResponse {
+    fn from_reqwest(resp: reqwest::Response) -> Self {
+        let status =
+            StatusCode::from_u16(resp.status().as_u16()).expect("status already validated");
+        let headers = resp.headers().clone();
+        let content_length = resp.content_length();
+        let body = Box::pin(resp.bytes_stream());
+        Self {
+            status,
+            headers,
+            content_length,
+            body,
+        }
+    }
+}
+
+/// Reads up to [`ERROR_BODY_CAP`] bytes from a non-2xx upstream response for
+/// error classification, and reconstructs an [`UpstreamResponse`] that chains
+/// the already-read prefix ahead of any remaining body chunks so relaying to
+/// the client never drops bytes.
+async fn read_error_prefix(resp: reqwest::Response) -> (Vec<u8>, UpstreamResponse) {
+    let status = StatusCode::from_u16(resp.status().as_u16()).expect("status already validated");
+    let headers = resp.headers().clone();
+    let content_length = resp.content_length();
+    let mut stream = resp.bytes_stream();
+    let mut prefix = Vec::new();
+    let mut overflow: Option<Bytes> = None;
+    let mut stream_err: Option<reqwest::Error> = None;
+
+    while prefix.len() < ERROR_BODY_CAP {
+        match stream.next().await {
+            Some(Ok(chunk)) => {
+                let remaining = ERROR_BODY_CAP - prefix.len();
+                if chunk.len() <= remaining {
+                    prefix.extend_from_slice(&chunk);
+                } else {
+                    prefix.extend_from_slice(&chunk[..remaining]);
+                    overflow = Some(chunk.slice(remaining..));
+                    break;
+                }
+            }
+            Some(Err(e)) => {
+                stream_err = Some(e);
+                break;
+            }
+            None => break,
+        }
+    }
+
+    let prefix_bytes = Bytes::from(prefix.clone());
+    let mut head_chunks: Vec<Result<Bytes, reqwest::Error>> = Vec::new();
+    if !prefix_bytes.is_empty() {
+        head_chunks.push(Ok(prefix_bytes));
+    }
+    if let Some(rest) = overflow
+        && !rest.is_empty()
+    {
+        head_chunks.push(Ok(rest));
+    }
+    if let Some(err) = stream_err {
+        head_chunks.push(Err(err));
+    }
+    let body: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
+        if head_chunks.is_empty() {
+            Box::pin(stream)
+        } else {
+            Box::pin(futures_util::stream::iter(head_chunks).chain(stream))
+        };
+
+    (
+        prefix,
+        UpstreamResponse {
+            status,
+            headers,
+            content_length,
+            body,
+        },
+    )
+}
+
 struct RelayDesc<'a> {
     state: &'a AppState,
     row: LogRow,
     started: Instant,
-    upstream: reqwest::Response,
+    upstream: UpstreamResponse,
     target: &'a Target,
     model: &'a str,
     attempt_notes: Vec<String>,
@@ -682,6 +1146,7 @@ struct RelayDesc<'a> {
     trace: Option<Arc<Tracer>>,
     slot: SlotGuard,
     active: ActiveGuard,
+    on_response_id: Option<Box<dyn FnOnce(String) + Send>>,
 }
 
 /// Fills in the target attribution and hands the response to the teeing
@@ -700,6 +1165,7 @@ fn relay(desc: RelayDesc<'_>) -> Response {
         trace,
         slot,
         active,
+        on_response_id,
     } = desc;
     row.backend = Some(target.backend.name.clone());
     row.upstream_model = Some(target.rename.clone().unwrap_or_else(|| model.to_string()));
@@ -707,6 +1173,12 @@ fn relay(desc: RelayDesc<'_>) -> Response {
         row.error = Some(format!("failover: {}", attempt_notes.join("; ")));
     }
     let dialect = Dialect::for_path(&row.path);
+    let local_budget = target.backend.budget_limit_usd.map(|_| {
+        (
+            Arc::clone(&state.runtime),
+            target.backend.budget_reset_interval,
+        )
+    });
     let ctx = LogContext {
         row,
         started,
@@ -720,8 +1192,9 @@ fn relay(desc: RelayDesc<'_>) -> Response {
         // entry rides along for exactly the same reason.
         slot: Some(slot),
         active: Some(active),
+        local_budget,
     };
-    stream_through(upstream, ctx, state.log_sink.clone())
+    stream_through(upstream, ctx, state.log_sink.clone(), on_response_id)
 }
 
 /// The client's service tier as it is worth *recording*. The header itself
@@ -867,6 +1340,8 @@ struct BodyEdits<'a> {
     /// `model` value sits. A form has no usage option to inject and no
     /// generated-token limit to clamp, so only a rename applies to it.
     form_model: Option<Range<usize>>,
+    /// Optional provider-specific body decoration (e.g. Mistral Vibe metadata).
+    decorate: Option<(&'static dyn ProviderDriver, &'a ProviderConfig, Uuid)>,
 }
 
 impl BodyEdits<'_> {
@@ -881,6 +1356,7 @@ impl BodyEdits<'_> {
     fn is_noop(&self) -> bool {
         self.rename.is_none()
             && !self.sets_body_flex()
+            && self.decorate.is_none()
             && (self.form_model.is_some() || (!self.inject_usage && self.clamp_tokens.is_none()))
     }
 }
@@ -931,6 +1407,9 @@ fn prepare_body(body: &Bytes, edits: &BodyEdits<'_>) -> Result<Bytes, AppError> 
     }
     if let Some(cap) = edits.clamp_tokens {
         clamp_token_limit(obj, edits.dialect, cap);
+    }
+    if let Some((driver, provider_config, sess_uuid)) = edits.decorate {
+        driver.decorate_request_body(&mut value, provider_config, Some(sess_uuid));
     }
     Ok(Bytes::from(
         serde_json::to_vec(&value).expect("serializing a Value cannot fail"),
@@ -1180,6 +1659,8 @@ fn upstream_headers(
     backend: &Backend,
     kind: BackendKind,
     force_flex: bool,
+    session_key: Option<&str>,
+    resolved_uuid: Uuid,
 ) -> HeaderMap {
     let mut out = HeaderMap::new();
 
@@ -1193,6 +1674,14 @@ fn upstream_headers(
     }
     if let Some(beta) = inbound.get("anthropic-beta") {
         out.insert(HeaderName::from_static("anthropic-beta"), beta.clone());
+    }
+    if kind == BackendKind::Anthropic
+        && let Some(version) = inbound.get("anthropic-version")
+    {
+        out.insert(
+            HeaderName::from_static("anthropic-version"),
+            version.clone(),
+        );
     }
     // Service tier is a provider-side routing/priority hint the client owns
     // (OpenAI and Anthropic both read it); it carries no credential, so a
@@ -1225,30 +1714,18 @@ fn upstream_headers(
         }
     }
 
-    match kind {
-        BackendKind::Openai => {
-            if let Some(key) = &backend.api_key {
-                let mut value = HeaderValue::try_from(format!("Bearer {key}")).expect("valid key");
-                value.set_sensitive(true);
-                out.insert(header::AUTHORIZATION, value);
-            }
-        }
-        BackendKind::Anthropic => {
-            if let Some(key) = &backend.api_key {
-                let mut value = HeaderValue::try_from(key.as_str()).expect("valid key");
-                value.set_sensitive(true);
-                out.insert(HeaderName::from_static("x-api-key"), value);
-            }
-            let version = inbound
-                .get("anthropic-version")
-                .cloned()
-                .unwrap_or_else(|| {
-                    HeaderValue::try_from(backend.anthropic_version.as_str())
-                        .expect("valid version string")
-                });
-            out.insert(HeaderName::from_static("anthropic-version"), version);
-        }
-    }
+    let auth_ctx = AuthContext {
+        api_key: backend.api_key.as_deref(),
+        anthropic_version: &backend.anthropic_version,
+        provider_config: &backend.provider_config,
+        kind,
+        session_key,
+        resolved_session_uuid: Some(resolved_uuid),
+    };
+    backend
+        .provider_type
+        .driver()
+        .apply_auth(&mut out, &auth_ctx);
 
     out
 }
@@ -1258,13 +1735,17 @@ fn upstream_headers(
 /// they arrive. The stream is teed through a `UsageAccumulator` that
 /// observes (never modifies) the bytes and emits the log row when the
 /// stream completes, errors, or the client disconnects.
-fn stream_through(upstream: reqwest::Response, mut ctx: LogContext, sink: LogSink) -> Response {
-    let status =
-        StatusCode::from_u16(upstream.status().as_u16()).expect("status already validated");
+fn stream_through(
+    upstream: UpstreamResponse,
+    mut ctx: LogContext,
+    sink: LogSink,
+    on_response_id: Option<Box<dyn FnOnce(String) + Send>>,
+) -> Response {
+    let status = upstream.status;
     ctx.row.status = Some(status.as_u16());
 
     let content_type = upstream
-        .headers()
+        .headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
@@ -1284,23 +1765,30 @@ fn stream_through(upstream: reqwest::Response, mut ctx: LogContext, sink: LogSin
     // encoded body cannot be parsed, so usage stays unknown rather than
     // silently wrong.
     let content_encoded = upstream
-        .headers()
+        .headers
         .get(header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| !v.eq_ignore_ascii_case("identity"));
     let acc = UsageAccumulator::new(ctx.dialect, is_sse, content_encoded);
 
     let mut builder = Response::builder().status(status);
-    for (name, value) in upstream.headers() {
+    for (name, value) in &upstream.headers {
         if is_hop_by_hop(name) {
             continue;
         }
         builder = builder.header(name, value);
     }
 
-    let expected_len = upstream.content_length();
+    let expected_len = upstream.content_length;
     let trace = ctx.trace.clone();
-    let stream = TeeStream::new(upstream.bytes_stream(), acc, ctx, sink, expected_len);
+    let stream = TeeStream::new(TeeDesc {
+        inner: upstream.body,
+        acc,
+        ctx,
+        sink,
+        expected_len,
+        on_response_id,
+    });
     let response = builder
         .body(Body::from_stream(stream))
         .expect("response builder with valid upstream parts");
@@ -1327,6 +1815,7 @@ mod tests {
             force_flex: false,
             dialect: Dialect::OpenAiChat,
             form_model: None,
+            decorate: None,
         }
     }
 
@@ -1338,6 +1827,7 @@ mod tests {
             force_flex: false,
             dialect,
             form_model: None,
+            decorate: None,
         }
     }
 
@@ -1589,6 +2079,7 @@ mod tests {
             force_flex: false,
             dialect: Dialect::OpenAiTranscriptions,
             form_model: span,
+            decorate: None,
         }
     }
 
@@ -1656,6 +2147,7 @@ mod tests {
                 force_flex: false,
                 dialect: Dialect::OpenAiChat,
                 form_model: None,
+                decorate: None,
             },
         )
         .unwrap();
@@ -1772,12 +2264,21 @@ mod tests {
         );
     }
 
+    fn test_upstream_headers(
+        inbound: &HeaderMap,
+        b: &Backend,
+        kind: BackendKind,
+        force_flex: bool,
+    ) -> HeaderMap {
+        upstream_headers(inbound, b, kind, force_flex, None, session_uuid(None))
+    }
+
     #[test]
     fn qos_headers_are_not_forwarded_upstream() {
         let mut inbound = HeaderMap::new();
         inbound.insert(QOS_CLASS_HEADER, HeaderValue::from_static("background"));
         inbound.insert(QOS_MAX_WAIT_HEADER, HeaderValue::from_static("1000"));
-        let out = upstream_headers(
+        let out = test_upstream_headers(
             &inbound,
             &backend(vec![BackendKind::Openai]),
             BackendKind::Openai,
@@ -1854,6 +2355,10 @@ mod tests {
             max_concurrency: None,
             max_tokens_cap: None,
             tok_s_estimate: None,
+            provider_type: crate::providers::ProviderType::Generic,
+            provider_config: ProviderConfig::Generic,
+            budget_limit_usd: None,
+            budget_reset_interval: crate::limits::ResetInterval::Monthly,
         }
     }
 
@@ -1880,7 +2385,7 @@ mod tests {
         inbound.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
         inbound.insert(header::HOST, HeaderValue::from_static("router.local"));
 
-        let out = upstream_headers(
+        let out = test_upstream_headers(
             &inbound,
             &backend(vec![BackendKind::Openai]),
             BackendKind::Openai,
@@ -1906,7 +2411,7 @@ mod tests {
             HeaderValue::from_static("3.41.0"),
         );
         inbound.insert("x-not-stainless", HeaderValue::from_static("nope"));
-        let out = upstream_headers(
+        let out = test_upstream_headers(
             &inbound,
             &backend(vec![BackendKind::Openai]),
             BackendKind::Openai,
@@ -1920,7 +2425,7 @@ mod tests {
             "only the x-stainless- prefix passes"
         );
         // No client UA means none is invented.
-        let out = upstream_headers(
+        let out = test_upstream_headers(
             &HeaderMap::new(),
             &backend(vec![BackendKind::Openai]),
             BackendKind::Openai,
@@ -2003,12 +2508,12 @@ mod tests {
         let mut inbound = HeaderMap::new();
         inbound.insert("x-service-tier", HeaderValue::from_static("priority"));
         for kind in [BackendKind::Openai, BackendKind::Anthropic] {
-            let out = upstream_headers(&inbound, &backend(vec![kind]), kind, true);
+            let out = test_upstream_headers(&inbound, &backend(vec![kind]), kind, true);
             assert_eq!(out.get("x-service-tier").unwrap(), "flex");
         }
 
         // A client that said nothing gets the forced header too.
-        let out = upstream_headers(
+        let out = test_upstream_headers(
             &HeaderMap::new(),
             &backend(vec![BackendKind::Openai]),
             BackendKind::Openai,
@@ -2017,7 +2522,7 @@ mod tests {
         assert_eq!(out.get("x-service-tier").unwrap(), "flex");
 
         // Unforced requests keep the old behavior.
-        let out = upstream_headers(
+        let out = test_upstream_headers(
             &inbound,
             &backend(vec![BackendKind::Openai]),
             BackendKind::Openai,
@@ -2031,10 +2536,10 @@ mod tests {
         let mut inbound = HeaderMap::new();
         inbound.insert("x-service-tier", HeaderValue::from_static("priority"));
         for kind in [BackendKind::Openai, BackendKind::Anthropic] {
-            let out = upstream_headers(&inbound, &backend(vec![kind]), kind, false);
+            let out = test_upstream_headers(&inbound, &backend(vec![kind]), kind, false);
             assert_eq!(out.get("x-service-tier").unwrap(), "priority");
         }
-        let out = upstream_headers(
+        let out = test_upstream_headers(
             &HeaderMap::new(),
             &backend(vec![BackendKind::Openai]),
             BackendKind::Openai,
@@ -2046,7 +2551,7 @@ mod tests {
     #[test]
     fn headers_anthropic_injects_key_and_version() {
         let inbound = HeaderMap::new();
-        let out = upstream_headers(
+        let out = test_upstream_headers(
             &inbound,
             &backend(vec![BackendKind::Anthropic]),
             BackendKind::Anthropic,
@@ -2061,10 +2566,10 @@ mod tests {
     fn headers_dual_kind_backend_follow_endpoint_kind() {
         let inbound = HeaderMap::new();
         let b = backend(vec![BackendKind::Openai, BackendKind::Anthropic]);
-        let out = upstream_headers(&inbound, &b, BackendKind::Openai, false);
+        let out = test_upstream_headers(&inbound, &b, BackendKind::Openai, false);
         assert_eq!(out.get(header::AUTHORIZATION).unwrap(), "Bearer sk-secret");
         assert!(out.get("x-api-key").is_none());
-        let out = upstream_headers(&inbound, &b, BackendKind::Anthropic, false);
+        let out = test_upstream_headers(&inbound, &b, BackendKind::Anthropic, false);
         assert_eq!(out.get("x-api-key").unwrap(), "sk-secret");
         assert_eq!(out.get("anthropic-version").unwrap(), "2023-06-01");
         assert!(out.get(header::AUTHORIZATION).is_none());
@@ -2079,7 +2584,7 @@ mod tests {
         );
         let mut b = backend(vec![BackendKind::Openai]);
         b.api_key = None;
-        let out = upstream_headers(&inbound, &b, BackendKind::Openai, false);
+        let out = test_upstream_headers(&inbound, &b, BackendKind::Openai, false);
         assert!(out.get(header::AUTHORIZATION).is_none());
         assert!(out.get("x-api-key").is_none());
     }
@@ -2089,7 +2594,7 @@ mod tests {
         let mut inbound = HeaderMap::new();
         inbound.insert("anthropic-version", HeaderValue::from_static("2024-01-01"));
         inbound.insert("anthropic-beta", HeaderValue::from_static("some-beta"));
-        let out = upstream_headers(
+        let out = test_upstream_headers(
             &inbound,
             &backend(vec![BackendKind::Anthropic]),
             BackendKind::Anthropic,
@@ -2097,5 +2602,66 @@ mod tests {
         );
         assert_eq!(out.get("anthropic-version").unwrap(), "2024-01-01");
         assert_eq!(out.get("anthropic-beta").unwrap(), "some-beta");
+    }
+
+    #[test]
+    fn extract_session_hint_precedence() {
+        // 1. Headers beat body fields; x-session-id beats session_id.
+        let mut h = HeaderMap::new();
+        h.insert("x-session-id", HeaderValue::from_static("hdr-x"));
+        h.insert("session_id", HeaderValue::from_static("hdr-s"));
+        let chat_body = br#"{"prompt_cache_key":"body-pck","session_id":"body-sid"}"#;
+        assert_eq!(
+            extract_session_hint(&h, "/v1/chat/completions", Some(chat_body)),
+            SessionHint {
+                session_key: Some("hdr-x".into()),
+                previous_response_id: None,
+            }
+        );
+
+        let mut h2 = HeaderMap::new();
+        h2.insert("session_id", HeaderValue::from_static("hdr-s"));
+        assert_eq!(
+            extract_session_hint(&h2, "/v1/chat/completions", Some(chat_body)).session_key,
+            Some("hdr-s".into())
+        );
+
+        // 2. Chat body fallback: prompt_cache_key > session_id.
+        let empty = HeaderMap::new();
+        assert_eq!(
+            extract_session_hint(&empty, "/v1/chat/completions", Some(chat_body)).session_key,
+            Some("body-pck".into())
+        );
+        let chat_sid = br#"{"session_id":"body-sid"}"#;
+        assert_eq!(
+            extract_session_hint(&empty, "/v1/chat/completions", Some(chat_sid)).session_key,
+            Some("body-sid".into())
+        );
+
+        // 3. Responses: prompt_cache_key > conversation (string or {id}), plus previous_response_id.
+        let resp_body = br#"{"conversation":"conv-1","previous_response_id":"resp-prev"}"#;
+        assert_eq!(
+            extract_session_hint(&empty, "/v1/responses", Some(resp_body)),
+            SessionHint {
+                session_key: Some("conv-1".into()),
+                previous_response_id: Some("resp-prev".into()),
+            }
+        );
+        let resp_obj_body =
+            br#"{"conversation":{"id":"conv-obj"},"previous_response_id":"resp-prev-2"}"#;
+        assert_eq!(
+            extract_session_hint(&empty, "/v1/responses", Some(resp_obj_body)),
+            SessionHint {
+                session_key: Some("conv-obj".into()),
+                previous_response_id: Some("resp-prev-2".into()),
+            }
+        );
+
+        // 4. Anthropic: metadata.user_id.
+        let anth_body = br#"{"metadata":{"user_id":"user-99"}}"#;
+        assert_eq!(
+            extract_session_hint(&empty, "/v1/messages", Some(anth_body)).session_key,
+            Some("user-99".into())
+        );
     }
 }

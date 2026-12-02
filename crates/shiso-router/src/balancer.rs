@@ -1,10 +1,15 @@
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde::Serialize;
 use url::Url;
 
 use crate::catalog::{ImageApi, OnShedWithoutFallback, SchedulingClass};
 use crate::config::{BackendKind, PricingCfg};
+use crate::limits::ResetInterval;
+use crate::providers::runtime::Eligibility;
+use crate::providers::{ProviderConfig, ProviderType};
 
 /// A backend with all secrets resolved at startup.
 #[derive(Debug)]
@@ -27,6 +32,14 @@ pub struct Backend {
     /// Validation guarantees this is set whenever `class` is `Grouped`.
     pub max_tokens_cap: Option<i64>,
     pub tok_s_estimate: Option<f64>,
+    /// Upstream provider type driving auth, body decoration, and error classification.
+    pub provider_type: ProviderType,
+    /// Typed provider-specific configuration.
+    pub provider_config: ProviderConfig,
+    /// Optional local USD spend limit per reset window.
+    pub budget_limit_usd: Option<f64>,
+    /// Reset interval for the local USD spend limit.
+    pub budget_reset_interval: ResetInterval,
 }
 
 impl Backend {
@@ -137,6 +150,8 @@ pub struct Target {
     pub image_api: ImageApi,
     /// fal only: the edit endpoint (`url` is the generate one).
     pub edit_url: Option<Url>,
+    /// Failover priority tier (lower values are preferred; default `0`).
+    pub priority: u32,
 }
 
 /// The route's deadline policy, compiled from its `ModelDef`.
@@ -150,6 +165,16 @@ pub struct RouteQos {
     /// Bound on waiting for a target's response head, streaming requests
     /// only; `None` = the HTTP client's read timeout is the only bound.
     pub upstream_timeout_ms: Option<i64>,
+}
+
+/// Ordered target selection for one request, plus any hard-excluded backends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidatePlan {
+    /// Target indices to attempt, ordered by priority tier and smooth WRR
+    /// (with an eligible session-pinned backend promoted to index `0`).
+    pub attempts: Vec<usize>,
+    /// Hard-excluded targets recorded as `(backend_name, reason)` pairs.
+    pub skipped: Vec<(String, &'static str)>,
 }
 
 /// All targets for one model route, with smooth weighted round-robin state
@@ -219,6 +244,88 @@ impl ModelRoute {
         )
     }
 
+    /// Selects non-fallback targets supporting `kind`, grouped by ascending
+    /// `priority` tier and ordered by smooth WRR within each tier.
+    ///
+    /// If `pinned_backend` matches an eligible target, that target is promoted
+    /// to index `0`. Hard-excluded targets are recorded in `skipped` and never
+    /// attempted. If no target is immediately eligible, cooling-down targets
+    /// are returned in ascending cooldown-expiry order as a last resort.
+    pub fn candidates_prioritized(
+        &self,
+        kind: BackendKind,
+        pinned_backend: Option<&str>,
+        eligibility: impl Fn(&Backend) -> Eligibility,
+    ) -> CandidatePlan {
+        self.select_prioritized(kind, false, pinned_backend, eligibility)
+    }
+
+    /// Selects `fallback_only` targets supporting `kind`, grouped by ascending
+    /// `priority` tier and ordered by smooth WRR within each tier.
+    ///
+    /// Hard-excluded targets are recorded in `skipped` and never attempted. If
+    /// no fallback target is immediately eligible, cooling-down fallbacks are
+    /// returned in ascending cooldown-expiry order as a last resort.
+    pub fn fallback_candidates_prioritized(
+        &self,
+        kind: BackendKind,
+        eligibility: impl Fn(&Backend) -> Eligibility,
+    ) -> CandidatePlan {
+        self.select_prioritized(kind, true, None, eligibility)
+    }
+
+    fn select_prioritized(
+        &self,
+        kind: BackendKind,
+        fallback_only: bool,
+        pinned_backend: Option<&str>,
+        eligibility: impl Fn(&Backend) -> Eligibility,
+    ) -> CandidatePlan {
+        let mut eligible_by_priority: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        let mut cooldown: Vec<(Instant, usize)> = Vec::new();
+        let mut skipped: Vec<(String, &'static str)> = Vec::new();
+
+        for (i, target) in self.targets.iter().enumerate() {
+            if target.fallback_only != fallback_only || !target.backend.supports(kind) {
+                continue;
+            }
+            match eligibility(&target.backend) {
+                Eligibility::Eligible => {
+                    eligible_by_priority
+                        .entry(target.priority)
+                        .or_default()
+                        .push(i);
+                }
+                Eligibility::Cooldown(until) => {
+                    cooldown.push((until, i));
+                }
+                Eligibility::Excluded(reason) => {
+                    skipped.push((target.backend.name.clone(), reason));
+                }
+            }
+        }
+
+        let mut attempts = Vec::new();
+        if !eligible_by_priority.is_empty() {
+            for tier_indices in eligible_by_priority.into_values() {
+                attempts.extend(self.pick(tier_indices));
+            }
+            if let Some(pinned) = pinned_backend
+                && let Some(pos) = attempts
+                    .iter()
+                    .position(|&idx| self.targets[idx].backend.name == pinned)
+            {
+                let idx = attempts.remove(pos);
+                attempts.insert(0, idx);
+            }
+        } else if !cooldown.is_empty() {
+            cooldown.sort_by_key(|&(until, idx)| (until, idx));
+            attempts = cooldown.into_iter().map(|(_, idx)| idx).collect();
+        }
+
+        CandidatePlan { attempts, skipped }
+    }
+
     /// One smooth-WRR step over `eligible`: the pick first, the rest in
     /// failover order.
     fn pick(&self, mut eligible: Vec<usize>) -> Vec<usize> {
@@ -267,6 +374,10 @@ mod tests {
             max_concurrency: None,
             max_tokens_cap: None,
             tok_s_estimate: None,
+            provider_type: ProviderType::Generic,
+            provider_config: ProviderConfig::Generic,
+            budget_limit_usd: None,
+            budget_reset_interval: ResetInterval::Monthly,
         })
     }
 
@@ -286,6 +397,7 @@ mod tests {
                     fallback_only: false,
                     image_api: ImageApi::None,
                     edit_url: None,
+                    priority: 0,
                 })
                 .collect(),
             RouteQos::default(),
@@ -367,6 +479,10 @@ mod tests {
             max_concurrency: None,
             max_tokens_cap: None,
             tok_s_estimate: None,
+            provider_type: ProviderType::Generic,
+            provider_config: ProviderConfig::Generic,
+            budget_limit_usd: None,
+            budget_reset_interval: ResetInterval::Monthly,
         };
         assert_eq!(
             b.base_url_for(BackendKind::Openai).as_str(),
@@ -506,6 +622,7 @@ mod tests {
                     fallback_only: *fb,
                     image_api: ImageApi::None,
                     edit_url: None,
+                    priority: 0,
                 })
                 .collect(),
             RouteQos::default(),
@@ -629,5 +746,151 @@ mod tests {
         // Nothing priced, or half a token price, is refused as written.
         assert!(serde_json::from_str::<PricingCfg>("{}").is_err());
         assert!(serde_json::from_str::<PricingCfg>(r#"{"input_per_mtok":1}"#).is_err());
+    }
+
+    /// Targets as (name, weight, priority, fallback_only).
+    fn route_with_priorities(targets: &[(&str, u32, u32, bool)]) -> ModelRoute {
+        ModelRoute::new(
+            "m".to_string(),
+            false,
+            targets
+                .iter()
+                .map(|(name, w, prio, fb)| Target {
+                    backend: backend_of(name, vec![BackendKind::Openai]),
+                    rename: None,
+                    url: None,
+                    weight: *w,
+                    pricing: None,
+                    fallback_only: *fb,
+                    image_api: ImageApi::None,
+                    edit_url: None,
+                    priority: *prio,
+                })
+                .collect(),
+            RouteQos::default(),
+        )
+    }
+
+    #[test]
+    fn priority_tiers_ordered_before_wrr() {
+        let r = route_with_priorities(&[
+            ("a0", 2, 0, false),
+            ("a1", 1, 0, false),
+            ("b", 10, 1, false),
+        ]);
+        let mut first_counts = [0u32; 3];
+        for _ in 0..30 {
+            let plan =
+                r.candidates_prioritized(BackendKind::Openai, None, |_| Eligibility::Eligible);
+            assert_eq!(plan.attempts.len(), 3);
+            assert!(plan.skipped.is_empty());
+            // Priority-0 targets always precede priority-1.
+            assert!(plan.attempts[0] == 0 || plan.attempts[0] == 1);
+            assert!(plan.attempts[1] == 0 || plan.attempts[1] == 1);
+            assert_ne!(plan.attempts[0], plan.attempts[1]);
+            assert_eq!(plan.attempts[2], 2);
+            first_counts[plan.attempts[0]] += 1;
+        }
+        // Within priority 0, weights (2, 1) yield exact 2:1 distribution.
+        assert_eq!(first_counts, [20, 10, 0]);
+    }
+
+    #[test]
+    fn session_pin_promotes_lower_priority_eligible_target() {
+        let r =
+            route_with_priorities(&[("A0", 2, 0, false), ("A1", 1, 0, false), ("B", 1, 1, false)]);
+        let plan =
+            r.candidates_prioritized(BackendKind::Openai, Some("B"), |_| Eligibility::Eligible);
+        assert_eq!(plan.attempts, vec![2, 0, 1]);
+        assert!(plan.skipped.is_empty());
+    }
+
+    #[test]
+    fn session_pin_ignored_when_excluded_or_cooling_down() {
+        use std::time::Duration;
+
+        let r_excl =
+            route_with_priorities(&[("A0", 2, 0, false), ("A1", 1, 0, false), ("B", 1, 1, false)]);
+        let plan_excl = r_excl.candidates_prioritized(BackendKind::Openai, Some("B"), |b| {
+            if b.name == "B" {
+                Eligibility::Excluded("budget exhausted")
+            } else {
+                Eligibility::Eligible
+            }
+        });
+        assert_eq!(plan_excl.attempts, vec![0, 1]);
+        assert_eq!(
+            plan_excl.skipped,
+            vec![("B".to_string(), "budget exhausted")]
+        );
+
+        let r_cool =
+            route_with_priorities(&[("A0", 2, 0, false), ("A1", 1, 0, false), ("B", 1, 1, false)]);
+        let until = Instant::now() + Duration::from_secs(30);
+        let plan_cool = r_cool.candidates_prioritized(BackendKind::Openai, Some("B"), |b| {
+            if b.name == "B" {
+                Eligibility::Cooldown(until)
+            } else {
+                Eligibility::Eligible
+            }
+        });
+        assert_eq!(plan_cool.attempts, vec![0, 1]);
+        assert!(plan_cool.skipped.is_empty());
+    }
+
+    #[test]
+    fn all_cooling_down_falls_back_to_earliest_expiry() {
+        use std::time::Duration;
+
+        let now = Instant::now();
+        let t1 = now + Duration::from_secs(10);
+        let t2 = now + Duration::from_secs(30);
+        // Place later expiry first to verify sorting by expiry ascending.
+        let r = route_with_priorities(&[
+            ("later", 1, 0, false),
+            ("earlier", 1, 1, false),
+            ("dead", 1, 0, false),
+        ]);
+        let plan = r.candidates_prioritized(BackendKind::Openai, None, |b| match b.name.as_str() {
+            "earlier" => Eligibility::Cooldown(t1),
+            "later" => Eligibility::Cooldown(t2),
+            _ => Eligibility::Excluded("auth expired"),
+        });
+        assert_eq!(plan.attempts, vec![1, 0]);
+        assert_eq!(plan.skipped, vec![("dead".to_string(), "auth expired")]);
+    }
+
+    #[test]
+    fn excluded_targets_recorded_in_skipped() {
+        let r = route_with_priorities(&[
+            ("ok", 1, 0, false),
+            ("no_key", 1, 0, false),
+            ("expired", 1, 1, false),
+            ("fb_ok", 1, 0, true),
+            ("fb_budget", 1, 1, true),
+        ]);
+        let elig = |b: &Backend| match b.name.as_str() {
+            "no_key" => Eligibility::Excluded("missing key"),
+            "expired" => Eligibility::Excluded("auth expired"),
+            "fb_budget" => Eligibility::Excluded("budget exhausted"),
+            _ => Eligibility::Eligible,
+        };
+
+        let plan = r.candidates_prioritized(BackendKind::Openai, None, elig);
+        assert_eq!(plan.attempts, vec![0]);
+        assert_eq!(
+            plan.skipped,
+            vec![
+                ("no_key".to_string(), "missing key"),
+                ("expired".to_string(), "auth expired"),
+            ]
+        );
+
+        let fb_plan = r.fallback_candidates_prioritized(BackendKind::Openai, elig);
+        assert_eq!(fb_plan.attempts, vec![3]);
+        assert_eq!(
+            fb_plan.skipped,
+            vec![("fb_budget".to_string(), "budget exhausted")]
+        );
     }
 }

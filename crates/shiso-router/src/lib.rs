@@ -36,6 +36,8 @@ pub mod logging;
 pub(crate) mod models_endpoint;
 /// Multipart body parser for transcription requests.
 pub(crate) mod multipart;
+/// Typed upstream provider drivers and configuration.
+pub mod providers;
 /// Request proxy handler and upstream dispatch.
 pub(crate) mod proxy;
 /// Fair queuing and gang scheduling.
@@ -149,6 +151,7 @@ fn admin_ui_routes() -> Router<AppState> {
     Router::new()
         .route("/admin", get(admin::ui_redirect))
         .route("/admin/ui", get(admin::ui_page))
+        .route("/admin/ui/{*path}", get(admin::ui_asset))
 }
 
 /// Runs the router with the given command-line arguments.
@@ -183,25 +186,33 @@ pub async fn run(args: cli::RouterArgs) -> anyhow::Result<()> {
         tracing::info!("shutting down");
     });
 
-    if let Some(admin_addr) = cfg.admin_listen {
+    let serve_result = if let Some(admin_addr) = cfg.admin_listen {
         let admin_app = build_admin_router(state.clone());
         let admin_listener = tokio::net::TcpListener::bind(admin_addr)
             .await
             .map_err(|e| anyhow::anyhow!("failed to bind admin listener {admin_addr}: {e}"))?;
+        let budget_poller = providers::runtime::spawn_budget_poller(state.clone());
         let admin_srv = axum::serve(admin_listener, admin_app).with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         });
-        tokio::try_join!(main_srv, admin_srv).map_err(|e| anyhow::anyhow!("server error: {e}"))?;
+        let res = tokio::try_join!(main_srv, admin_srv)
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("server error: {e}"));
+        budget_poller.abort();
+        res
     } else {
-        main_srv
+        let budget_poller = providers::runtime::spawn_budget_poller(state.clone());
+        let res = main_srv
             .await
-            .map_err(|e| anyhow::anyhow!("server error: {e}"))?;
-    }
+            .map_err(|e| anyhow::anyhow!("server error: {e}"));
+        budget_poller.abort();
+        res
+    };
 
     drop(state);
     let _ = log_writer.await;
 
-    Ok(())
+    serve_result
 }
 fn admin_routes(state: AppState) -> Router<AppState> {
     Router::new()
@@ -226,6 +237,7 @@ fn admin_routes(state: AppState) -> Router<AppState> {
                 .delete(admin::delete_model),
         )
         .route("/admin/models/{name}/usage", get(admin::model_usage))
+        .route("/admin/providers", get(admin::list_providers))
         .route(
             "/admin/backends",
             get(admin::list_backends).post(admin::create_backend),
@@ -235,6 +247,22 @@ fn admin_routes(state: AppState) -> Router<AppState> {
             get(admin::get_backend)
                 .patch(admin::update_backend)
                 .delete(admin::delete_backend),
+        )
+        .route(
+            "/admin/backends/{name}/login/start",
+            post(admin::start_backend_login),
+        )
+        .route(
+            "/admin/backends/{name}/login/status",
+            get(admin::get_backend_login_status),
+        )
+        .route(
+            "/admin/backends/{name}/login/cancel",
+            post(admin::cancel_backend_login),
+        )
+        .route(
+            "/admin/backends/{name}/refresh-budget",
+            post(admin::refresh_backend_budget),
         )
         .route("/admin/backends/{name}/usage", get(admin::backend_usage))
         .route(

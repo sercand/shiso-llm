@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::config::{ConfigError, resolve_secret};
+pub use crate::limits::ResetInterval;
+use crate::providers::{
+    AuthStatus, BackendRuntimeView, MistralAuthMode, ProviderConfig, ProviderType,
+};
 use crate::tokens::Db;
 
 /// API wire format kinds supported by backends.
@@ -109,6 +113,10 @@ pub(crate) fn default_inject_usage() -> bool {
 
 pub(crate) fn default_weight() -> u32 {
     1
+}
+
+pub(crate) fn default_budget_reset_interval() -> ResetInterval {
+    ResetInterval::Monthly
 }
 
 /// How a backend is scheduled against the device it runs on.
@@ -250,6 +258,18 @@ pub struct BackendDef {
     /// Seed for the observed-throughput estimator, output tokens/second.
     #[serde(default)]
     pub tok_s_estimate: Option<f64>,
+    /// Upstream provider type driving auth, body decoration, and error classification.
+    #[serde(default)]
+    pub provider_type: ProviderType,
+    /// Typed provider-specific configuration.
+    #[serde(skip)]
+    pub provider_config: ProviderConfig,
+    /// Optional local USD spend limit per reset window; `None` disables local budget tracking.
+    #[serde(default)]
+    pub budget_limit_usd: Option<f64>,
+    /// Reset interval for the local USD spend limit (default `monthly`).
+    #[serde(default = "default_budget_reset_interval")]
+    pub budget_reset_interval: ResetInterval,
 }
 
 /// The admin-API view of a backend: the stored secret is never echoed
@@ -282,11 +302,39 @@ pub struct BackendView {
     pub max_tokens_cap: Option<i64>,
     /// Output throughput estimate in tokens per second.
     pub tok_s_estimate: Option<f64>,
+    /// Upstream provider type.
+    pub provider_type: ProviderType,
+    /// Typed provider-specific configuration serialized as JSON.
+    pub provider_config: serde_json::Value,
+    /// Optional local USD spend limit per reset window.
+    pub budget_limit_usd: Option<f64>,
+    /// Reset interval for the local USD spend limit.
+    pub budget_reset_interval: ResetInterval,
+    /// Live runtime state (auth status, budget snapshot, active cooldown).
+    pub runtime: BackendRuntimeView,
 }
 
 impl BackendDef {
-    /// Returns the sanitized API view of the backend definition.
+    /// Returns the sanitized API view of the backend definition with default
+    /// runtime state (no budget or cooldown).
     pub fn view(&self) -> BackendView {
+        let has_key = self.api_key.as_deref().is_some_and(|k| !k.is_empty())
+            || self.api_key_env.as_deref().is_some_and(|e| !e.is_empty());
+        let auth_status = if self.provider_type != ProviderType::Generic && !has_key {
+            AuthStatus::MissingKey
+        } else {
+            AuthStatus::Ok
+        };
+        self.view_with_runtime(BackendRuntimeView {
+            auth_status,
+            budget: None,
+            cooldown_until: None,
+        })
+    }
+
+    /// Returns the sanitized API view of the backend definition with the
+    /// supplied live [`BackendRuntimeView`].
+    pub fn view_with_runtime(&self, runtime: BackendRuntimeView) -> BackendView {
         BackendView {
             name: self.name.clone(),
             kinds: self.kinds.clone(),
@@ -301,6 +349,11 @@ impl BackendDef {
             max_concurrency: self.max_concurrency,
             max_tokens_cap: self.max_tokens_cap,
             tok_s_estimate: self.tok_s_estimate,
+            provider_type: self.provider_type,
+            provider_config: self.provider_config.to_json(),
+            budget_limit_usd: self.budget_limit_usd,
+            budget_reset_interval: self.budget_reset_interval,
+            runtime,
         }
     }
 
@@ -460,6 +513,9 @@ pub struct TargetDef {
     /// one URL cannot be derived from the other.
     #[serde(default)]
     pub edit_url: Option<String>,
+    /// Failover priority tier (lower values are preferred; default `0`).
+    #[serde(default)]
+    pub priority: u32,
 }
 
 /// The image wire format a target speaks, when it is not the one the client
@@ -569,6 +625,58 @@ pub(crate) fn validate_backend(b: &BackendDef, known_groups: &[String]) -> Resul
             b.name
         ));
     }
+    if let Some(key) = &b.api_key
+        && axum::http::HeaderValue::try_from(key.as_str()).is_err()
+    {
+        return Err(format!(
+            "backend {:?}: api_key contains invalid HTTP header characters",
+            b.name
+        ));
+    }
+    match b.provider_type {
+        ProviderType::Mistral => {
+            if b.kinds.contains(&BackendKind::Anthropic) {
+                return Err(format!(
+                    "backend {:?}: mistral provider does not support anthropic kind",
+                    b.name
+                ));
+            }
+            let auth_mode = match &b.provider_config {
+                ProviderConfig::Mistral(cfg) => cfg.auth_mode,
+                _ => MistralAuthMode::ApiKey,
+            };
+            match auth_mode {
+                MistralAuthMode::VibeLogin => {
+                    if b.api_key_env.is_some() {
+                        return Err(format!(
+                            "backend {:?}: mistral vibe_login does not support api_key_env",
+                            b.name
+                        ));
+                    }
+                }
+                MistralAuthMode::ApiKey => {
+                    if b.api_key.is_none() && b.api_key_env.is_none() {
+                        return Err(format!(
+                            "backend {:?}: mistral provider (api_key mode) requires api_key or api_key_env",
+                            b.name
+                        ));
+                    }
+                }
+            }
+        }
+        ProviderType::Openrouter
+        | ProviderType::Fal
+        | ProviderType::Anthropic
+        | ProviderType::Openai => {
+            if b.api_key.is_none() && b.api_key_env.is_none() {
+                return Err(format!(
+                    "backend {:?}: {} provider requires api_key or api_key_env",
+                    b.name, b.provider_type
+                ));
+            }
+        }
+        ProviderType::Generic => {}
+    }
 
     for (field, value) in [
         ("max_concurrency", b.max_concurrency.map(|v| v as i64)),
@@ -585,6 +693,14 @@ pub(crate) fn validate_backend(b: &BackendDef, known_groups: &[String]) -> Resul
     {
         return Err(format!(
             "backend {:?}: tok_s_estimate must be a positive number",
+            b.name
+        ));
+    }
+    if let Some(limit) = b.budget_limit_usd
+        && (!limit.is_finite() || limit <= 0.0)
+    {
+        return Err(format!(
+            "backend {:?}: budget_limit_usd must be a positive number",
             b.name
         ));
     }
@@ -627,7 +743,7 @@ pub(crate) fn validate_backend(b: &BackendDef, known_groups: &[String]) -> Resul
     Ok(())
 }
 
-pub(crate) fn validate_model(m: &ModelDef, known_backends: &[String]) -> Result<(), String> {
+pub(crate) fn validate_model(m: &ModelDef, known_backends: &[BackendDef]) -> Result<(), String> {
     if m.name.trim().is_empty() {
         return Err("model name must not be empty".into());
     }
@@ -667,12 +783,17 @@ pub(crate) fn validate_model(m: &ModelDef, known_backends: &[String]) -> Result<
         validate_pricing(p, &m.name)?;
     }
     for t in &m.targets {
-        if !known_backends.iter().any(|b| b == &t.backend) {
+        let Some(backend) = known_backends.iter().find(|b| b.name == t.backend) else {
             return Err(format!(
                 "model {:?}: target references unknown backend {:?}",
                 m.name, t.backend
             ));
-        }
+        };
+        let effective_image_api = if backend.provider_type == ProviderType::Fal {
+            ImageApi::Fal
+        } else {
+            t.image_api
+        };
         if let Some(url) = &t.url {
             Url::parse(url).map_err(|e| {
                 format!(
@@ -682,7 +803,7 @@ pub(crate) fn validate_model(m: &ModelDef, known_backends: &[String]) -> Result<
             })?;
         }
         if let Some(url) = &t.edit_url {
-            if t.image_api != ImageApi::Fal {
+            if effective_image_api != ImageApi::Fal {
                 return Err(format!(
                     "model {:?}: target {:?} edit_url is only valid with image_api = fal",
                     m.name, t.backend
@@ -697,7 +818,7 @@ pub(crate) fn validate_model(m: &ModelDef, known_backends: &[String]) -> Result<
         }
         // fal's queue host answers a POST with a request receipt, not
         // images; the router speaks only the synchronous host.
-        if t.image_api == ImageApi::Fal {
+        if effective_image_api == ImageApi::Fal {
             for (field, url) in [("url", &t.url), ("edit_url", &t.edit_url)] {
                 if let Some(u) = url
                     && let Some(rest) = u.strip_prefix("https://queue.fal.run/")
@@ -710,7 +831,7 @@ pub(crate) fn validate_model(m: &ModelDef, known_backends: &[String]) -> Result<
                 }
             }
         }
-        if t.image_api == ImageApi::Fal && t.url.is_none() {
+        if effective_image_api == ImageApi::Fal && t.url.is_none() {
             return Err(format!(
                 "model {:?}: target {:?} image_api = fal needs url (the generate endpoint)",
                 m.name, t.backend
@@ -935,6 +1056,23 @@ pub(crate) fn update_backend(db: &Db, def: &BackendDef) -> Result<bool> {
     })
 }
 
+/// Updates an existing backend's stored literal API key (clearing `api_key_env`
+/// to preserve the at-most-one-key-source invariant); returns `false` if the
+/// backend does not exist.
+///
+/// # Errors
+///
+/// Returns an error if the database write fails.
+pub fn set_backend_api_key(db: &Db, name: &str, api_key: &str) -> Result<bool> {
+    db.with_write(|conn| {
+        let updated = conn.execute(
+            "UPDATE backends SET api_key = ?2, api_key_env = NULL WHERE name = ?1",
+            rusqlite::params![name, api_key],
+        )?;
+        Ok(updated > 0)
+    })
+}
+
 pub(crate) enum DeleteBackend {
     Deleted,
     Missing,
@@ -1046,12 +1184,15 @@ fn write_group(conn: &Connection, def: &GroupDef) -> Result<()> {
 }
 
 fn write_backend(conn: &Connection, def: &BackendDef) -> Result<()> {
+    let provider_config = serde_json::to_string(&def.provider_config.to_json())
+        .context("serializing provider_config")?;
     conn.execute(
         "INSERT INTO backends (name, kinds, base_url, anthropic_base_url, api_key, api_key_env,
                                anthropic_version, inject_usage, scheduling_class,
                                exclusive_group_id, max_concurrency, max_tokens_cap,
-                               tok_s_estimate)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                               tok_s_estimate, provider_type, provider_config,
+                               budget_limit_usd, budget_reset_interval)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         rusqlite::params![
             def.name,
             serde_json::to_string(&def.kinds).context("serializing backend kinds")?,
@@ -1066,6 +1207,10 @@ fn write_backend(conn: &Connection, def: &BackendDef) -> Result<()> {
             def.max_concurrency,
             def.max_tokens_cap,
             def.tok_s_estimate,
+            def.provider_type.as_str(),
+            provider_config,
+            def.budget_limit_usd,
+            def.budget_reset_interval.as_str(),
         ],
     )?;
     Ok(())
@@ -1093,8 +1238,8 @@ fn write_model(conn: &Connection, def: &ModelDef) -> Result<()> {
     for (i, t) in def.targets.iter().enumerate() {
         conn.execute(
             "INSERT INTO model_targets (model, position, backend, rename, url, weight, pricing,
-                                        fallback_only, image_api, edit_url)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                        fallback_only, image_api, edit_url, priority)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             rusqlite::params![
                 def.name,
                 i as i64,
@@ -1106,6 +1251,7 @@ fn write_model(conn: &Connection, def: &ModelDef) -> Result<()> {
                 t.fallback_only,
                 t.image_api.as_str(),
                 t.edit_url,
+                t.priority,
             ],
         )?;
     }
@@ -1134,7 +1280,8 @@ fn read_backends(conn: &Connection) -> Result<Vec<BackendDef>> {
     let mut stmt = conn.prepare(
         "SELECT name, kinds, base_url, anthropic_base_url, api_key, api_key_env, anthropic_version,
                 inject_usage, scheduling_class, exclusive_group_id, max_concurrency,
-                max_tokens_cap, tok_s_estimate
+                max_tokens_cap, tok_s_estimate, provider_type, provider_config,
+                budget_limit_usd, budget_reset_interval
          FROM backends ORDER BY name",
     )?;
     let rows = stmt
@@ -1155,6 +1302,38 @@ fn read_backends(conn: &Connection) -> Result<Vec<BackendDef>> {
                     format!("invalid scheduling class {class:?}").into(),
                 )
             })?;
+            let pt_raw: String = row.get(13)?;
+            let provider_type = ProviderType::parse(&pt_raw).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    13,
+                    rusqlite::types::Type::Text,
+                    format!("invalid provider_type {pt_raw:?}").into(),
+                )
+            })?;
+            let pc_raw: String = row.get(14)?;
+            let pc_json: serde_json::Value = serde_json::from_str(&pc_raw).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    14,
+                    rusqlite::types::Type::Text,
+                    format!("invalid provider_config JSON: {e}").into(),
+                )
+            })?;
+            let provider_config =
+                ProviderConfig::from_json(provider_type, &pc_json).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        14,
+                        rusqlite::types::Type::Text,
+                        e.into(),
+                    )
+                })?;
+            let bri_raw: String = row.get(16)?;
+            let budget_reset_interval = ResetInterval::parse(&bri_raw).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    16,
+                    rusqlite::types::Type::Text,
+                    format!("invalid budget_reset_interval {bri_raw:?}").into(),
+                )
+            })?;
             Ok(BackendDef {
                 name: row.get(0)?,
                 kinds,
@@ -1169,6 +1348,10 @@ fn read_backends(conn: &Connection) -> Result<Vec<BackendDef>> {
                 max_concurrency: row.get(10)?,
                 max_tokens_cap: row.get(11)?,
                 tok_s_estimate: row.get(12)?,
+                provider_type,
+                provider_config,
+                budget_limit_usd: row.get(15)?,
+                budget_reset_interval,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1227,7 +1410,7 @@ fn read_models(conn: &Connection) -> Result<Vec<ModelDef>> {
 
     let mut stmt = conn.prepare(
         "SELECT model, backend, rename, url, weight, pricing, fallback_only,
-                image_api, edit_url
+                image_api, edit_url, priority
          FROM model_targets ORDER BY model, position, id",
     )?;
     let targets = stmt
@@ -1252,6 +1435,7 @@ fn read_models(conn: &Connection) -> Result<Vec<ModelDef>> {
                         })?
                     },
                     edit_url: row.get(8)?,
+                    priority: row.get(9)?,
                 },
             ))
         })?
@@ -1337,6 +1521,10 @@ mod tests {
             max_concurrency: None,
             max_tokens_cap: None,
             tok_s_estimate: None,
+            provider_type: ProviderType::Generic,
+            provider_config: ProviderConfig::Generic,
+            budget_limit_usd: None,
+            budget_reset_interval: ResetInterval::Monthly,
         }
     }
 
@@ -1388,6 +1576,7 @@ mod tests {
                 fallback_only: false,
                 image_api: ImageApi::None,
                 edit_url: None,
+                priority: 0,
             }],
         }
     }
@@ -1447,6 +1636,7 @@ mod tests {
             fallback_only: false,
             image_api: ImageApi::None,
             edit_url: None,
+            priority: 0,
         });
         assert!(insert_model(&db, &m).unwrap());
         assert!(!insert_model(&db, &m).unwrap());
@@ -1551,6 +1741,7 @@ mod tests {
             fallback_only: true,
             image_api: ImageApi::None,
             edit_url: None,
+            priority: 0,
         });
         insert_model(&db, &m).unwrap();
         assert_eq!(load_models(&db).unwrap()[0], m);
@@ -1579,7 +1770,7 @@ mod tests {
 
     #[test]
     fn validation_rejects_bad_aliases() {
-        let known = vec!["a".to_string()];
+        let known = vec![backend("a")];
         let with = |aliases: &[&str]| {
             let mut m = model("m", "a");
             m.aliases = aliases.iter().map(|s| s.to_string()).collect();
@@ -1652,7 +1843,7 @@ mod tests {
         b.api_key_env = Some("X".into());
         assert!(validate_backend(&b, no_groups).is_err());
 
-        let known = vec!["a".to_string()];
+        let known = vec![backend("a")];
         assert!(validate_model(&model("m", "a"), &known).is_ok());
         assert!(validate_model(&model("m", "missing"), &known).is_err());
         let mut m = model("m", "a");
@@ -1747,6 +1938,22 @@ mod tests {
                 tok_s_estimate: Some(f64::NAN),
                 ..backend("ok")
             },
+            BackendDef {
+                budget_limit_usd: Some(0.0),
+                ..backend("ok")
+            },
+            BackendDef {
+                budget_limit_usd: Some(-10.0),
+                ..backend("ok")
+            },
+            BackendDef {
+                budget_limit_usd: Some(f64::NAN),
+                ..backend("ok")
+            },
+            BackendDef {
+                budget_limit_usd: Some(f64::INFINITY),
+                ..backend("ok")
+            },
         ] {
             assert!(validate_backend(&bad, &groups).is_err(), "{bad:?}");
         }
@@ -1754,7 +1961,7 @@ mod tests {
 
     #[test]
     fn validation_rejects_bad_qos_and_fallback_setups() {
-        let known = vec!["a".to_string(), "remote".to_string()];
+        let known = vec![backend("a"), backend("remote")];
         let fallback = |only: bool| TargetDef {
             backend: "remote".into(),
             model: None,
@@ -1764,6 +1971,7 @@ mod tests {
             fallback_only: only,
             image_api: ImageApi::None,
             edit_url: None,
+            priority: 0,
         };
 
         // A fallback alongside a normal target is the intended shape.
@@ -1821,7 +2029,7 @@ mod tests {
 
     #[test]
     fn validation_rejects_bad_tags_and_target_urls() {
-        let known = vec!["fal".to_string()];
+        let known = vec![backend("fal")];
 
         let mut m = model("flux", "fal");
         m.tags = vec!["fast".into(), "fal".into()];
@@ -1856,7 +2064,7 @@ mod tests {
 
     #[test]
     fn validation_rules_for_image_api() {
-        let known = vec!["fal".to_string()];
+        let known = vec![backend("fal")];
         let mut ok = model("img", "fal");
         ok.targets[0].image_api = ImageApi::Fal;
         ok.targets[0].url = Some("https://fal.run/a".into());
@@ -1886,5 +2094,109 @@ mod tests {
         let mut bad_edit = ok.clone();
         bad_edit.targets[0].edit_url = Some("not-a-url".into());
         assert!(validate_model(&bad_edit, &known).is_err());
+    }
+
+    #[test]
+    fn validate_backend_provider_rules() {
+        use crate::providers::{MistralAuthMode, MistralConfig, ProviderConfig, ProviderType};
+
+        let no_groups: &[String] = &[];
+
+        // mistral with kinds: [Anthropic] -> Err
+        let mut mistral_anthropic = backend("mistral-a");
+        mistral_anthropic.provider_type = ProviderType::Mistral;
+        mistral_anthropic.provider_config = ProviderConfig::Mistral(MistralConfig::default());
+        mistral_anthropic.kinds = vec![BackendKind::Anthropic];
+        assert!(validate_backend(&mistral_anthropic, no_groups).is_err());
+
+        // mistral vibe_login with no key -> Ok; with api_key_env -> Err
+        let mut mistral_vibe = backend("mistral-vibe");
+        mistral_vibe.provider_type = ProviderType::Mistral;
+        mistral_vibe.provider_config = ProviderConfig::Mistral(MistralConfig {
+            auth_mode: MistralAuthMode::VibeLogin,
+            ..Default::default()
+        });
+        mistral_vibe.api_key = None;
+        mistral_vibe.api_key_env = None;
+        assert!(validate_backend(&mistral_vibe, no_groups).is_ok());
+
+        mistral_vibe.api_key_env = Some("MISTRAL_API_KEY".into());
+        assert!(validate_backend(&mistral_vibe, no_groups).is_err());
+
+        // mistral api_key, openrouter, fal, anthropic, openai with no key -> Err
+        for pt in [
+            ProviderType::Mistral,
+            ProviderType::Openrouter,
+            ProviderType::Fal,
+            ProviderType::Anthropic,
+            ProviderType::Openai,
+        ] {
+            let mut b = backend("no-key");
+            b.provider_type = pt;
+            b.provider_config = ProviderConfig::default_for(pt);
+            b.api_key = None;
+            b.api_key_env = None;
+            assert!(
+                validate_backend(&b, no_groups).is_err(),
+                "expected {pt} without key to fail validation"
+            );
+        }
+
+        // generic with no key -> Ok
+        let mut generic = backend("local");
+        generic.provider_type = ProviderType::Generic;
+        generic.provider_config = ProviderConfig::Generic;
+        generic.api_key = None;
+        generic.api_key_env = None;
+        assert!(validate_backend(&generic, no_groups).is_ok());
+
+        // invalid HTTP header ASCII in api_key -> Err
+        let mut bad_key = backend("bad-key");
+        bad_key.api_key = Some("sk-bad\r\nkey".into());
+        assert!(validate_backend(&bad_key, no_groups).is_err());
+    }
+
+    #[test]
+    fn fal_backend_enforces_target_url_and_sets_image_api() {
+        use crate::providers::{ProviderConfig, ProviderType};
+        use crate::state::Routing;
+
+        let mut fal_backend = backend("fal-b");
+        fal_backend.provider_type = ProviderType::Fal;
+        fal_backend.provider_config = ProviderConfig::Fal;
+        let known = vec![fal_backend.clone()];
+
+        let mut m = model("flux", "fal-b");
+        m.targets[0].image_api = ImageApi::None;
+        m.targets[0].url = None;
+        assert!(validate_model(&m, &known).is_err());
+
+        m.targets[0].url = Some("https://fal.run/m".into());
+        assert!(validate_model(&m, &known).is_ok());
+
+        let routing = Routing::build(Catalog {
+            groups: vec![],
+            backends: known,
+            models: vec![m],
+        })
+        .unwrap();
+        let target = &routing.routes.get("flux").unwrap().targets[0];
+        assert_eq!(target.image_api, ImageApi::Fal);
+    }
+
+    #[test]
+    fn set_backend_api_key_updates_existing_and_returns_false_for_missing() {
+        let (_dir, db) = temp_db();
+        let mut b = backend("mistral");
+        b.api_key = None;
+        b.api_key_env = Some("OLD_ENV".into());
+        insert_backend(&db, &b).unwrap();
+
+        assert!(set_backend_api_key(&db, "mistral", "new-oauth-token").unwrap());
+        let loaded = load_backends(&db).unwrap();
+        assert_eq!(loaded[0].api_key.as_deref(), Some("new-oauth-token"));
+        assert_eq!(loaded[0].api_key_env, None);
+
+        assert!(!set_backend_api_key(&db, "does-not-exist", "token").unwrap());
     }
 }

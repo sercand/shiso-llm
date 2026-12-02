@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -8,11 +8,13 @@ use url::Url;
 use crate::active::ActiveRegistry;
 use crate::balancer::{Backend, ModelRoute, Pricing, RouteQos, Target};
 use crate::catalog::{
-    self, BackendDef, Catalog, DEFAULT_ANTHROPIC_VERSION, GroupDef, ModelDef, SchedulingClass,
+    self, BackendDef, Catalog, DEFAULT_ANTHROPIC_VERSION, GroupDef, ImageApi, ModelDef,
+    SchedulingClass,
 };
 use crate::config::Config;
 use crate::limits::UsageTracker;
 use crate::logging::LogSink;
+use crate::providers::{ProviderRuntime, ProviderType};
 use crate::sched::Scheduler;
 use crate::tokens::{Db, TokenCache};
 
@@ -32,6 +34,8 @@ pub struct Routing {
     pub backends: Vec<BackendDef>,
     /// Defined model configurations.
     pub models: Vec<ModelDef>,
+    /// Resolved backends with secrets and parsed URLs, indexed by backend name.
+    resolved_backends: HashMap<String, Arc<Backend>>,
 }
 
 impl Routing {
@@ -91,6 +95,10 @@ impl Routing {
                     max_concurrency: b.max_concurrency,
                     max_tokens_cap: b.max_tokens_cap,
                     tok_s_estimate: b.tok_s_estimate,
+                    provider_type: b.provider_type,
+                    provider_config: b.provider_config.clone(),
+                    budget_limit_usd: b.budget_limit_usd,
+                    budget_reset_interval: b.budget_reset_interval,
                 }),
             );
         }
@@ -115,6 +123,11 @@ impl Routing {
                     .with_context(|| {
                         format!("model {:?}: target {:?}: invalid url", m.name, t.backend)
                     })?;
+                let effective_image_api = if backend.provider_type == ProviderType::Fal {
+                    ImageApi::Fal
+                } else {
+                    t.image_api
+                };
                 targets.push(Target {
                     backend: Arc::clone(backend),
                     rename: t.model.clone(),
@@ -122,7 +135,7 @@ impl Routing {
                     weight: t.weight,
                     pricing: t.pricing.as_ref().map(Pricing::from_cfg).or(model_pricing),
                     fallback_only: t.fallback_only,
-                    image_api: t.image_api,
+                    image_api: effective_image_api,
                     edit_url: t
                         .edit_url
                         .as_deref()
@@ -134,6 +147,7 @@ impl Routing {
                                 m.name, t.backend
                             )
                         })?,
+                    priority: t.priority,
                 });
             }
             if targets.is_empty() {
@@ -162,12 +176,28 @@ impl Routing {
             }
         }
 
+        let resolved_backends: HashMap<String, Arc<Backend>> = resolved
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+
         Ok(Routing {
             routes,
             groups,
             backends,
             models,
+            resolved_backends,
         })
+    }
+
+    /// Returns the resolved `Backend` for `name`, if defined in this snapshot.
+    pub fn resolved_backend(&self, name: &str) -> Option<&Arc<Backend>> {
+        self.resolved_backends.get(name)
+    }
+
+    /// Iterates over all resolved backends in this snapshot.
+    pub fn resolved_backends(&self) -> impl Iterator<Item = &Arc<Backend>> {
+        self.resolved_backends.values()
     }
 
     /// Backend names, for validating model targets on the admin path.
@@ -216,6 +246,10 @@ pub struct Inner {
     /// `routing` for the same reason the scheduler is: a catalog edit must
     /// not empty it under requests that are still running.
     pub active: Arc<ActiveRegistry>,
+    /// Mutable per-backend provider state (auth status, budget snapshots,
+    /// rate-limit cooldowns) and session affinity pins. Survives catalog
+    /// reloads; removed backends are pruned on `reload_routing`.
+    pub runtime: Arc<ProviderRuntime>,
     /// Admin API token.
     pub admin_token: String,
     /// Request body size ceiling in bytes.
@@ -268,6 +302,10 @@ impl AppState {
         usage_tracker.warm_all(&db, entries.iter().map(|(_, r)| r))?;
         let token_cache = TokenCache::new(entries);
         let scheduler = Arc::new(Scheduler::from_routing(&routing));
+        let runtime = Arc::new(ProviderRuntime::new(Duration::from_secs(
+            cfg.session_affinity_ttl_secs,
+        )));
+        runtime.seed_local_budgets(&db, &routing.backends, time::OffsetDateTime::now_utc())?;
 
         Ok(AppState(Arc::new(Inner {
             http,
@@ -278,6 +316,7 @@ impl AppState {
             usage_tracker,
             scheduler,
             active: ActiveRegistry::new(),
+            runtime,
             admin_token,
             max_body_bytes: cfg.max_body_bytes,
             admin_on_main: cfg.admin_listen.is_none(),
@@ -298,7 +337,9 @@ impl AppState {
         let routing = Routing::build(catalog::load_all(&self.db)?)?;
         // Reconcile before publishing: a request picking up the new
         // snapshot must find the scheduler already aware of its backends.
+        let keep_names: HashSet<String> = routing.backends.iter().map(|b| b.name.clone()).collect();
         self.0.scheduler.reconcile(&routing);
+        self.0.runtime.prune_backends(&keep_names);
         *self.0.routing.write().unwrap() = Arc::new(routing);
         Ok(())
     }
@@ -325,6 +366,10 @@ mod tests {
             max_concurrency: None,
             max_tokens_cap: None,
             tok_s_estimate: None,
+            provider_type: ProviderType::Generic,
+            provider_config: crate::providers::ProviderConfig::Generic,
+            budget_limit_usd: None,
+            budget_reset_interval: crate::limits::ResetInterval::Monthly,
         }]
     }
 
@@ -347,8 +392,9 @@ mod tests {
                 weight: 1,
                 pricing: None,
                 fallback_only: false,
-                image_api: catalog::ImageApi::None,
+                image_api: ImageApi::None,
                 edit_url: None,
+                priority: 0,
             }],
         }
     }
