@@ -7005,6 +7005,141 @@ async fn admin_providers_and_immutable_provider_type() {
 }
 
 #[tokio::test]
+async fn migrate_generic_backend_to_typed_provider() {
+    let router = TestRouter::start("").await;
+
+    // 1. Create a legacy generic backend (simulating a migrated pre-provider backend).
+    let created = router
+        .client
+        .post(router.url("/admin/backends"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "legacy-mistral",
+            "provider_type": "generic",
+            "kinds": ["openai", "anthropic"],
+            "base_url": "https://api.mistral.ai/v1",
+            "api_key": "sk-mistral-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+
+    // 2. Migrating generic -> mistral with anthropic still in kinds fails validation (400).
+    let bad_kinds = router
+        .client
+        .patch(router.url("/admin/backends/legacy-mistral"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "provider_type": "mistral"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_kinds.status(), 400);
+
+    // 3. Migrating generic -> mistral with kinds=["openai"] and vibe_login succeeds.
+    let migrated = router
+        .client
+        .patch(router.url("/admin/backends/legacy-mistral"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "provider_type": "mistral",
+            "kinds": ["openai"],
+            "provider_config": { "auth_mode": "vibe_login" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(migrated.status(), 200);
+    let view: serde_json::Value = migrated.json().await.unwrap();
+    assert_eq!(view["provider_type"], "mistral");
+    assert_eq!(view["provider_config"]["auth_mode"], "vibe_login");
+
+    // 4. Once migrated off generic, changing provider_type again is rejected (400).
+    let rechange = router
+        .client
+        .patch(router.url("/admin/backends/legacy-mistral"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "provider_type": "openai"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rechange.status(), 400);
+
+    // 5. Migrating generic -> fal rejects if a referencing model target lacks url.
+    let fal_gen = router
+        .client
+        .post(router.url("/admin/backends"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "legacy-fal",
+            "provider_type": "generic",
+            "kinds": ["openai"],
+            "base_url": "https://fal.run",
+            "api_key": "fal-key-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fal_gen.status(), 201);
+
+    let model_no_url = router
+        .client
+        .post(router.url("/admin/models"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "img-model",
+            "targets": [{ "backend": "legacy-fal" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(model_no_url.status(), 201);
+
+    let fal_reject = router
+        .client
+        .patch(router.url("/admin/backends/legacy-fal"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "provider_type": "fal"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fal_reject.status(), 400);
+
+    // Updating the model target to carry a fal url lets migration succeed.
+    let model_with_url = router
+        .client
+        .put(router.url("/admin/models/img-model"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "targets": [{ "backend": "legacy-fal", "url": "https://fal.run/fal-ai/flux" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(model_with_url.status(), 200);
+
+    let fal_ok = router
+        .client
+        .patch(router.url("/admin/backends/legacy-fal"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "provider_type": "fal"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(fal_ok.status(), 200);
+    let fal_view: serde_json::Value = fal_ok.json().await.unwrap();
+    assert_eq!(fal_view["provider_type"], "fal");
+}
+
+#[tokio::test]
 async fn priority_failover_on_402_429_and_401() {
     let mistral_mock = MockServer::start().await;
     let openrouter_mock = MockServer::start().await;
