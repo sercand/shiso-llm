@@ -97,7 +97,8 @@ pub(crate) struct UpdateBackendRequest {
     pub max_tokens_cap: Option<Option<i64>>,
     #[serde(deserialize_with = "some_option")]
     pub tok_s_estimate: Option<Option<f64>>,
-    /// Immutable after creation; supplying a different value returns `400 Bad Request`.
+    /// Provider type. Immutable once set to a non-`generic` provider; a
+    /// `generic` backend may be migrated one-way to a typed provider.
     pub provider_type: Option<ProviderType>,
     pub provider_config: Option<serde_json::Value>,
     #[serde(deserialize_with = "some_option")]
@@ -246,17 +247,24 @@ pub(crate) async fn update_backend(
         .cloned()
         .ok_or(AppError::NotFound)?;
 
+    let mut auth_changed = false;
+    let mut budget_changed = false;
+    let mut provider_migrated = false;
+
     if let Some(requested_type) = req.provider_type
         && requested_type != def.provider_type
     {
-        return Err(AppError::BadRequest(format!(
-            "backend {name:?}: provider_type is immutable (cannot change from {} to {})",
-            def.provider_type, requested_type
-        )));
+        if def.provider_type != ProviderType::Generic {
+            return Err(AppError::BadRequest(format!(
+                "backend {name:?}: provider_type can only be migrated from generic (cannot change from {} to {})",
+                def.provider_type, requested_type
+            )));
+        }
+        def.provider_type = requested_type;
+        def.provider_config = ProviderConfig::default_for(requested_type);
+        auth_changed = true;
+        provider_migrated = true;
     }
-
-    let mut auth_changed = false;
-    let mut budget_changed = false;
 
     if let Some(kinds) = req.kinds {
         def.kinds = kinds;
@@ -323,6 +331,25 @@ pub(crate) async fn update_backend(
         budget_changed = true;
     }
     validate(&state, &def)?;
+    if provider_migrated {
+        let routing = state.routing();
+        let updated_backends: Vec<BackendDef> = routing
+            .backends
+            .iter()
+            .map(|b| {
+                if b.name == def.name {
+                    def.clone()
+                } else {
+                    b.clone()
+                }
+            })
+            .collect();
+        for model in &routing.models {
+            if model.targets.iter().any(|t| t.backend == def.name) {
+                catalog::validate_model(model, &updated_backends).map_err(AppError::BadRequest)?;
+            }
+        }
+    }
 
     let db = state.db.clone();
     let def_clone = def.clone();

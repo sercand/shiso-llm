@@ -49,7 +49,7 @@ function backendStatusHtml(b) {
     parts.push(`<span class="s-pill s-pill--ok s-pill--dot">Ready</span>`);
   }
 
-  if (supportsBudget && snap && snap.remaining_usd != null && snap.limit_usd != null) {
+  if (snap && snap.remaining_usd != null && snap.limit_usd != null) {
     const rem = Number(snap.remaining_usd);
     const lim = Number(snap.limit_usd);
     const usedPct = snap.usage_pct != null
@@ -57,12 +57,21 @@ function backendStatusHtml(b) {
       : (lim > 0 ? Math.max(0, Math.min(100, (1 - rem / lim) * 100)) : 0);
     const clamped = Math.max(0, Math.min(100, usedPct));
     const cls = clamped >= 95 ? "s-meter--bad" : clamped >= 75 ? "s-meter--warn" : "";
+    const deplParts = [];
+    if (snap.estimated_depletion_at) {
+      deplParts.push(`~depletes ${String(snap.estimated_depletion_at).slice(0, 10)}`);
+    }
+    if (snap.burn_rate_usd_per_day != null && Number.isFinite(Number(snap.burn_rate_usd_per_day))) {
+      deplParts.push(`$${Number(snap.burn_rate_usd_per_day).toFixed(2)}/d`);
+    }
+    const deplTitle = snap.reset_at ? `Resets ${fmtDate(snap.reset_at)}` : "";
     parts.push(`<div class="budget-box">
       <div class="budget-top s-num">
         <span>$${rem.toFixed(2)} left</span>
         <span class="s-muted">of $${lim.toFixed(2)}</span>
       </div>
       <div class="s-meter ${cls}"><span style="width:${clamped.toFixed(1)}%"></span></div>
+      ${deplParts.length ? `<div class="s-small s-muted s-num" title="${esc(deplTitle)}">${esc(deplParts.join(" · "))}</div>` : ""}
     </div>`);
   } else if (supportsBudget && snap && snap.remaining_usd != null) {
     parts.push(`<span class="s-small s-num">$${Number(snap.remaining_usd).toFixed(2)} left</span>`);
@@ -234,6 +243,8 @@ export function openBackendDrawer(name, { tab = "connection", startLogin = false
     user_agent: cfg.user_agent || "",
     extra_metadata: cfg.extra_metadata && Object.keys(cfg.extra_metadata).length ? JSON.stringify(cfg.extra_metadata, null, 2) : "",
     budget_poll_interval_secs: cfg.budget_poll_interval_secs ?? "",
+    budget_limit_usd: existing.budget_limit_usd ?? "",
+    budget_reset_interval: existing.budget_reset_interval || "monthly",
     runtime: existing.runtime || {},
   } : {
     name: "",
@@ -257,6 +268,8 @@ export function openBackendDrawer(name, { tab = "connection", startLogin = false
     user_agent: "",
     extra_metadata: "",
     budget_poll_interval_secs: "",
+    budget_limit_usd: "",
+    budget_reset_interval: "monthly",
     runtime: {},
   };
 
@@ -343,9 +356,10 @@ function paintBackendDrawer() {
   const pt = draft.provider_type || "generic";
   const desc = providerDescriptor(pt);
   const providerList = state.providers.length ? state.providers : [{ id: "generic", display_name: "Generic" }];
+  const canChangeProvider = isNew || (existing && (existing.provider_type || "generic") === "generic");
   const isMistral = pt === "mistral";
   const isVibe = isMistral && draft.auth_mode === "vibe_login";
-  const savedVibe = !!(existing && isVibe && existing.provider_config?.auth_mode === "vibe_login");
+  const savedVibe = !!(existing && existing.provider_type === "mistral" && isVibe && existing.provider_config?.auth_mode === "vibe_login");
   const supportsBudget = !!(desc && desc.supports_budget_poll);
   const used = isNew ? [] : modelsUsingBackend(draft.name);
 
@@ -361,10 +375,12 @@ function paintBackendDrawer() {
         </div>
         <div class="s-field">
           <label class="s-label">Provider type</label>
-          <select id="bf-pt" class="s-select" ${isNew ? "" : "disabled"}>
+          <select id="bf-pt" class="s-select" ${canChangeProvider ? "" : "disabled"}>
             ${providerList.map(p => `<option value="${esc(p.id)}" ${p.id === pt ? "selected" : ""}>${esc(p.display_name)}</option>`).join("")}
           </select>
-          ${isNew ? "" : `<span class="s-hint">Immutable after creation.</span>`}
+          ${isNew ? "" : canChangeProvider
+            ? `<span class="s-hint">Migrate one-way from Generic to a typed provider.</span>`
+            : `<span class="s-hint">Immutable once set to a typed provider.</span>`}
         </div>
       </div>
 
@@ -467,29 +483,53 @@ function paintBackendDrawer() {
         </label>
       ` : ""}
 
-      ${supportsBudget ? `
-        <div class="s-inset s-stack">
-          <div class="s-row">
-            <span class="s-label">Budget tracking</span>
-            <span class="s-spacer"></span>
-            ${existing ? `<button type="button" id="bf-refresh-budget" class="s-btn s-btn--sm">↻ Refresh now</button>` : ""}
-          </div>
-          ${snap && snap.remaining_usd != null && snap.limit_usd != null ? `
-            <div class="s-field">
-              <div class="budget-top s-num">
-                <span>$${Number(snap.remaining_usd).toFixed(2)} remaining</span>
-                <span class="s-muted">of $${Number(snap.limit_usd).toFixed(2)}</span>
-              </div>
-              <div class="s-meter"><span style="width:${Math.max(0, Math.min(100, (1 - snap.remaining_usd / snap.limit_usd) * 100)).toFixed(1)}%"></span></div>
-            </div>
-          ` : `<span class="s-hint">No budget snapshot yet.</span>`}
+      <div class="s-inset s-stack">
+        <div class="s-row">
+          <span class="s-label">Budget &amp; credit limit</span>
+          <span class="s-spacer"></span>
+          ${supportsBudget && existing && existing.provider_type === pt ? `<button type="button" id="bf-refresh-budget" class="s-btn s-btn--sm">↻ Refresh now</button>` : ""}
+        </div>
+        ${snap && snap.remaining_usd != null && snap.limit_usd != null ? `
           <div class="s-field">
-            <label class="s-label">Poll interval (seconds, optional)</label>
+            <div class="budget-top s-num">
+              <span>$${Number(snap.remaining_usd).toFixed(2)} remaining</span>
+              <span class="s-muted">of $${Number(snap.limit_usd).toFixed(2)}</span>
+            </div>
+            <div class="s-meter"><span style="width:${Math.max(0, Math.min(100, (1 - snap.remaining_usd / snap.limit_usd) * 100)).toFixed(1)}%"></span></div>
+            ${(snap.estimated_depletion_at || snap.burn_rate_usd_per_day != null || snap.reset_at) ? `
+              <div class="s-small s-muted s-num">
+                ${[
+                  snap.estimated_depletion_at ? `~depletes ${String(snap.estimated_depletion_at).slice(0, 10)}` : "",
+                  snap.burn_rate_usd_per_day != null ? `$${Number(snap.burn_rate_usd_per_day).toFixed(2)}/day` : "",
+                  snap.reset_at ? `resets ${String(snap.reset_at).slice(0, 10)}` : "",
+                ].filter(Boolean).map(esc).join(" · ")}
+              </div>
+            ` : ""}
+          </div>
+        ` : `<span class="s-hint">${supportsBudget ? "No budget snapshot yet." : "Set a local credit limit below to track spend and predict depletion."}</span>`}
+        <div class="form-2">
+          <div class="s-field">
+            <label class="s-label">Local credit limit (USD)</label>
+            <input id="bf-budget-limit" class="s-input s-num" type="number" min="0" step="any" value="${esc(draft.budget_limit_usd)}" placeholder="unlimited">
+          </div>
+          <div class="s-field">
+            <label class="s-label">Reset interval</label>
+            <select id="bf-budget-interval" class="s-select">
+              ${[["monthly", "Monthly (UTC)"], ["weekly", "Weekly (Mon UTC)"], ["daily", "Daily (UTC)"], ["never", "Never (total)"]].map(([v, label]) =>
+                `<option value="${v}" ${(draft.budget_reset_interval || "monthly") === v ? "selected" : ""}>${label}</option>`
+              ).join("")}
+            </select>
+          </div>
+        </div>
+        <span class="s-hint">When spend reaches this limit, routing hard-skips this backend and fails over to the next priority.</span>
+        ${supportsBudget ? `
+          <div class="s-field">
+            <label class="s-label">Remote poll interval (seconds, optional)</label>
             <input id="bf-poll" class="s-input s-num" type="number" min="10" step="1" value="${esc(draft.budget_poll_interval_secs)}" placeholder="default (${desc?.default_budget_poll_interval_secs ?? 60}s)">
             <span class="s-hint">Minimum 10 seconds. Leave blank for provider default.</span>
           </div>
-        </div>
-      ` : ""}
+        ` : ""}
+      </div>
     `;
   } else if (tab === "scheduling") {
     const cls = draft.scheduling_class || "unrestricted";
@@ -592,8 +632,17 @@ function paintBackendDrawer() {
   $("#bf-pt")?.addEventListener("change", e => {
     draft.provider_type = e.target.value;
     const d = providerDescriptor(draft.provider_type);
-    if (d?.default_base_url) draft.base_url = d.default_base_url;
-    if (Array.isArray(d?.supported_kinds) && d.supported_kinds.length) draft.kinds = [...d.supported_kinds];
+    if (d?.default_base_url && (isNew || !draft.base_url.trim())) {
+      draft.base_url = d.default_base_url;
+    }
+    if (Array.isArray(d?.supported_kinds) && d.supported_kinds.length) {
+      if (isNew) {
+        draft.kinds = [...d.supported_kinds];
+      } else {
+        const allowed = draft.kinds.filter(k => d.supported_kinds.includes(k));
+        draft.kinds = allowed.length ? allowed : [...d.supported_kinds];
+      }
+    }
     paintBackendDrawer();
   });
   $("#bf-url")?.addEventListener("input", e => { draft.base_url = e.target.value; });
@@ -617,6 +666,8 @@ function paintBackendDrawer() {
   $("#bf-ua")?.addEventListener("input", e => { draft.user_agent = e.target.value; });
   $("#bf-meta")?.addEventListener("input", e => { draft.extra_metadata = e.target.value; });
   $("#bf-poll")?.addEventListener("input", e => { draft.budget_poll_interval_secs = e.target.value; });
+  $("#bf-budget-limit")?.addEventListener("input", e => { draft.budget_limit_usd = e.target.value; });
+  $("#bf-budget-interval")?.addEventListener("change", e => { draft.budget_reset_interval = e.target.value; });
   $("#mistral-login-start")?.addEventListener("click", () => startMistralLogin(existing.name));
   $("#mistral-login-cancel")?.addEventListener("click", () => cancelMistralLogin(existing.name));
   $("#bf-refresh-budget")?.addEventListener("click", async e => {
@@ -664,7 +715,7 @@ async function saveBackend() {
     if (!draft.base_url.trim()) throw new Error("Base URL is required");
     if (!draft.kinds.length) throw new Error("Pick at least one API protocol");
 
-    const pt = existing ? (existing.provider_type || "generic") : draft.provider_type;
+    const pt = draft.provider_type || "generic";
     const isMistral = pt === "mistral";
     const isVibe = isMistral && draft.auth_mode === "vibe_login";
     const apiKey = draft.api_key.trim();
@@ -677,6 +728,10 @@ async function saveBackend() {
     if (cls === "unrestricted" && group) throw new Error('A backend on a group must be "grouped" or "exempt"');
 
     const optNum = v => String(v ?? "").trim() === "" ? null : Number(v);
+    const budgetLimit = optNum(draft.budget_limit_usd);
+    if (budgetLimit != null && (!Number.isFinite(budgetLimit) || budgetLimit <= 0)) {
+      throw new Error("Local credit limit must be a positive number");
+    }
     const providerConfig = {};
     if (isMistral) {
       providerConfig.auth_mode = draft.auth_mode;
@@ -712,9 +767,14 @@ async function saveBackend() {
       max_tokens_cap: optNum(draft.max_tokens_cap),
       tok_s_estimate: optNum(draft.tok_s_estimate),
       provider_config: providerConfig,
+      budget_limit_usd: budgetLimit,
+      budget_reset_interval: draft.budget_reset_interval || "monthly",
     };
 
     if (!isNew) {
+      if (pt !== (existing.provider_type || "generic")) {
+        body.provider_type = pt;
+      }
       if (draft.clear_credential) {
         body.api_key = null;
         body.api_key_env = null;
