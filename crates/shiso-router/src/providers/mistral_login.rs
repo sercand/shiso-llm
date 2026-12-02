@@ -1,17 +1,21 @@
 //! Mistral Vibe PKCE browser sign-in flow.
 //!
-//! Implements the four-step OAuth-like PKCE flow used by Mistral Vibe backends:
+//! Implements the four-step OAuth-like PKCE flow used by Mistral Vibe backends.
+//! The sign-in API lives on the Mistral console, not the inference API: the
+//! vibe CLI calls it `browser_auth_api_base_url` (default
+//! `https://console.mistral.ai/api`), and its `sign_in_url` pages are served
+//! from `https://console.mistral.ai` (`/codestral/cli/authenticate`).
 //! 1. Generate a 64-byte random `code_verifier` (unpadded URL-safe base64) and
 //!    its S256 `code_challenge`.
-//! 2. `POST {api_origin}/vibe/sign-in` to obtain `process_id`, `sign_in_url`,
-//!    `poll_url`, and `expires_at`, strictly validating the origins of both
-//!    returned URLs.
+//! 2. `POST {SIGN_IN_API_BASE}/vibe/sign-in` to obtain `process_id`,
+//!    `sign_in_url`, `poll_url`, and `expires_at`, strictly validating the
+//!    origins of both returned URLs.
 //! 3. Poll `GET <poll_url>` on a background task until completion, expiry,
 //!    denial, error, or cancellation.
 //! 4. Exchange the returned `exchange_token` + `code_verifier` at
-//!    `POST {api_origin}/vibe/sign-in/{process_id}/exchange`, persist the
-//!    resulting API key via [`crate::catalog::set_backend_api_key`], reload
-//!    routing, clear stale runtime state, and trigger a budget refresh.
+//!    `POST {SIGN_IN_API_BASE}/vibe/sign-in/{process_id}/exchange`, persist
+//!    the resulting API key via [`crate::catalog::set_backend_api_key`],
+//!    reload routing, clear stale runtime state, and trigger a budget refresh.
 
 use std::time::Duration;
 
@@ -29,8 +33,14 @@ use crate::error::AppError;
 use crate::providers::runtime::{LoginStatusView, poll_backend_budget};
 use crate::state::AppState;
 
-/// Strict production origin required for Mistral browser `sign_in_url` values.
-pub const DEFAULT_SIGN_IN_ORIGIN: &str = "https://chat.mistral.ai";
+/// Base URL of the Mistral console sign-in API (vibe's
+/// `browser_auth_api_base_url` default). The inference API at
+/// `api.mistral.ai` does not serve `/vibe/sign-in`.
+pub const DEFAULT_SIGN_IN_API_BASE: &str = "https://console.mistral.ai/api";
+
+/// Strict production origin required for Mistral browser `sign_in_url` values
+/// (the console serves the `/codestral/cli/authenticate` consent page).
+pub const DEFAULT_SIGN_IN_ORIGIN: &str = "https://console.mistral.ai";
 
 /// Per-request timeout for Mistral sign-in, poll, and exchange HTTP calls.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -97,7 +107,7 @@ struct PollTaskParams {
     state: AppState,
     backend_name: String,
     generation: u64,
-    api_origin: String,
+    sign_in_api_base: String,
     process_id: String,
     poll_url: Url,
     code_verifier: String,
@@ -109,23 +119,19 @@ struct PollTaskParams {
 ///
 /// # Errors
 ///
-/// Returns [`AppError::BadRequest`] if the backend's `base_url` is invalid, or
-/// [`AppError::BadGateway`] if Mistral's `/vibe/sign-in` endpoint fails or
-/// returns an unexpected/untrusted payload.
+/// Returns [`AppError::BadGateway`] if Mistral's console `/vibe/sign-in`
+/// endpoint fails or returns an unexpected/untrusted payload.
 pub(crate) async fn start_login(
     state: &AppState,
     backend: &BackendDef,
 ) -> Result<LoginStatusView, AppError> {
-    let base_url = Url::parse(&backend.base_url)
-        .map_err(|e| AppError::BadRequest(format!("invalid backend base_url: {e}")))?;
-    let api_origin_str = base_url.origin().ascii_serialization();
-    let api_origin_url = Url::parse(&api_origin_str)
-        .map_err(|e| AppError::BadRequest(format!("invalid backend origin: {e}")))?;
+    let sign_in_api_base = Url::parse(DEFAULT_SIGN_IN_API_BASE)
+        .expect("DEFAULT_SIGN_IN_API_BASE is a valid URL");
     let sign_in_origin =
         Url::parse(DEFAULT_SIGN_IN_ORIGIN).expect("DEFAULT_SIGN_IN_ORIGIN is a valid URL");
 
     let pkce = generate_pkce_pair();
-    let init_url = format!("{api_origin_str}/vibe/sign-in");
+    let init_url = format!("{DEFAULT_SIGN_IN_API_BASE}/vibe/sign-in");
     let resp = state
         .http
         .post(&init_url)
@@ -154,7 +160,8 @@ pub(crate) async fn start_login(
     validate_process_id(&init.process_id).map_err(AppError::BadGateway)?;
     validate_origin(&init.sign_in_url, &sign_in_origin, "sign_in_url")
         .map_err(AppError::BadGateway)?;
-    let poll_url = validate_origin(&init.poll_url, &api_origin_url, "poll_url")
+    // `poll_url` is served by the console sign-in API, not the inference API.
+    let poll_url = validate_origin(&init.poll_url, &sign_in_api_base, "poll_url")
         .map_err(AppError::BadGateway)?;
     let expires_at = OffsetDateTime::parse(&init.expires_at, &Rfc3339)
         .map_err(|e| AppError::BadGateway(format!("invalid expires_at timestamp: {e}")))?;
@@ -170,7 +177,7 @@ pub(crate) async fn start_login(
         state: state.clone(),
         backend_name: backend.name.clone(),
         generation,
-        api_origin: api_origin_str,
+        sign_in_api_base: DEFAULT_SIGN_IN_API_BASE.to_string(),
         process_id: init.process_id,
         poll_url,
         code_verifier: pkce.verifier,
@@ -189,7 +196,7 @@ async fn run_login_poll_loop(params: PollTaskParams) {
         state,
         backend_name,
         generation,
-        api_origin,
+        sign_in_api_base,
         process_id,
         poll_url,
         code_verifier,
@@ -323,7 +330,7 @@ async fn run_login_poll_loop(params: PollTaskParams) {
     };
 
     // Step 4: Exchange the token and code_verifier for the API key.
-    let exchange_url = format!("{api_origin}/vibe/sign-in/{process_id}/exchange");
+    let exchange_url = format!("{sign_in_api_base}/vibe/sign-in/{process_id}/exchange");
     let exchange_resp = match state
         .http
         .post(&exchange_url)
@@ -509,7 +516,7 @@ mod tests {
         let sign_in_origin = Url::parse(DEFAULT_SIGN_IN_ORIGIN).unwrap();
         assert!(
             validate_origin(
-                "https://chat.mistral.ai/vibe/sign-in?id=1",
+                "https://console.mistral.ai/codestral/cli/authenticate?process_id=1",
                 &sign_in_origin,
                 "sign_in_url"
             )
@@ -517,7 +524,7 @@ mod tests {
         );
         assert!(
             validate_origin(
-                "http://chat.mistral.ai/vibe/sign-in",
+                "http://console.mistral.ai/codestral/cli/authenticate",
                 &sign_in_origin,
                 "sign_in_url"
             )
@@ -525,7 +532,7 @@ mod tests {
         );
         assert!(
             validate_origin(
-                "https://evil.example/vibe/sign-in",
+                "https://api.mistral.ai/vibe/sign-in",
                 &sign_in_origin,
                 "sign_in_url"
             )
@@ -533,16 +540,26 @@ mod tests {
         );
         assert!(
             validate_origin(
-                "https://chat.mistral.ai.evil.example/vibe/sign-in",
+                "https://console.mistral.ai.evil.example/codestral/cli/authenticate",
                 &sign_in_origin,
                 "sign_in_url"
             )
             .is_err()
         );
 
-        let api_origin = Url::parse("http://127.0.0.1:4242").unwrap();
-        assert!(validate_origin("http://127.0.0.1:4242/poll", &api_origin, "poll_url").is_ok());
-        assert!(validate_origin("http://127.0.0.1:9999/poll", &api_origin, "poll_url").is_err());
+        // `poll_url` is validated against the console sign-in API origin.
+        let sign_in_api = Url::parse(DEFAULT_SIGN_IN_API_BASE).unwrap();
+        assert!(
+            validate_origin(
+                "https://console.mistral.ai/api/vibe/sign-in/poll/abc",
+                &sign_in_api,
+                "poll_url"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_origin("https://api.mistral.ai/vibe/poll", &sign_in_api, "poll_url").is_err()
+        );
     }
 
     #[test]
