@@ -1101,12 +1101,13 @@ async fn upstream_4xx_is_relayed_without_failover() {
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .respond_with(
-            ResponseTemplate::new(429).set_body_json(serde_json::json!({"error": "rate limited"})),
+            ResponseTemplate::new(400)
+                .set_body_json(serde_json::json!({"error": "invalid request"})),
         )
         .expect(1)
         .mount(&primary)
         .await;
-    // Secondary must never be called for a 4xx.
+    // Secondary must never be called for a non-retryable 4xx client error.
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200))
         .expect(0)
@@ -1129,7 +1130,7 @@ async fn upstream_4xx_is_relayed_without_failover() {
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 429);
+    assert_eq!(resp.status(), 400);
 }
 
 #[tokio::test]
@@ -6949,4 +6950,969 @@ async fn admin_providers_and_immutable_provider_type() {
     assert_eq!(patched_resp.status(), 200);
     let patched_view: serde_json::Value = patched_resp.json().await.unwrap();
     assert_eq!(patched_view["runtime"]["auth_status"], "ok");
+}
+
+#[tokio::test]
+async fn priority_failover_on_402_429_and_401() {
+    let mistral_mock = MockServer::start().await;
+    let openrouter_mock = MockServer::start().await;
+    let router = TestRouter::start("").await;
+
+    // Create priority-0 mistral-vibe backend and priority-1 openrouter backend.
+    let resp = router
+        .client
+        .post(router.url("/admin/backends"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "mistral-vibe",
+            "provider_type": "mistral",
+            "base_url": mistral_mock.uri(),
+            "api_key": "sk-mistral-vibe",
+            "provider_config": { "auth_mode": "vibe_login" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    let resp = router
+        .client
+        .post(router.url("/admin/backends"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "openrouter",
+            "provider_type": "openrouter",
+            "base_url": openrouter_mock.uri(),
+            "api_key": "sk-openrouter"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    let resp = router
+        .client
+        .post(router.url("/admin/models"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "devstral",
+            "targets": [
+                { "backend": "mistral-vibe", "priority": 0 },
+                { "backend": "openrouter", "priority": 1 }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    let (token, _) = router.create_token().await;
+    let send_chat = || async {
+        router
+            .client
+            .post(router.url("/v1/chat/completions"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "model": "devstral",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap()
+    };
+
+    let ok_openrouter = || {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "chatcmpl-or",
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "from-openrouter"}, "finish_reason": "stop"}]
+        }))
+    };
+
+    // 1. 402 billing_api_budget_exhausted -> failover to openrouter; next request skips mistral-vibe.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(402).set_body_json(serde_json::json!({
+            "type": "billing_api_budget_exhausted",
+            "code": "2303",
+            "message": "Budget exhausted"
+        })))
+        .mount(&mistral_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ok_openrouter())
+        .mount(&openrouter_mock)
+        .await;
+
+    let r1 = send_chat().await;
+    assert_eq!(r1.status(), 200);
+    assert!(r1.text().await.unwrap().contains("from-openrouter"));
+
+    let r2 = send_chat().await;
+    assert_eq!(r2.status(), 200);
+    assert!(r2.text().await.unwrap().contains("from-openrouter"));
+
+    let mistral_reqs: Vec<_> = mistral_mock
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .collect();
+    assert_eq!(
+        mistral_reqs.len(),
+        1,
+        "second request should skip budget-exhausted mistral-vibe"
+    );
+
+    // 2. Reset; 429 with Retry-After: 1 -> failover to openrouter, skips during cooldown.
+    router.state.runtime.clear_backend_state("mistral-vibe");
+    mistral_mock.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "1")
+                .set_body_json(serde_json::json!({"error": {"message": "rate limited"}})),
+        )
+        .mount(&mistral_mock)
+        .await;
+
+    let r3 = send_chat().await;
+    assert_eq!(r3.status(), 200);
+    assert!(r3.text().await.unwrap().contains("from-openrouter"));
+
+    let r4 = send_chat().await;
+    assert_eq!(r4.status(), 200);
+    assert!(r4.text().await.unwrap().contains("from-openrouter"));
+
+    let mistral_reqs: Vec<_> = mistral_mock
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .collect();
+    assert_eq!(
+        mistral_reqs.len(),
+        1,
+        "second request during cooldown should skip mistral-vibe"
+    );
+
+    // 3. Reset; 401 -> failover to openrouter, marks auth_expired, skips next request.
+    router.state.runtime.clear_backend_state("mistral-vibe");
+    mistral_mock.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .set_body_json(serde_json::json!({"error": {"message": "unauthorized"}})),
+        )
+        .mount(&mistral_mock)
+        .await;
+
+    let r5 = send_chat().await;
+    assert_eq!(r5.status(), 200);
+    assert!(r5.text().await.unwrap().contains("from-openrouter"));
+    assert!(router.state.runtime.is_auth_expired("mistral-vibe"));
+
+    let r6 = send_chat().await;
+    assert_eq!(r6.status(), 200);
+    assert!(r6.text().await.unwrap().contains("from-openrouter"));
+
+    let mistral_reqs: Vec<_> = mistral_mock
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == "/v1/chat/completions")
+        .collect();
+    assert_eq!(
+        mistral_reqs.len(),
+        1,
+        "request after 401 should skip auth_expired mistral-vibe"
+    );
+
+    // 4. Reset; 403 on inference -> relayed immediately as 403 (NO failover, NOT auth_expired).
+    router.state.runtime.clear_backend_state("mistral-vibe");
+    mistral_mock.reset().await;
+    openrouter_mock.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(serde_json::json!({"error": {"message": "forbidden by policy"}})),
+        )
+        .mount(&mistral_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ok_openrouter())
+        .mount(&openrouter_mock)
+        .await;
+
+    let r7 = send_chat().await;
+    assert_eq!(r7.status(), 403);
+    assert!(r7.text().await.unwrap().contains("forbidden by policy"));
+    assert!(
+        !router.state.runtime.is_auth_expired("mistral-vibe"),
+        "403 must not mark auth_expired"
+    );
+    assert!(
+        openrouter_mock
+            .received_requests()
+            .await
+            .unwrap()
+            .is_empty(),
+        "403 must not fail over to openrouter"
+    );
+}
+
+#[tokio::test]
+async fn all_targets_hard_excluded_returns_503_with_reasons() {
+    let mock_a = MockServer::start().await;
+    let mock_b = MockServer::start().await;
+    let router = TestRouter::start("").await;
+
+    for (name, ptype, uri) in [
+        ("mistral-vibe", "mistral", mock_a.uri()),
+        ("openrouter", "openrouter", mock_b.uri()),
+    ] {
+        let resp = router
+            .client
+            .post(router.url("/admin/backends"))
+            .bearer_auth(&router.admin_token)
+            .json(&serde_json::json!({
+                "name": name,
+                "provider_type": ptype,
+                "base_url": uri,
+                "api_key": "sk-test"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+    }
+
+    let resp = router
+        .client
+        .post(router.url("/admin/models"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "m",
+            "targets": [
+                { "backend": "mistral-vibe", "priority": 0 },
+                { "backend": "openrouter", "priority": 1 }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    router.state.runtime.record_budget_exhausted("mistral-vibe");
+    router.state.runtime.mark_auth_expired("openrouter");
+
+    let (token, _) = router.create_token().await;
+    let resp = router
+        .client
+        .post(router.url("/v1/chat/completions"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    let msg = body["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("mistral-vibe"), "missing mistral-vibe: {msg}");
+    assert!(
+        msg.contains("budget exhausted"),
+        "missing budget exhausted reason: {msg}"
+    );
+    assert!(msg.contains("openrouter"), "missing openrouter: {msg}");
+    assert!(
+        msg.contains("auth expired"),
+        "missing auth expired reason: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn oversized_429_error_body_still_fails_over() {
+    let p0 = MockServer::start().await;
+    let p1 = MockServer::start().await;
+    let router = TestRouter::start("").await;
+
+    for (name, uri) in [("p0", p0.uri()), ("p1", p1.uri())] {
+        let resp = router
+            .client
+            .post(router.url("/admin/backends"))
+            .bearer_auth(&router.admin_token)
+            .json(&serde_json::json!({
+                "name": name,
+                "provider_type": "openai",
+                "base_url": uri,
+                "api_key": "sk-test"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+    }
+
+    let resp = router
+        .client
+        .post(router.url("/admin/models"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "m",
+            "targets": [
+                { "backend": "p0", "priority": 0 },
+                { "backend": "p1", "priority": 1 }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    let big_body = "x".repeat(128 * 1024);
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(429).set_body_string(big_body))
+        .mount(&p0)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "ok-p1",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "from-p1"}, "finish_reason": "stop"}]
+        })))
+        .mount(&p1)
+        .await;
+
+    let (token, _) = router.create_token().await;
+    let resp = router
+        .client
+        .post(router.url("/v1/chat/completions"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(resp.text().await.unwrap().contains("from-p1"));
+}
+
+#[tokio::test]
+async fn mistral_vibe_request_sends_metadata_and_x_affinity() {
+    let mistral_mock = MockServer::start().await;
+    let router = TestRouter::start("").await;
+
+    let resp = router
+        .client
+        .post(router.url("/admin/backends"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "mistral-vibe",
+            "provider_type": "mistral",
+            "base_url": mistral_mock.uri(),
+            "api_key": "sk-vibe-key",
+            "provider_config": { "auth_mode": "vibe_login" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    let resp = router
+        .client
+        .post(router.url("/admin/models"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "devstral",
+            "targets": [{ "backend": "mistral-vibe" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "chatcmpl-1",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]
+        })))
+        .mount(&mistral_mock)
+        .await;
+
+    let (token, _) = router.create_token().await;
+    let resp = router
+        .client
+        .post(router.url("/v1/chat/completions"))
+        .bearer_auth(&token)
+        .header("x-session-id", "my-sess")
+        .json(&serde_json::json!({
+            "model": "devstral",
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let reqs = mistral_mock.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 1);
+    let req = &reqs[0];
+
+    let affinity = req
+        .headers
+        .get("x-affinity")
+        .expect("x-affinity header present")
+        .to_str()
+        .unwrap();
+    assert!(
+        uuid::Uuid::parse_str(affinity).is_ok(),
+        "x-affinity must be a UUID, got {affinity}"
+    );
+
+    let ua = req
+        .headers
+        .get("user-agent")
+        .expect("user-agent header present")
+        .to_str()
+        .unwrap();
+    assert_eq!(ua, "mistral-client-python/Mistral-Vibe/3.2.0");
+
+    let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+    assert_eq!(body["metadata"]["session_id"].as_str(), Some(affinity));
+    assert_eq!(body["metadata"]["call_source"].as_str(), Some("vibe_code"));
+}
+
+#[tokio::test]
+async fn session_stickiness_responses_anthropic_and_failover_stays_on_latest() {
+    // Part A: Anthropic /v1/messages with metadata.user_id pins across same-priority targets.
+    let anth_a = MockServer::start().await;
+    let anth_b = MockServer::start().await;
+    let router = TestRouter::start("").await;
+
+    for (name, uri) in [("anth-a", anth_a.uri()), ("anth-b", anth_b.uri())] {
+        let resp = router
+            .client
+            .post(router.url("/admin/backends"))
+            .bearer_auth(&router.admin_token)
+            .json(&serde_json::json!({
+                "name": name,
+                "provider_type": "anthropic",
+                "base_url": uri,
+                "api_key": "sk-ant-test"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+    }
+
+    let resp = router
+        .client
+        .post(router.url("/admin/models"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "claude-sticky",
+            "targets": [
+                { "backend": "anth-a", "weight": 1, "priority": 0 },
+                { "backend": "anth-b", "weight": 1, "priority": 0 }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    for (mock, label) in [(&anth_a, "from-anth-a"), (&anth_b, "from-anth-b")] {
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": label}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 5, "output_tokens": 2}
+            })))
+            .mount(mock)
+            .await;
+    }
+
+    let (token, _) = router.create_token().await;
+    let mut first_label = None;
+    for _ in 0..4 {
+        let r = router
+            .client
+            .post(router.url("/v1/messages"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "model": "claude-sticky",
+                "max_tokens": 16,
+                "metadata": { "user_id": "user-anth-42" },
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let text = r.text().await.unwrap();
+        let label = if text.contains("from-anth-a") {
+            "anth-a"
+        } else {
+            "anth-b"
+        };
+        if let Some(prev) = first_label {
+            assert_eq!(label, prev, "anthropic session must stay pinned");
+        } else {
+            first_label = Some(label);
+        }
+    }
+
+    // Part B: Responses /v1/responses (non-streaming and streaming SSE response.created)
+    // pins previous_response_id chain to the same target.
+    let resp_a = MockServer::start().await;
+    let resp_b = MockServer::start().await;
+    for (name, uri) in [("resp-a", resp_a.uri()), ("resp-b", resp_b.uri())] {
+        let resp = router
+            .client
+            .post(router.url("/admin/backends"))
+            .bearer_auth(&router.admin_token)
+            .json(&serde_json::json!({
+                "name": name,
+                "provider_type": "openai",
+                "base_url": uri,
+                "api_key": "sk-oai"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+    }
+
+    let resp = router
+        .client
+        .post(router.url("/admin/models"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "gpt-resp",
+            "targets": [
+                { "backend": "resp-a", "weight": 1, "priority": 0 },
+                { "backend": "resp-b", "weight": 1, "priority": 0 }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    // Non-streaming turn 1 -> returns id "resp_ns_1"
+    for (mock, label) in [(&resp_a, "resp-a"), (&resp_b, "resp-b")] {
+        let lbl = label.to_string();
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(move |req: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                if body.get("stream").and_then(|v| v.as_bool()) == Some(true) {
+                    let sse = format!(
+                        "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_sse_1\",\"status\":\"in_progress\"}}}}\n\n\
+                         event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_sse_1\",\"status\":\"completed\",\"output_text\":\"{lbl}\",\"usage\":{{\"input_tokens\":5,\"output_tokens\":2}}}}}}\n\n"
+                    );
+                    ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream")
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "id": "resp_ns_1",
+                        "status": "completed",
+                        "output_text": lbl,
+                        "usage": {"input_tokens": 5, "output_tokens": 2}
+                    }))
+                }
+            })
+            .mount(mock)
+            .await;
+    }
+
+    // Non-streaming chain: turn 1 -> turn 2..4 with previous_response_id = "resp_ns_1"
+    let t1 = router
+        .client
+        .post(router.url("/v1/responses"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({"model": "gpt-resp", "input": "turn 1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(t1.status(), 200);
+    let t1_json: serde_json::Value = t1.json().await.unwrap();
+    let ns_owner = t1_json["output_text"].as_str().unwrap().to_string();
+
+    for _ in 0..3 {
+        let follow = router
+            .client
+            .post(router.url("/v1/responses"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "model": "gpt-resp",
+                "input": "follow up",
+                "previous_response_id": "resp_ns_1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(follow.status(), 200);
+        let f_json: serde_json::Value = follow.json().await.unwrap();
+        assert_eq!(
+            f_json["output_text"].as_str().unwrap(),
+            ns_owner,
+            "non-streaming previous_response_id must stay pinned"
+        );
+    }
+
+    // Streaming SSE chain: turn 1 (stream: true) -> response.created pins resp_sse_1
+    let s1 = router
+        .client
+        .post(router.url("/v1/responses"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "model": "gpt-resp",
+            "input": "stream turn 1",
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s1.status(), 200);
+    let s1_body = s1.text().await.unwrap();
+    let sse_owner = if s1_body.contains("resp-a") {
+        "resp-a"
+    } else {
+        "resp-b"
+    };
+
+    for _ in 0..3 {
+        let follow = router
+            .client
+            .post(router.url("/v1/responses"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "model": "gpt-resp",
+                "input": "follow up sse",
+                "previous_response_id": "resp_sse_1"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(follow.status(), 200);
+        let f_json: serde_json::Value = follow.json().await.unwrap();
+        assert_eq!(
+            f_json["output_text"].as_str().unwrap(),
+            sse_owner,
+            "streaming response.created previous_response_id must stay pinned"
+        );
+    }
+
+    // Part C: Mid-session failover from priority-0 to priority-1 (via 429 on turn 2):
+    // turn 3 stays on priority-1 even after priority-0's cooldown expires.
+    let p0 = MockServer::start().await;
+    let p1 = MockServer::start().await;
+    for (name, uri) in [("fail-p0", p0.uri()), ("fail-p1", p1.uri())] {
+        let resp = router
+            .client
+            .post(router.url("/admin/backends"))
+            .bearer_auth(&router.admin_token)
+            .json(&serde_json::json!({
+                "name": name,
+                "provider_type": "openai",
+                "base_url": uri,
+                "api_key": "sk-test"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+    }
+    let resp = router
+        .client
+        .post(router.url("/admin/models"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "sticky-failover-model",
+            "targets": [
+                { "backend": "fail-p0", "priority": 0 },
+                { "backend": "fail-p1", "priority": 1 }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "c-p0",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "from-p0"}, "finish_reason": "stop"}]
+        })))
+        .mount(&p0)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "c-p1",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "from-p1"}, "finish_reason": "stop"}]
+        })))
+        .mount(&p1)
+        .await;
+
+    // Turn 1: hits p0
+    let turn1 = router
+        .client
+        .post(router.url("/v1/chat/completions"))
+        .bearer_auth(&token)
+        .header("x-session-id", "failover-sess")
+        .json(&serde_json::json!({
+            "model": "sticky-failover-model",
+            "messages": [{"role": "user", "content": "turn 1"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(turn1.status(), 200);
+    assert!(turn1.text().await.unwrap().contains("from-p0"));
+
+    // Turn 2: p0 returns 429 (Retry-After: 1) -> fails over to p1 and re-pins to p1.
+    p0.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1"))
+        .mount(&p0)
+        .await;
+    let turn2 = router
+        .client
+        .post(router.url("/v1/chat/completions"))
+        .bearer_auth(&token)
+        .header("x-session-id", "failover-sess")
+        .json(&serde_json::json!({
+            "model": "sticky-failover-model",
+            "messages": [{"role": "user", "content": "turn 2"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(turn2.status(), 200);
+    assert!(turn2.text().await.unwrap().contains("from-p1"));
+
+    // Wait for p0's 1s cooldown to expire and make p0 healthy again.
+    tokio::time::sleep(std::time::Duration::from_millis(1150)).await;
+    p0.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "c-p0-again",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "from-p0"}, "finish_reason": "stop"}]
+        })))
+        .mount(&p0)
+        .await;
+
+    // Turn 3: must stay pinned on p1 even though p0 is eligible again.
+    let turn3 = router
+        .client
+        .post(router.url("/v1/chat/completions"))
+        .bearer_auth(&token)
+        .header("x-session-id", "failover-sess")
+        .json(&serde_json::json!({
+            "model": "sticky-failover-model",
+            "messages": [{"role": "user", "content": "turn 3"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(turn3.status(), 200);
+    assert!(
+        turn3.text().await.unwrap().contains("from-p1"),
+        "turn 3 must stay pinned on p1 after failover"
+    );
+
+    // Part D: QoS shed to fallback_only target does NOT pin the session to fallback_only.
+    let model_cfg = "[[models]]\nname = \"shed-no-pin\"\n\
+                     [models.qos]\nmax_wait_ms = 200\n\
+                     [[models.targets]]\nbackend = \"moe-local\"\n\
+                     [[models.targets]]\nbackend = \"openrouter\"\nfallback_only = true\n";
+    let (shed_router, _local, _remote) = shed_setup(400, model_cfg).await;
+    let (shed_tok, _) = shed_router.create_token().await;
+
+    let hold = tokio::spawn({
+        let client = shed_router.client.clone();
+        let url = shed_router.url("/v1/chat/completions");
+        let tok = shed_tok.clone();
+        async move {
+            client
+                .post(url)
+                .bearer_auth(&tok)
+                .json(&serde_json::json!({
+                    "model": "shed-no-pin",
+                    "messages": [{"role": "user", "content": "hold"}]
+                }))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    // Shed request with x-session-id: shed-sess -> served by fallback_only openrouter.
+    let shed_resp = shed_router
+        .client
+        .post(shed_router.url("/v1/chat/completions"))
+        .bearer_auth(&shed_tok)
+        .header("x-session-id", "shed-sess")
+        .json(&serde_json::json!({
+            "model": "shed-no-pin",
+            "messages": [{"role": "user", "content": "shed me"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shed_resp.status(), 200);
+    assert!(shed_resp.text().await.unwrap().contains("from-openrouter"));
+
+    // Wait for local device to be free again.
+    let _ = hold.await.unwrap();
+
+    // Next request with same x-session-id must go back to moe-local (not pinned to fallback_only).
+    let after_shed = shed_router
+        .client
+        .post(shed_router.url("/v1/chat/completions"))
+        .bearer_auth(&shed_tok)
+        .header("x-session-id", "shed-sess")
+        .json(&serde_json::json!({
+            "model": "shed-no-pin",
+            "messages": [{"role": "user", "content": "back to local"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_shed.status(), 200);
+    let after_body = after_shed.text().await.unwrap();
+    assert!(
+        !after_body.contains("from-openrouter"),
+        "fallback_only target must not pin session: {after_body}"
+    );
+}
+
+#[tokio::test]
+async fn fal_provider_target_auto_converts_and_sends_key_auth() {
+    let fal_mock = MockServer::start().await;
+    let router = TestRouter::start("").await;
+
+    let resp = router
+        .client
+        .post(router.url("/admin/backends"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "fal-cloud",
+            "provider_type": "fal",
+            "base_url": fal_mock.uri(),
+            "api_key": "fal-secret-key"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    let gen_url = format!("{}/fal-ai/flux/schnell", fal_mock.uri());
+    let edit_url = format!("{}/fal-ai/flux/edit", fal_mock.uri());
+    let resp = router
+        .client
+        .post(router.url("/admin/models"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "flux",
+            "model_type": "image-generation",
+            "targets": [{
+                "backend": "fal-cloud",
+                "url": gen_url,
+                "edit_url": edit_url
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    Mock::given(method("POST"))
+        .and(path("/fal-ai/flux/schnell"))
+        .and(header("authorization", "Key fal-secret-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "images": [{"url": "https://cdn.example/gen.png", "content_type": "image/png"}]
+        })))
+        .mount(&fal_mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/fal-ai/flux/edit"))
+        .and(header("authorization", "Key fal-secret-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "images": [{"url": "https://cdn.example/edit.png", "content_type": "image/png"}]
+        })))
+        .mount(&fal_mock)
+        .await;
+
+    let (token, _) = router.create_token().await;
+
+    // Generate request
+    let gen_resp = router
+        .client
+        .post(router.url("/v1/images/generations"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "model": "flux",
+            "prompt": "a red fox",
+            "response_format": "url"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gen_resp.status(), 200);
+    let gen_json: serde_json::Value = gen_resp.json().await.unwrap();
+    assert_eq!(
+        gen_json["data"][0]["url"].as_str(),
+        Some("https://cdn.example/gen.png")
+    );
+
+    // Edit request (JSON /v1/images with input_references)
+    let edit_resp = router
+        .client
+        .post(router.url("/v1/images"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "model": "flux",
+            "prompt": "make it blue",
+            "response_format": "url",
+            "input_references": [{"image_url": {"url": "https://cdn.example/src.png"}}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(edit_resp.status(), 200);
+    let edit_json: serde_json::Value = edit_resp.json().await.unwrap();
+    assert_eq!(
+        edit_json["data"][0]["url"].as_str(),
+        Some("https://cdn.example/edit.png")
+    );
 }

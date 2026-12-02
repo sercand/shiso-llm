@@ -25,6 +25,10 @@ pub enum AppError {
     /// capacity is busy, not the caller over quota, and it is retryable.
     #[error("{0}")]
     DeadlineExceeded(String),
+    /// All eligible backends were excluded pre-flight (e.g. budget exhausted,
+    /// expired credentials, or missing API keys).
+    #[error("{0}")]
+    ServiceUnavailable(String),
     #[error("not found")]
     NotFound,
     #[error("{0}")]
@@ -46,7 +50,9 @@ impl AppError {
                 StatusCode::NOT_FOUND
             }
             AppError::Conflict(_) => StatusCode::CONFLICT,
-            AppError::DeadlineExceeded(_) => StatusCode::SERVICE_UNAVAILABLE,
+            AppError::DeadlineExceeded(_) | AppError::ServiceUnavailable(_) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             AppError::BadGateway(_) => StatusCode::BAD_GATEWAY,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -63,6 +69,7 @@ impl AppError {
             }
             AppError::Conflict(_) => "invalid_request_error",
             AppError::DeadlineExceeded(_) => "overloaded_error",
+            AppError::ServiceUnavailable(_) => "service_unavailable",
             AppError::BadGateway(_) => "api_error",
             AppError::Internal(_) => "api_error",
         }

@@ -686,8 +686,19 @@ pub async fn poll_backend_budget(state: &AppState, backend: &Backend) -> Option<
                 error = %msg,
                 "transient budget poll error"
             );
+            // Preserve an existing `Exhausted` status (e.g. set immediately on
+            // an upstream 402) so a transient poll failure does not re-enable
+            // an exhausted backend.
+            let was_exhausted = state
+                .runtime
+                .budget(&backend.name)
+                .is_some_and(|b| b.status == BudgetStatus::Exhausted);
             BudgetSnapshot {
-                status: BudgetStatus::Error,
+                status: if was_exhausted {
+                    BudgetStatus::Exhausted
+                } else {
+                    BudgetStatus::Error
+                },
                 remaining_usd: None,
                 limit_usd: None,
                 usage_pct: None,
