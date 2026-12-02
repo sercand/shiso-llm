@@ -36,6 +36,8 @@ pub mod logging;
 pub(crate) mod models_endpoint;
 /// Multipart body parser for transcription requests.
 pub(crate) mod multipart;
+/// Typed upstream provider drivers and configuration.
+pub mod providers;
 /// Request proxy handler and upstream dispatch.
 pub(crate) mod proxy;
 /// Fair queuing and gang scheduling.
