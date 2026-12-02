@@ -151,6 +151,7 @@ fn admin_ui_routes() -> Router<AppState> {
     Router::new()
         .route("/admin", get(admin::ui_redirect))
         .route("/admin/ui", get(admin::ui_page))
+        .route("/admin/ui/{*path}", get(admin::ui_asset))
 }
 
 /// Runs the router with the given command-line arguments.

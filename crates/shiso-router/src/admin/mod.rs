@@ -1,6 +1,6 @@
 //! Admin API handlers. Everything here sits behind
 //! `auth::require_admin_token`; the JSON surface is complete enough to
-//! power an external UI (see also `assets/admin.html`).
+//! power an external UI (see also `assets/admin/`).
 
 mod active;
 mod backends;
@@ -24,5 +24,5 @@ pub(crate) use logs::ms_to_rfc3339;
 pub(crate) use logs::{get_log, list_logs};
 pub(crate) use models::{create_model, delete_model, get_model, list_models, replace_model};
 pub(crate) use playground::playground;
-pub(crate) use ui::{ui_page, ui_redirect};
+pub(crate) use ui::{ui_asset, ui_page, ui_redirect};
 pub(crate) use usage::{backend_usage, model_usage, usage_summary};

@@ -3033,6 +3033,46 @@ async fn admin_ui_is_served_without_auth() {
     let body = resp.text().await.unwrap();
     assert!(body.contains("shiso router"));
 
+    // Embedded static assets (CSS + ES modules) are served with no-store and
+    // unknown paths return 404.
+    let css = router
+        .client
+        .get(router.url("/admin/ui/shiso.css"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(css.status(), 200);
+    assert!(
+        css.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/css")
+    );
+    assert_eq!(css.headers()["cache-control"], "no-store");
+
+    let js = router
+        .client
+        .get(router.url("/admin/ui/views/models.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(js.status(), 200);
+    assert!(
+        js.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/javascript")
+    );
+    assert_eq!(js.headers()["cache-control"], "no-store");
+
+    let missing = router
+        .client
+        .get(router.url("/admin/ui/does-not-exist.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+
     // /admin redirects to the page.
     let resp = router
         .client
