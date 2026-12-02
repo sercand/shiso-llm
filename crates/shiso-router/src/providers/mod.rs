@@ -480,13 +480,9 @@ pub(crate) fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     if let Ok(secs) = raw.parse::<u64>() {
         return Some(Duration::from_secs(secs));
     }
-    if let Ok(secs) = raw.parse::<f64>()
-        && secs.is_finite()
-        && secs >= 0.0
-    {
-        return Some(Duration::from_secs_f64(secs));
-    }
-    None
+    raw.parse::<f64>()
+        .ok()
+        .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
 }
 
 /// Default HTTP status classification shared by provider drivers.
@@ -691,6 +687,18 @@ mod tests {
             FailureClass::RateLimited {
                 retry_after: Some(Duration::from_secs(7)),
             }
+        );
+
+        // Overflowing float Retry-After must not panic; returns None.
+        let mut overflow_headers = HeaderMap::new();
+        overflow_headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1e30"));
+        assert_eq!(
+            ProviderType::Openai.driver().classify_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &overflow_headers,
+                br#"{"error":{"message":"Rate limit reached"}}"#,
+            ),
+            FailureClass::RateLimited { retry_after: None }
         );
 
         // Any provider: 401 -> AuthExpired, 403 -> ClientError, 503 -> ServerError
