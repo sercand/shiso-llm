@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +26,116 @@ const BASE_RATE_LIMIT_BACKOFF_SECS: u64 = 15;
 
 /// Ceiling for exponential rate-limit backoff in seconds.
 const MAX_RATE_LIMIT_BACKOFF_SECS: u64 = 60;
+
+/// Default interval between Mistral PKCE login status polls in milliseconds.
+const DEFAULT_LOGIN_POLL_INTERVAL_MS: u64 = 3_000;
+
+/// Lifecycle state of an interactive OAuth login flow for a backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginState {
+    /// No login flow is active.
+    #[default]
+    Idle,
+    /// Login flow is awaiting user approval in the browser.
+    Pending,
+    /// Login flow succeeded and credentials were persisted.
+    Completed,
+    /// Login flow expired before the user completed sign-in.
+    Expired,
+    /// User or upstream denied the login request.
+    Denied,
+    /// Login flow terminated due to an error.
+    Error,
+}
+
+/// Admin API snapshot of a backend's interactive OAuth login flow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginStatusView {
+    /// Current login lifecycle state.
+    pub status: LoginState,
+    /// Browser URL the operator should open to approve sign-in, when pending.
+    pub sign_in_url: Option<String>,
+    /// RFC3339 UTC timestamp when the sign-in session expires, when pending.
+    pub expires_at: Option<String>,
+    /// Error or failure detail, if any.
+    pub error: Option<String>,
+}
+
+impl LoginStatusView {
+    /// Returns the default idle status view.
+    pub fn idle() -> Self {
+        Self {
+            status: LoginState::Idle,
+            sign_in_url: None,
+            expires_at: None,
+            error: None,
+        }
+    }
+
+    /// Returns a pending status view with the browser sign-in URL and expiry.
+    pub fn pending(sign_in_url: String, expires_at: String) -> Self {
+        Self {
+            status: LoginState::Pending,
+            sign_in_url: Some(sign_in_url),
+            expires_at: Some(expires_at),
+            error: None,
+        }
+    }
+
+    /// Returns a completed status view.
+    pub fn completed() -> Self {
+        Self {
+            status: LoginState::Completed,
+            sign_in_url: None,
+            expires_at: None,
+            error: None,
+        }
+    }
+
+    /// Returns an expired status view with an optional detail message.
+    pub fn expired(error: Option<String>) -> Self {
+        Self {
+            status: LoginState::Expired,
+            sign_in_url: None,
+            expires_at: None,
+            error,
+        }
+    }
+
+    /// Returns a denied status view with an optional detail message.
+    pub fn denied(error: Option<String>) -> Self {
+        Self {
+            status: LoginState::Denied,
+            sign_in_url: None,
+            expires_at: None,
+            error,
+        }
+    }
+
+    /// Returns an error status view with a detail message.
+    pub fn error(message: String) -> Self {
+        Self {
+            status: LoginState::Error,
+            sign_in_url: None,
+            expires_at: None,
+            error: Some(message),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LoginSession {
+    generation: u64,
+    status: LoginStatusView,
+    cancel_handle: Option<tokio::task::AbortHandle>,
+}
+
+#[derive(Debug, Default)]
+struct LoginStore {
+    next_gen: u64,
+    sessions: HashMap<String, LoginSession>,
+}
 
 /// Authentication health of a backend as reported by the admin API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,11 +269,13 @@ impl SessionAffinity {
     }
 }
 
-/// Mutable per-backend health, budget, cooldown, and session affinity state.
+/// Mutable per-backend health, budget, cooldown, login, and session affinity state.
 #[derive(Debug)]
 pub struct ProviderRuntime {
     backends: RwLock<HashMap<String, BackendRuntimeState>>,
     affinity: Mutex<SessionAffinity>,
+    logins: Mutex<LoginStore>,
+    login_poll_interval_ms: AtomicU64,
 }
 
 impl ProviderRuntime {
@@ -171,7 +284,93 @@ impl ProviderRuntime {
         Self {
             backends: RwLock::new(HashMap::new()),
             affinity: Mutex::new(SessionAffinity::new(session_ttl)),
+            logins: Mutex::new(LoginStore::default()),
+            login_poll_interval_ms: AtomicU64::new(DEFAULT_LOGIN_POLL_INTERVAL_MS),
         }
+    }
+
+    /// Returns the configured polling interval for Mistral PKCE login flows.
+    pub fn login_poll_interval(&self) -> Duration {
+        Duration::from_millis(self.login_poll_interval_ms.load(Ordering::Relaxed))
+    }
+
+    /// Overrides the polling interval for Mistral PKCE login flows (primarily for tests).
+    pub fn set_login_poll_interval(&self, interval: Duration) {
+        let ms = interval.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
+        self.login_poll_interval_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Returns the current interactive login status for `backend`.
+    pub fn login_status(&self, backend: &str) -> LoginStatusView {
+        self.logins
+            .lock()
+            .expect("runtime logins lock poisoned")
+            .sessions
+            .get(backend)
+            .map_or_else(LoginStatusView::idle, |s| s.status.clone())
+    }
+
+    /// Starts a new pending login session for `backend`, aborting any prior
+    /// in-flight login task, and returns its monotonic generation token.
+    pub fn begin_login(&self, backend: &str, sign_in_url: String, expires_at: String) -> u64 {
+        let mut store = self.logins.lock().expect("runtime logins lock poisoned");
+        if let Some(prev) = store.sessions.remove(backend)
+            && let Some(handle) = prev.cancel_handle
+        {
+            handle.abort();
+        }
+        store.next_gen = store.next_gen.wrapping_add(1);
+        let generation = store.next_gen;
+        store.sessions.insert(
+            backend.to_string(),
+            LoginSession {
+                generation,
+                status: LoginStatusView::pending(sign_in_url, expires_at),
+                cancel_handle: None,
+            },
+        );
+        generation
+    }
+
+    /// Attaches the background polling task's abort handle to an active login
+    /// session if it still matches `generation`; otherwise aborts `handle`.
+    pub fn attach_login_handle(
+        &self,
+        backend: &str,
+        generation: u64,
+        handle: tokio::task::AbortHandle,
+    ) {
+        let mut store = self.logins.lock().expect("runtime logins lock poisoned");
+        if let Some(session) = store.sessions.get_mut(backend)
+            && session.generation == generation
+        {
+            session.cancel_handle = Some(handle);
+            return;
+        }
+        handle.abort();
+    }
+
+    /// Records the terminal status of a login session if it still matches `generation`.
+    pub fn finish_login(&self, backend: &str, generation: u64, status: LoginStatusView) {
+        let mut store = self.logins.lock().expect("runtime logins lock poisoned");
+        if let Some(session) = store.sessions.get_mut(backend)
+            && session.generation == generation
+        {
+            session.status = status;
+            session.cancel_handle = None;
+        }
+    }
+
+    /// Cancels any active login session for `backend`, aborting its polling task,
+    /// and returns [`LoginStatusView::idle`].
+    pub fn cancel_login(&self, backend: &str) -> LoginStatusView {
+        let mut store = self.logins.lock().expect("runtime logins lock poisoned");
+        if let Some(prev) = store.sessions.remove(backend)
+            && let Some(handle) = prev.cancel_handle
+        {
+            handle.abort();
+        }
+        LoginStatusView::idle()
     }
 
     /// Evaluates whether `backend` is eligible to serve a request at `now`.
@@ -356,12 +555,29 @@ impl ProviderRuntime {
         map.remove(backend);
     }
 
-    /// Removes runtime state and affinity pins for any backend not present in `keep`.
+    /// Removes runtime state, login sessions, and affinity pins for any backend not present in `keep`.
     pub fn prune_backends(&self, keep: &HashSet<String>) {
         self.backends
             .write()
             .expect("runtime backends lock poisoned")
             .retain(|name, _| keep.contains(name));
+
+        {
+            let mut store = self.logins.lock().expect("runtime logins lock poisoned");
+            let removed: Vec<String> = store
+                .sessions
+                .keys()
+                .filter(|name| !keep.contains(*name))
+                .cloned()
+                .collect();
+            for name in removed {
+                if let Some(session) = store.sessions.remove(&name)
+                    && let Some(handle) = session.cancel_handle
+                {
+                    handle.abort();
+                }
+            }
+        }
 
         let mut affinity = self
             .affinity

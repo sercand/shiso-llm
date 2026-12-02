@@ -14,7 +14,8 @@ pub(crate) mod usage;
 
 pub(crate) use active::list_active;
 pub(crate) use backends::{
-    create_backend, delete_backend, get_backend, list_backends, update_backend,
+    cancel_backend_login, create_backend, delete_backend, get_backend, get_backend_login_status,
+    list_backends, list_providers, refresh_backend_budget, start_backend_login, update_backend,
 };
 pub(crate) use groups::{create_group, delete_group, get_group, list_groups, replace_group};
 pub(crate) use keys::{create_token, delete_token, get_token, list_tokens, update_token};

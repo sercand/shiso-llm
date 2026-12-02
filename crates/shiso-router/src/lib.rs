@@ -236,6 +236,7 @@ fn admin_routes(state: AppState) -> Router<AppState> {
                 .delete(admin::delete_model),
         )
         .route("/admin/models/{name}/usage", get(admin::model_usage))
+        .route("/admin/providers", get(admin::list_providers))
         .route(
             "/admin/backends",
             get(admin::list_backends).post(admin::create_backend),
@@ -245,6 +246,22 @@ fn admin_routes(state: AppState) -> Router<AppState> {
             get(admin::get_backend)
                 .patch(admin::update_backend)
                 .delete(admin::delete_backend),
+        )
+        .route(
+            "/admin/backends/{name}/login/start",
+            post(admin::start_backend_login),
+        )
+        .route(
+            "/admin/backends/{name}/login/status",
+            get(admin::get_backend_login_status),
+        )
+        .route(
+            "/admin/backends/{name}/login/cancel",
+            post(admin::cancel_backend_login),
+        )
+        .route(
+            "/admin/backends/{name}/refresh-budget",
+            post(admin::refresh_backend_budget),
         )
         .route("/admin/backends/{name}/usage", get(admin::backend_usage))
         .route(

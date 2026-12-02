@@ -12,13 +12,14 @@ pub mod anthropic;
 pub mod fal;
 pub mod generic;
 pub mod mistral;
+pub mod mistral_login;
 pub mod openai;
 pub mod openrouter;
 pub mod runtime;
 
 pub use runtime::{
-    AuthStatus, BackendRuntimeView, Eligibility, ProviderRuntime, poll_backend_budget,
-    spawn_budget_poller,
+    AuthStatus, BackendRuntimeView, Eligibility, LoginState, LoginStatusView, ProviderRuntime,
+    poll_backend_budget, spawn_budget_poller,
 };
 
 use std::collections::BTreeMap;

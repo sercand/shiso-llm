@@ -21,6 +21,7 @@ struct TestRouter {
     admin_token: String,
     client: reqwest::Client,
     sqlite_path: PathBuf,
+    state: AppState,
     _tmp: tempfile::TempDir,
 }
 #[derive(serde::Deserialize, Default)]
@@ -227,7 +228,7 @@ impl TestRouter {
         seed_test_db(&db, config_body);
         let (log_sink, _log_writer) = shiso_router::logging::start_writer(db.clone());
         let state = AppState::from_config(&cfg, db, log_sink).unwrap();
-        let app = shiso_router::build_router(state);
+        let app = shiso_router::build_router(state.clone());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -239,6 +240,7 @@ impl TestRouter {
             admin_token,
             client: reqwest::Client::new(),
             sqlite_path,
+            state,
             _tmp: tmp,
         }
     }
@@ -266,7 +268,7 @@ impl TestRouter {
         let (log_sink, _log_writer) = shiso_router::logging::start_writer(db.clone());
         let state = AppState::from_config(&cfg, db, log_sink).unwrap();
         let app = shiso_router::build_router(state.clone());
-        let admin_app = shiso_router::build_admin_router(state);
+        let admin_app = shiso_router::build_admin_router(state.clone());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -285,6 +287,7 @@ impl TestRouter {
                 admin_token,
                 client: reqwest::Client::new(),
                 sqlite_path,
+                state,
                 _tmp: tmp,
             },
             admin_addr,
@@ -6406,4 +6409,544 @@ async fn budget_poll_background_poller_populates_due_backends_and_skips_expired(
     assert!(state.runtime.budget("or-expired").is_none());
 
     handle.abort();
+}
+
+#[tokio::test]
+async fn mistral_pkce_login_round_trip_persists_key_and_clears_expiry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+
+    let mock = MockServer::start().await;
+    let captured_challenge: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let challenge_for_init = Arc::clone(&captured_challenge);
+    let mock_uri = mock.uri();
+
+    Mock::given(method("POST"))
+        .and(path("/vibe/sign-in"))
+        .respond_with(move |req: &Request| {
+            let body: serde_json::Value = req.body_json().expect("json init body");
+            assert_eq!(body["code_challenge_method"], "S256");
+            let challenge = body["code_challenge"]
+                .as_str()
+                .expect("code_challenge string")
+                .to_string();
+            assert!(!challenge.is_empty());
+            *challenge_for_init.lock().unwrap() = Some(challenge);
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "process_id": "proc-123",
+                "sign_in_url": "https://chat.mistral.ai/vibe/sign-in?process_id=proc-123",
+                "poll_url": format!("{mock_uri}/vibe/sign-in/proc-123/poll"),
+                "expires_at": "2099-01-01T00:00:00Z"
+            }))
+        })
+        .mount(&mock)
+        .await;
+
+    let poll_calls = Arc::new(AtomicUsize::new(0));
+    let poll_calls_clone = Arc::clone(&poll_calls);
+    Mock::given(method("GET"))
+        .and(path("/vibe/sign-in/proc-123/poll"))
+        .respond_with(move |_req: &Request| {
+            let n = poll_calls_clone.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "status": "pending"
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "status": "completed",
+                    "exchange_token": "exch-tok-999"
+                }))
+            }
+        })
+        .mount(&mock)
+        .await;
+
+    let challenge_for_exchange = Arc::clone(&captured_challenge);
+    Mock::given(method("POST"))
+        .and(path("/vibe/sign-in/proc-123/exchange"))
+        .respond_with(move |req: &Request| {
+            let body: serde_json::Value = req.body_json().expect("json exchange body");
+            assert_eq!(body["exchange_token"], "exch-tok-999");
+            let verifier = body["code_verifier"]
+                .as_str()
+                .expect("code_verifier string");
+            let expected = challenge_for_exchange
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("captured challenge");
+            let computed =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier));
+            assert_eq!(
+                computed, expected,
+                "PKCE S256 verifier must match challenge"
+            );
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "api_key": "mstrl_fresh"
+            }))
+        })
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/billing/budget"))
+        .and(header("authorization", "Bearer mstrl_fresh"))
+        .and(header("api-key", "mstrl_fresh"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "vibe_budget": {
+                "currency": "USD",
+                "initial_budget": 50.0,
+                "usage_percentage": 10.0,
+                "reset_at": "2027-01-01T00:00:00Z",
+                "payg_enabled": false
+            }
+        })))
+        .mount(&mock)
+        .await;
+
+    let router = TestRouter::start("").await;
+    router
+        .state
+        .runtime
+        .set_login_poll_interval(Duration::from_millis(50));
+
+    // Create mistral vibe_login backend with no key.
+    let create_resp = router
+        .client
+        .post(router.url("/admin/backends"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "mv",
+            "provider_type": "mistral",
+            "base_url": mock.uri(),
+            "provider_config": { "auth_mode": "vibe_login" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), 201);
+    let created: serde_json::Value = create_resp.json().await.unwrap();
+    assert_eq!(created["has_api_key"], false);
+    assert_eq!(created["provider_type"], "mistral");
+    assert_eq!(created["kinds"], serde_json::json!(["openai"]));
+    assert_eq!(created["runtime"]["auth_status"], "missing_key");
+
+    // Start PKCE login.
+    let start_resp = router
+        .client
+        .post(router.url("/admin/backends/mv/login/start"))
+        .bearer_auth(&router.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_resp.status(), 200);
+    let started: serde_json::Value = start_resp.json().await.unwrap();
+    assert_eq!(started["status"], "pending");
+    assert_eq!(
+        started["sign_in_url"],
+        "https://chat.mistral.ai/vibe/sign-in?process_id=proc-123"
+    );
+
+    // Poll GET /admin/backends/mv/login/status until completed.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let status_resp = router
+            .client
+            .get(router.url("/admin/backends/mv/login/status"))
+            .bearer_auth(&router.admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), 200);
+        let status: serde_json::Value = status_resp.json().await.unwrap();
+        if status["status"] == "completed" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for login completion; last status: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Verify backend view now shows has_api_key: true, auth_status: "ok", and never echoes the key.
+    let get_resp = router
+        .client
+        .get(router.url("/admin/backends/mv"))
+        .bearer_auth(&router.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), 200);
+    let raw_body = get_resp.text().await.unwrap();
+    assert!(
+        !raw_body.contains("mstrl_fresh"),
+        "admin API must never echo the API key: {raw_body}"
+    );
+    let view: serde_json::Value = serde_json::from_str(&raw_body).unwrap();
+    assert_eq!(view["has_api_key"], true);
+    assert_eq!(view["runtime"]["auth_status"], "ok");
+
+    // Verify POST /admin/backends/mv/refresh-budget works and returns BudgetSnapshot.
+    let budget_resp = router
+        .client
+        .post(router.url("/admin/backends/mv/refresh-budget"))
+        .bearer_auth(&router.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(budget_resp.status(), 200);
+    let budget: serde_json::Value = budget_resp.json().await.unwrap();
+    assert_eq!(budget["status"], "ok");
+    assert!((budget["remaining_usd"].as_f64().unwrap() - 45.0).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn mistral_pkce_login_handles_410_expired_and_cancel_and_restart() {
+    use std::time::Duration;
+
+    let mock = MockServer::start().await;
+    let router = TestRouter::start("").await;
+    router
+        .state
+        .runtime
+        .set_login_poll_interval(Duration::from_millis(50));
+
+    // Create mistral vibe_login backend.
+    let create_resp = router
+        .client
+        .post(router.url("/admin/backends"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "mv2",
+            "provider_type": "mistral",
+            "base_url": mock.uri(),
+            "provider_config": { "auth_mode": "vibe_login" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), 201);
+
+    // 1. Spoofed sign_in_url origin must be rejected.
+    Mock::given(method("POST"))
+        .and(path("/vibe/sign-in"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "process_id": "proc-bad",
+            "sign_in_url": "https://evil.example/vibe/sign-in",
+            "poll_url": format!("{}/vibe/sign-in/proc-bad/poll", mock.uri()),
+            "expires_at": "2099-01-01T00:00:00Z"
+        })))
+        .mount(&mock)
+        .await;
+    let bad_resp = router
+        .client
+        .post(router.url("/admin/backends/mv2/login/start"))
+        .bearer_auth(&router.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), 502);
+
+    // 2. HTTP 410 on poll marks status "expired".
+    mock.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/vibe/sign-in"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "process_id": "proc-410",
+            "sign_in_url": "https://chat.mistral.ai/vibe/sign-in?process_id=proc-410",
+            "poll_url": format!("{}/vibe/sign-in/proc-410/poll", mock.uri()),
+            "expires_at": "2099-01-01T00:00:00Z"
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/vibe/sign-in/proc-410/poll"))
+        .respond_with(ResponseTemplate::new(410))
+        .mount(&mock)
+        .await;
+
+    let start_410 = router
+        .client
+        .post(router.url("/admin/backends/mv2/login/start"))
+        .bearer_auth(&router.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(start_410.status(), 200);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let status: serde_json::Value = router
+            .client
+            .get(router.url("/admin/backends/mv2/login/status"))
+            .bearer_auth(&router.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if status["status"] == "expired" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for expired status; last: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 3. Starting a second login cancels the first; POST /login/cancel resets to idle.
+    mock.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/vibe/sign-in"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "process_id": "proc-first",
+            "sign_in_url": "https://chat.mistral.ai/vibe/sign-in?process_id=proc-first",
+            "poll_url": format!("{}/vibe/sign-in/proc-first/poll", mock.uri()),
+            "expires_at": "2099-01-01T00:00:00Z"
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/vibe/sign-in/proc-first/poll"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "pending"
+        })))
+        .mount(&mock)
+        .await;
+
+    let s1: serde_json::Value = router
+        .client
+        .post(router.url("/admin/backends/mv2/login/start"))
+        .bearer_auth(&router.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        s1["sign_in_url"],
+        "https://chat.mistral.ai/vibe/sign-in?process_id=proc-first"
+    );
+
+    mock.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/vibe/sign-in"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "process_id": "proc-second",
+            "sign_in_url": "https://chat.mistral.ai/vibe/sign-in?process_id=proc-second",
+            "poll_url": format!("{}/vibe/sign-in/proc-second/poll", mock.uri()),
+            "expires_at": "2099-01-01T00:00:00Z"
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/vibe/sign-in/proc-second/poll"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "status": "pending"
+        })))
+        .mount(&mock)
+        .await;
+
+    let s2: serde_json::Value = router
+        .client
+        .post(router.url("/admin/backends/mv2/login/start"))
+        .bearer_auth(&router.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(s2["status"], "pending");
+    assert_eq!(
+        s2["sign_in_url"],
+        "https://chat.mistral.ai/vibe/sign-in?process_id=proc-second"
+    );
+
+    let cancelled: serde_json::Value = router
+        .client
+        .post(router.url("/admin/backends/mv2/login/cancel"))
+        .bearer_auth(&router.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cancelled["status"], "idle");
+
+    let after_cancel: serde_json::Value = router
+        .client
+        .get(router.url("/admin/backends/mv2/login/status"))
+        .bearer_auth(&router.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_cancel["status"], "idle");
+
+    // 4. Deleting the backend mid-login does not panic or re-insert the backend.
+    let s3 = router
+        .client
+        .post(router.url("/admin/backends/mv2/login/start"))
+        .bearer_auth(&router.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(s3.status(), 200);
+
+    let del = router
+        .client
+        .delete(router.url("/admin/backends/mv2"))
+        .bearer_auth(&router.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), 204);
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let gone = router
+        .client
+        .get(router.url("/admin/backends/mv2"))
+        .bearer_auth(&router.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), 404);
+}
+
+#[tokio::test]
+async fn admin_providers_and_immutable_provider_type() {
+    let mock = MockServer::start().await;
+    let router = TestRouter::start("").await;
+
+    // 1. GET /admin/providers returns all 6 descriptors.
+    let prov_resp = router
+        .client
+        .get(router.url("/admin/providers"))
+        .bearer_auth(&router.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prov_resp.status(), 200);
+    let providers: Vec<serde_json::Value> = prov_resp.json().await.unwrap();
+    assert_eq!(providers.len(), 6);
+    let ids: Vec<&str> = providers
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "openrouter",
+            "mistral",
+            "fal",
+            "anthropic",
+            "openai",
+            "generic"
+        ]
+    );
+
+    // 2. POST /admin/backends with provider_type: "openrouter" omitting base_url and kinds fills defaults.
+    let create_default = router
+        .client
+        .post(router.url("/admin/backends"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "or-default",
+            "provider_type": "openrouter",
+            "api_key": "sk-or-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_default.status(), 201);
+    let view: serde_json::Value = create_default.json().await.unwrap();
+    assert_eq!(view["provider_type"], "openrouter");
+    assert_eq!(view["base_url"], "https://openrouter.ai/api");
+    assert_eq!(view["kinds"], serde_json::json!(["openai", "anthropic"]));
+    assert_eq!(view["has_api_key"], true);
+    assert_eq!(view["runtime"]["auth_status"], "ok");
+
+    // 3. PATCH attempting to change provider_type returns 400.
+    let change_type = router
+        .client
+        .patch(router.url("/admin/backends/or-default"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "provider_type": "openai"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(change_type.status(), 400);
+
+    // 4. PATCH updating api_key clears auth_expired.
+    Mock::given(method("GET"))
+        .and(path("/v1/key"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&mock)
+        .await;
+    let create_exp = router
+        .client
+        .post(router.url("/admin/backends"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "or-exp",
+            "provider_type": "openrouter",
+            "base_url": mock.uri(),
+            "api_key": "sk-or-old"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_exp.status(), 201);
+
+    // Trigger 401 via refresh-budget to mark auth_expired.
+    let refresh = router
+        .client
+        .post(router.url("/admin/backends/or-exp/refresh-budget"))
+        .bearer_auth(&router.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refresh.status(), 200);
+
+    let expired_view: serde_json::Value = router
+        .client
+        .get(router.url("/admin/backends/or-exp"))
+        .bearer_auth(&router.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(expired_view["runtime"]["auth_status"], "expired");
+
+    // PATCH with new api_key clears auth_expired.
+    let patched_resp = router
+        .client
+        .patch(router.url("/admin/backends/or-exp"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "api_key": "sk-or-new"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patched_resp.status(), 200);
+    let patched_view: serde_json::Value = patched_resp.json().await.unwrap();
+    assert_eq!(patched_view["runtime"]["auth_status"], "ok");
 }

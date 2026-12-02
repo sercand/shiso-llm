@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::config::{ConfigError, resolve_secret};
-use crate::providers::{MistralAuthMode, ProviderConfig, ProviderType};
+use crate::providers::{
+    AuthStatus, BackendRuntimeView, MistralAuthMode, ProviderConfig, ProviderType,
+};
 use crate::tokens::Db;
 
 /// API wire format kinds supported by backends.
@@ -289,11 +291,35 @@ pub struct BackendView {
     pub max_tokens_cap: Option<i64>,
     /// Output throughput estimate in tokens per second.
     pub tok_s_estimate: Option<f64>,
+    /// Upstream provider type.
+    pub provider_type: ProviderType,
+    /// Typed provider-specific configuration serialized as JSON.
+    pub provider_config: serde_json::Value,
+    /// Live runtime state (auth status, budget snapshot, active cooldown).
+    pub runtime: BackendRuntimeView,
 }
 
 impl BackendDef {
-    /// Returns the sanitized API view of the backend definition.
+    /// Returns the sanitized API view of the backend definition with default
+    /// runtime state (no budget or cooldown).
     pub fn view(&self) -> BackendView {
+        let has_key = self.api_key.as_deref().is_some_and(|k| !k.is_empty())
+            || self.api_key_env.as_deref().is_some_and(|e| !e.is_empty());
+        let auth_status = if self.provider_type != ProviderType::Generic && !has_key {
+            AuthStatus::MissingKey
+        } else {
+            AuthStatus::Ok
+        };
+        self.view_with_runtime(BackendRuntimeView {
+            auth_status,
+            budget: None,
+            cooldown_until: None,
+        })
+    }
+
+    /// Returns the sanitized API view of the backend definition with the
+    /// supplied live [`BackendRuntimeView`].
+    pub fn view_with_runtime(&self, runtime: BackendRuntimeView) -> BackendView {
         BackendView {
             name: self.name.clone(),
             kinds: self.kinds.clone(),
@@ -308,6 +334,9 @@ impl BackendDef {
             max_concurrency: self.max_concurrency,
             max_tokens_cap: self.max_tokens_cap,
             tok_s_estimate: self.tok_s_estimate,
+            provider_type: self.provider_type,
+            provider_config: self.provider_config.to_json(),
+            runtime,
         }
     }
 
