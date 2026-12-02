@@ -149,6 +149,15 @@ pub struct MistralConfig {
     /// Additional key-value pairs merged into `metadata` on Vibe requests.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_metadata: BTreeMap<String, serde_json::Value>,
+    /// Override for the Mistral console sign-in API base used by
+    /// `vibe_login` (`https://console.mistral.ai/api` by default). Tests and
+    /// custom deployments point this at their own `/vibe/sign-in` host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_api_base: Option<String>,
+    /// Override for the origin expected in `sign_in_url` during `vibe_login`
+    /// (`https://console.mistral.ai` by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_sign_in_origin: Option<String>,
     /// Interval in seconds between background budget polls (minimum 10s).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_poll_interval_secs: Option<u64>,
@@ -580,6 +589,8 @@ mod tests {
             user_agent: None,
             extra_metadata: extra,
             budget_poll_interval_secs: None,
+            login_api_base: None,
+            login_sign_in_origin: None,
         });
         let sess = session_uuid(Some("sess-1"));
 
@@ -845,16 +856,22 @@ mod tests {
         let api_key_default = ProviderConfig::Mistral(MistralConfig {
             auth_mode: MistralAuthMode::ApiKey,
             budget_poll_interval_secs: None,
+            login_api_base: None,
+            login_sign_in_origin: None,
             ..Default::default()
         });
         let api_key_custom = ProviderConfig::Mistral(MistralConfig {
             auth_mode: MistralAuthMode::ApiKey,
             budget_poll_interval_secs: Some(30),
+            login_api_base: None,
+            login_sign_in_origin: None,
             ..Default::default()
         });
         let vibe_default = ProviderConfig::Mistral(MistralConfig {
             auth_mode: MistralAuthMode::VibeLogin,
             budget_poll_interval_secs: None,
+            login_api_base: None,
+            login_sign_in_origin: None,
             ..Default::default()
         });
         assert_eq!(

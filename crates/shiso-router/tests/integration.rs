@@ -6491,7 +6491,7 @@ async fn mistral_pkce_login_round_trip_persists_key_and_clears_expiry() {
             *challenge_for_init.lock().unwrap() = Some(challenge);
             ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "process_id": "proc-123",
-                "sign_in_url": "https://chat.mistral.ai/vibe/sign-in?process_id=proc-123",
+                "sign_in_url": "https://console.mistral.ai/codestral/cli/authenticate?process_id=proc-123",
                 "poll_url": format!("{mock_uri}/vibe/sign-in/proc-123/poll"),
                 "expires_at": "2099-01-01T00:00:00Z"
             }))
@@ -6577,7 +6577,7 @@ async fn mistral_pkce_login_round_trip_persists_key_and_clears_expiry() {
             "name": "mv",
             "provider_type": "mistral",
             "base_url": mock.uri(),
-            "provider_config": { "auth_mode": "vibe_login" }
+            "provider_config": { "auth_mode": "vibe_login", "login_api_base": mock.uri() }
         }))
         .send()
         .await
@@ -6602,7 +6602,7 @@ async fn mistral_pkce_login_round_trip_persists_key_and_clears_expiry() {
     assert_eq!(started["status"], "pending");
     assert_eq!(
         started["sign_in_url"],
-        "https://chat.mistral.ai/vibe/sign-in?process_id=proc-123"
+        "https://console.mistral.ai/codestral/cli/authenticate?process_id=proc-123"
     );
 
     // Poll GET /admin/backends/mv/login/status until completed.
@@ -6679,7 +6679,7 @@ async fn mistral_pkce_login_handles_410_expired_and_cancel_and_restart() {
             "name": "mv2",
             "provider_type": "mistral",
             "base_url": mock.uri(),
-            "provider_config": { "auth_mode": "vibe_login" }
+            "provider_config": { "auth_mode": "vibe_login", "login_api_base": mock.uri() }
         }))
         .send()
         .await
@@ -6712,7 +6712,7 @@ async fn mistral_pkce_login_handles_410_expired_and_cancel_and_restart() {
         .and(path("/vibe/sign-in"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "process_id": "proc-410",
-            "sign_in_url": "https://chat.mistral.ai/vibe/sign-in?process_id=proc-410",
+            "sign_in_url": "https://console.mistral.ai/codestral/cli/authenticate?process_id=proc-410",
             "poll_url": format!("{}/vibe/sign-in/proc-410/poll", mock.uri()),
             "expires_at": "2099-01-01T00:00:00Z"
         })))
@@ -6761,7 +6761,7 @@ async fn mistral_pkce_login_handles_410_expired_and_cancel_and_restart() {
         .and(path("/vibe/sign-in"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "process_id": "proc-first",
-            "sign_in_url": "https://chat.mistral.ai/vibe/sign-in?process_id=proc-first",
+            "sign_in_url": "https://console.mistral.ai/codestral/cli/authenticate?process_id=proc-first",
             "poll_url": format!("{}/vibe/sign-in/proc-first/poll", mock.uri()),
             "expires_at": "2099-01-01T00:00:00Z"
         })))
@@ -6787,7 +6787,7 @@ async fn mistral_pkce_login_handles_410_expired_and_cancel_and_restart() {
         .unwrap();
     assert_eq!(
         s1["sign_in_url"],
-        "https://chat.mistral.ai/vibe/sign-in?process_id=proc-first"
+        "https://console.mistral.ai/codestral/cli/authenticate?process_id=proc-first"
     );
 
     mock.reset().await;
@@ -6795,7 +6795,7 @@ async fn mistral_pkce_login_handles_410_expired_and_cancel_and_restart() {
         .and(path("/vibe/sign-in"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "process_id": "proc-second",
-            "sign_in_url": "https://chat.mistral.ai/vibe/sign-in?process_id=proc-second",
+            "sign_in_url": "https://console.mistral.ai/codestral/cli/authenticate?process_id=proc-second",
             "poll_url": format!("{}/vibe/sign-in/proc-second/poll", mock.uri()),
             "expires_at": "2099-01-01T00:00:00Z"
         })))
@@ -6822,7 +6822,7 @@ async fn mistral_pkce_login_handles_410_expired_and_cancel_and_restart() {
     assert_eq!(s2["status"], "pending");
     assert_eq!(
         s2["sign_in_url"],
-        "https://chat.mistral.ai/vibe/sign-in?process_id=proc-second"
+        "https://console.mistral.ai/codestral/cli/authenticate?process_id=proc-second"
     );
 
     let cancelled: serde_json::Value = router

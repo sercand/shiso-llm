@@ -30,6 +30,7 @@ use url::Url;
 
 use crate::catalog::{self, BackendDef};
 use crate::error::AppError;
+use crate::providers::ProviderConfig;
 use crate::providers::runtime::{LoginStatusView, poll_backend_budget};
 use crate::state::AppState;
 
@@ -114,24 +115,50 @@ struct PollTaskParams {
     expires_at: OffsetDateTime,
 }
 
+/// Resolves the effective sign-in API base and expected `sign_in_url` origin
+/// for `backend`, honoring `MistralConfig` overrides (mirroring vibe's own
+/// `browser_auth_api_base_url` / `browser_auth_base_url` pair).
+///
+/// Returns the API base (trailing-slash-trimmed) and the strict origin URL.
+fn login_endpoints(backend: &BackendDef) -> Result<(String, Url), AppError> {
+    let (api_base, origin) = match &backend.provider_config {
+        ProviderConfig::Mistral(cfg) => (
+            cfg.login_api_base
+                .clone()
+                .unwrap_or_else(|| DEFAULT_SIGN_IN_API_BASE.to_string()),
+            cfg.login_sign_in_origin
+                .clone()
+                .unwrap_or_else(|| DEFAULT_SIGN_IN_ORIGIN.to_string()),
+        ),
+        _ => (
+            DEFAULT_SIGN_IN_API_BASE.to_string(),
+            DEFAULT_SIGN_IN_ORIGIN.to_string(),
+        ),
+    };
+    let origin_url = Url::parse(origin.trim_end_matches('/')).map_err(|e| {
+        AppError::BadRequest(format!("invalid login_sign_in_origin {origin:?}: {e}"))
+    })?;
+    Ok((api_base.trim_end_matches('/').to_string(), origin_url))
+}
+
 /// Starts a Mistral Vibe PKCE browser login session for `backend`, cancelling
 /// any previously active login for the same backend.
 ///
 /// # Errors
 ///
-/// Returns [`AppError::BadGateway`] if Mistral's console `/vibe/sign-in`
-/// endpoint fails or returns an unexpected/untrusted payload.
+/// Returns [`AppError::BadRequest`] if the provider's login overrides are not
+/// valid URLs, or [`AppError::BadGateway`] if the sign-in endpoint fails or
+/// returns an unexpected/untrusted payload.
 pub(crate) async fn start_login(
     state: &AppState,
     backend: &BackendDef,
 ) -> Result<LoginStatusView, AppError> {
-    let sign_in_api_base = Url::parse(DEFAULT_SIGN_IN_API_BASE)
-        .expect("DEFAULT_SIGN_IN_API_BASE is a valid URL");
-    let sign_in_origin =
-        Url::parse(DEFAULT_SIGN_IN_ORIGIN).expect("DEFAULT_SIGN_IN_ORIGIN is a valid URL");
+    let (sign_in_api_base, sign_in_origin) = login_endpoints(backend)?;
+    let sign_in_api_origin = Url::parse(&sign_in_api_base)
+        .map_err(|e| AppError::BadRequest(format!("invalid login_api_base: {e}")))?;
 
     let pkce = generate_pkce_pair();
-    let init_url = format!("{DEFAULT_SIGN_IN_API_BASE}/vibe/sign-in");
+    let init_url = format!("{sign_in_api_base}/vibe/sign-in");
     let resp = state
         .http
         .post(&init_url)
@@ -160,8 +187,8 @@ pub(crate) async fn start_login(
     validate_process_id(&init.process_id).map_err(AppError::BadGateway)?;
     validate_origin(&init.sign_in_url, &sign_in_origin, "sign_in_url")
         .map_err(AppError::BadGateway)?;
-    // `poll_url` is served by the console sign-in API, not the inference API.
-    let poll_url = validate_origin(&init.poll_url, &sign_in_api_base, "poll_url")
+    // `poll_url` must be served by the same sign-in API we started on.
+    let poll_url = validate_origin(&init.poll_url, &sign_in_api_origin, "poll_url")
         .map_err(AppError::BadGateway)?;
     let expires_at = OffsetDateTime::parse(&init.expires_at, &Rfc3339)
         .map_err(|e| AppError::BadGateway(format!("invalid expires_at timestamp: {e}")))?;
@@ -177,7 +204,7 @@ pub(crate) async fn start_login(
         state: state.clone(),
         backend_name: backend.name.clone(),
         generation,
-        sign_in_api_base: DEFAULT_SIGN_IN_API_BASE.to_string(),
+        sign_in_api_base,
         process_id: init.process_id,
         poll_url,
         code_verifier: pkce.verifier,
