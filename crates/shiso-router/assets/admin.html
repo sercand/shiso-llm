@@ -1195,7 +1195,7 @@ function chatPreview() {
   const base = b.base_url.replace(/\/$/, "");
   let endpointHtml;
   let imgApi = "";
-  if (CHAT.path === IMAGES && ((t && t.image_api === "fal") || b.provider_type === "fal")) {
+  if (CHAT.path === IMAGES && t && (t.image_api === "fal" || b.provider_type === "fal")) {
     const editing = CHAT.images.length > 0;
     const url = editing ? t.edit_url : t.url;
     endpointHtml = url
