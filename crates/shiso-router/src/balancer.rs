@@ -7,6 +7,7 @@ use url::Url;
 
 use crate::catalog::{ImageApi, OnShedWithoutFallback, SchedulingClass};
 use crate::config::{BackendKind, PricingCfg};
+use crate::limits::ResetInterval;
 use crate::providers::runtime::Eligibility;
 use crate::providers::{ProviderConfig, ProviderType};
 
@@ -35,6 +36,10 @@ pub struct Backend {
     pub provider_type: ProviderType,
     /// Typed provider-specific configuration.
     pub provider_config: ProviderConfig,
+    /// Optional local USD spend limit per reset window.
+    pub budget_limit_usd: Option<f64>,
+    /// Reset interval for the local USD spend limit.
+    pub budget_reset_interval: ResetInterval,
 }
 
 impl Backend {
@@ -371,6 +376,8 @@ mod tests {
             tok_s_estimate: None,
             provider_type: ProviderType::Generic,
             provider_config: ProviderConfig::Generic,
+            budget_limit_usd: None,
+            budget_reset_interval: ResetInterval::Monthly,
         })
     }
 
@@ -474,6 +481,8 @@ mod tests {
             tok_s_estimate: None,
             provider_type: ProviderType::Generic,
             provider_config: ProviderConfig::Generic,
+            budget_limit_usd: None,
+            budget_reset_interval: ResetInterval::Monthly,
         };
         assert_eq!(
             b.base_url_for(BackendKind::Openai).as_str(),

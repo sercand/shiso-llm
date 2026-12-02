@@ -990,6 +990,8 @@ mod tests {
             tok_s_estimate: None,
             provider_type: crate::providers::ProviderType::Generic,
             provider_config: crate::providers::ProviderConfig::Generic,
+            budget_limit_usd: None,
+            budget_reset_interval: crate::limits::ResetInterval::Monthly,
         }
     }
 

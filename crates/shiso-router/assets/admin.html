@@ -2704,7 +2704,7 @@ function budgetAndRuntimeSummary(b) {
   const rt = b.runtime || {};
   const snap = rt.budget;
 
-  if (supportsBudget) {
+  if (supportsBudget || b.budget_limit_usd != null || snap != null) {
     let meter;
     if (!snap || snap.status === "unknown") {
       meter = '<span class="text-xs text-ink-2">unchecked</span>';
@@ -2734,12 +2734,22 @@ function budgetAndRuntimeSummary(b) {
     } else {
       meter = '<span class="s-pill s-pill--ok">Budget OK</span>';
     }
-    parts.push(`<div class="flex items-center gap-1.5">
-      ${meter}
-      <button type="button" onclick='refreshBackendBudget(${esc(JSON.stringify(b.name))}, this)'
+    const refreshBtn = supportsBudget
+      ? `<button type="button" onclick='refreshBackendBudget(${esc(JSON.stringify(b.name))}, this)'
         title="Refresh budget" aria-label="Refresh budget"
-        class="s-btn s-btn--ghost s-btn--sm px-1.5">↻</button>
-    </div>`);
+        class="s-btn s-btn--ghost s-btn--sm px-1.5">↻</button>`
+      : "";
+    parts.push(`<div class="flex items-center gap-1.5">${meter}${refreshBtn}</div>`);
+    if (snap && snap.estimated_depletion_at) {
+      const depDate = String(snap.estimated_depletion_at).slice(0, 10);
+      const rateStr = snap.burn_rate_usd_per_day != null
+        ? `$${Number(snap.burn_rate_usd_per_day).toFixed(2)}/d`
+        : "";
+      const tip = rateStr
+        ? `Burn rate ${rateStr} · est. ${fmtDate(snap.estimated_depletion_at)}`
+        : `Est. ${fmtDate(snap.estimated_depletion_at)}`;
+      parts.push(`<div class="text-[11px] tabular-nums text-ink-2" title="${esc(tip)}">~depletes ${esc(depDate)}${rateStr ? ` · ${esc(rateStr)}` : ""}</div>`);
+    }
   }
 
   if (rt.cooldown_until) {
@@ -3033,6 +3043,17 @@ function openBackendForm(name, opts = {}) {
         </label>
       </div>
       <div class="grid grid-cols-2 gap-3">
+        <label class="s-label block">Local Credit Limit (USD)
+          ${input("budget_limit_usd", 'type="number" min="0" step="any" placeholder="unlimited"',
+            b && b.budget_limit_usd != null ? b.budget_limit_usd : "")}</label>
+        <label class="s-label block">Budget Reset Interval
+          <select name="budget_reset_interval" class="s-select mt-1 w-full">
+            ${[["monthly", "Monthly (UTC)"], ["weekly", "Weekly (Mon UTC)"], ["daily", "Daily (UTC)"], ["never", "Never"]].map(([v, label]) =>
+              `<option value="${v}" ${(b && b.budget_reset_interval ? b.budget_reset_interval : "monthly") === v ? "selected" : ""}>${label}</option>`).join("")}
+          </select>
+        </label>
+      </div>
+      <div class="grid grid-cols-2 gap-3">
         <label class="s-label block">anthropic-version
           ${input("anthropic_version", 'placeholder="2023-06-01"', b ? (b.anthropic_version || "") : "")}</label>
         <label class="mt-6 flex items-center gap-2 text-sm text-ink">
@@ -3152,6 +3173,11 @@ function openBackendForm(name, opts = {}) {
         if (pollSecs != null) providerConfig.budget_poll_interval_secs = pollSecs;
       }
 
+      const budgetLimitUsd = optNum("budget_limit_usd");
+      if (budgetLimitUsd != null && (!Number.isFinite(budgetLimitUsd) || budgetLimitUsd <= 0)) {
+        throw new Error("local credit limit must be a positive number");
+      }
+
       const body = {
         kinds,
         base_url: form.base_url.value.trim(),
@@ -3164,6 +3190,8 @@ function openBackendForm(name, opts = {}) {
         max_tokens_cap: optNum("max_tokens_cap"),
         tok_s_estimate: optNum("tok_s_estimate"),
         provider_config: providerConfig,
+        budget_limit_usd: budgetLimitUsd,
+        budget_reset_interval: form.budget_reset_interval.value || "monthly",
       };
       if (b) {
         // PATCH: an omitted credential field keeps what is stored, so only

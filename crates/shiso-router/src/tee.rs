@@ -14,8 +14,9 @@ use serde_json::Value;
 
 use crate::active::ActiveGuard;
 use crate::balancer::{BilledUsage, Pricing};
-use crate::limits::RequestUsage;
+use crate::limits::{RequestUsage, ResetInterval};
 use crate::logging::{LogRow, LogSink};
+use crate::providers::ProviderRuntime;
 use crate::sched::SlotGuard;
 use crate::tokens::KeyRecord;
 use crate::trace::Tracer;
@@ -105,6 +106,9 @@ pub(crate) struct LogContext {
     /// so the active panel empties on completion, error and client
     /// disconnect alike with no explicit removal call.
     pub active: Option<ActiveGuard>,
+    /// When the backend has a local USD budget configured, records completed
+    /// request cost into the runtime's local budget tracker on finalize.
+    pub local_budget: Option<(Arc<ProviderRuntime>, ResetInterval)>,
 }
 
 /// Normalized usage extracted from a response. `prompt_tokens` always
@@ -950,6 +954,14 @@ impl<S> TeeStream<S> {
         // next request's wait estimate is built from them.
         if let Some(slot) = &ctx.slot {
             slot.observe_completion(ctx.row.completion_tokens);
+        }
+
+        if let Some(cost) = ctx.row.cost
+            && cost > 0.0
+            && let Some((runtime, interval)) = &ctx.local_budget
+            && let Some(backend) = &ctx.row.backend
+        {
+            runtime.record_spend(backend, cost, *interval, time::OffsetDateTime::now_utc());
         }
 
         sink.accrue(

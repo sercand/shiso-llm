@@ -19,7 +19,7 @@ pub mod runtime;
 
 pub use runtime::{
     AuthStatus, BackendRuntimeView, Eligibility, LoginState, LoginStatusView, ProviderRuntime,
-    poll_backend_budget, spawn_budget_poller,
+    next_reset_ms, poll_backend_budget, spawn_budget_poller,
 };
 
 use std::collections::BTreeMap;
@@ -325,6 +325,12 @@ pub struct BudgetSnapshot {
     pub payg_enabled: Option<bool>,
     /// ISO-8601 timestamp when the budget window resets, if reported.
     pub reset_at: Option<String>,
+    /// Estimated spend rate in USD per day, if calculable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burn_rate_usd_per_day: Option<f64>,
+    /// Estimated RFC3339 UTC timestamp when the budget will be depleted, if calculable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_depletion_at: Option<String>,
     /// Last poll error message, if `status` is [`BudgetStatus::Error`].
     pub error: Option<String>,
     /// Unix timestamp in milliseconds when this snapshot was recorded.

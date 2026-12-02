@@ -192,6 +192,8 @@ impl ProviderDriver for OpenRouterDriver {
                 usage_pct,
                 payg_enabled: None,
                 reset_at: None,
+                burn_rate_usd_per_day: None,
+                estimated_depletion_at: None,
                 error: None,
                 checked_at_ms: now_epoch_ms(),
             })

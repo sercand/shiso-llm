@@ -221,6 +221,8 @@ impl ProviderDriver for MistralDriver {
                     usage_pct: None,
                     payg_enabled: None,
                     reset_at: None,
+                    burn_rate_usd_per_day: None,
+                    estimated_depletion_at: None,
                     error: None,
                     checked_at_ms,
                 });
@@ -242,6 +244,8 @@ impl ProviderDriver for MistralDriver {
                 usage_pct: Some(meter.usage_percentage),
                 payg_enabled: meter.payg_enabled,
                 reset_at: meter.reset_at,
+                burn_rate_usd_per_day: None,
+                estimated_depletion_at: None,
                 error: None,
                 checked_at_ms,
             })

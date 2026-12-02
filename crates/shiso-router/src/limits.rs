@@ -6,19 +6,24 @@ use serde::{Deserialize, Serialize};
 use crate::error::AppError;
 use crate::tokens::{Db, KeyRecord};
 
-/// How often a per-key usage window resets. All windows are UTC; weekly
-/// windows start Monday 00:00 UTC.
+/// How often a per-key or per-backend usage window resets. All windows are
+/// UTC; weekly windows start Monday 00:00 UTC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ResetInterval {
+    /// Never resets automatically (cumulative since epoch).
     #[default]
     Never,
+    /// Resets daily at 00:00 UTC.
     Daily,
+    /// Resets weekly on Monday at 00:00 UTC.
     Weekly,
+    /// Resets monthly on the 1st at 00:00 UTC.
     Monthly,
 }
 
 impl ResetInterval {
+    /// Returns the canonical lowercase identifier for this reset interval.
     pub fn as_str(self) -> &'static str {
         match self {
             ResetInterval::Never => "never",
@@ -28,6 +33,7 @@ impl ResetInterval {
         }
     }
 
+    /// Parses a reset interval from its canonical lowercase identifier.
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "never" => Some(ResetInterval::Never),

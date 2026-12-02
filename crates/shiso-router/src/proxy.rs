@@ -746,6 +746,17 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
                                 })),
                                 _ => None,
                             };
+                            if let Some(cost) = row.cost
+                                && cost > 0.0
+                                && backend.budget_limit_usd.is_some()
+                            {
+                                state.runtime.record_spend(
+                                    &backend.name,
+                                    cost,
+                                    backend.budget_reset_interval,
+                                    time::OffsetDateTime::now_utc(),
+                                );
+                            }
                             return Err(reject(&state, row, started, e, tracer.as_deref()));
                         }
                     },
@@ -1097,6 +1108,12 @@ fn relay(desc: RelayDesc<'_>) -> Response {
         row.error = Some(format!("failover: {}", attempt_notes.join("; ")));
     }
     let dialect = Dialect::for_path(&row.path);
+    let local_budget = target.backend.budget_limit_usd.map(|_| {
+        (
+            Arc::clone(&state.runtime),
+            target.backend.budget_reset_interval,
+        )
+    });
     let ctx = LogContext {
         row,
         started,
@@ -1110,6 +1127,7 @@ fn relay(desc: RelayDesc<'_>) -> Response {
         // entry rides along for exactly the same reason.
         slot: Some(slot),
         active: Some(active),
+        local_budget,
     };
     stream_through(upstream, ctx, state.log_sink.clone(), on_response_id)
 }
@@ -2274,6 +2292,8 @@ mod tests {
             tok_s_estimate: None,
             provider_type: crate::providers::ProviderType::Generic,
             provider_config: ProviderConfig::Generic,
+            budget_limit_usd: None,
+            budget_reset_interval: crate::limits::ResetInterval::Monthly,
         }
     }
 

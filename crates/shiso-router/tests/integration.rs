@@ -173,6 +173,8 @@ fn seed_test_db(db: &Db, config_body: &str) {
             tok_s_estimate: b.tok_s_estimate,
             provider_type: shiso_router::providers::ProviderType::Generic,
             provider_config: shiso_router::providers::ProviderConfig::Generic,
+            budget_limit_usd: None,
+            budget_reset_interval: shiso_router::catalog::ResetInterval::Monthly,
         };
         shiso_router::catalog::insert_backend(db, &def).expect("insert test backend");
     }
@@ -4276,6 +4278,8 @@ async fn catalog_persists_across_restarts() {
         tok_s_estimate: None,
         provider_type: shiso_router::providers::ProviderType::Generic,
         provider_config: shiso_router::providers::ProviderConfig::Generic,
+        budget_limit_usd: None,
+        budget_reset_interval: shiso_router::catalog::ResetInterval::Monthly,
     };
     shiso_router::catalog::insert_backend(&state.db, &b).unwrap();
     state.reload_routing().unwrap();
@@ -6081,6 +6085,8 @@ async fn mistral_budget_poll_selects_meter_and_recovers() {
             auth_mode,
             ..Default::default()
         }),
+        budget_limit_usd: None,
+        budget_reset_interval: shiso_router::catalog::ResetInterval::Monthly,
     };
 
     let (state, _tmp) = test_state_with_backends(vec![
@@ -6227,6 +6233,8 @@ async fn openrouter_budget_poll_handles_credits_403_gracefully() {
         tok_s_estimate: None,
         provider_type: ProviderType::Openrouter,
         provider_config: ProviderConfig::Openrouter(OpenRouterConfig::default()),
+        budget_limit_usd: None,
+        budget_reset_interval: shiso_router::catalog::ResetInterval::Monthly,
     }]);
 
     let routing = state.routing();
@@ -6369,6 +6377,8 @@ async fn budget_poll_background_poller_populates_due_backends_and_skips_expired(
                 auth_mode: MistralAuthMode::VibeLogin,
                 ..Default::default()
             }),
+            budget_limit_usd: None,
+            budget_reset_interval: shiso_router::catalog::ResetInterval::Monthly,
         },
         BackendDef {
             name: "or-expired".to_string(),
@@ -6386,6 +6396,8 @@ async fn budget_poll_background_poller_populates_due_backends_and_skips_expired(
             tok_s_estimate: None,
             provider_type: ProviderType::Openrouter,
             provider_config: ProviderConfig::Openrouter(OpenRouterConfig::default()),
+            budget_limit_usd: None,
+            budget_reset_interval: shiso_router::catalog::ResetInterval::Monthly,
         },
     ]);
 
@@ -7915,4 +7927,207 @@ async fn fal_provider_target_auto_converts_and_sends_key_auth() {
         edit_json["data"][0]["url"].as_str(),
         Some("https://cdn.example/edit.png")
     );
+}
+
+#[tokio::test]
+async fn local_provider_budget_exhaustion_fails_over_and_predicts_depletion() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::Respond;
+
+    struct CountingAnthropicResponder {
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl Respond for CountingAnthropicResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            let n = self.hits.fetch_add(1, Ordering::SeqCst) + 1;
+            // With input_per_mtok = 10.0, output_per_mtok = 10.0:
+            //   hit 1: 400 tokens -> $0.004
+            //   hit 2: 800 tokens -> $0.008
+            let (in_tok, out_tok) = if n == 1 { (200, 200) } else { (400, 400) };
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": format!("msg_p0_{n}"),
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet",
+                "content": [{"type": "text", "text": format!("primary-{n}")}],
+                "stop_reason": "end_turn",
+                "usage": {
+                    "input_tokens": in_tok,
+                    "output_tokens": out_tok
+                }
+            }))
+        }
+    }
+
+    let primary_mock = MockServer::start().await;
+    let fallback_mock = MockServer::start().await;
+    let primary_hits = Arc::new(AtomicUsize::new(0));
+    let fallback_hits = Arc::new(AtomicUsize::new(0));
+
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(CountingAnthropicResponder {
+            hits: Arc::clone(&primary_hits),
+        })
+        .mount(&primary_mock)
+        .await;
+
+    let fb_hits = Arc::clone(&fallback_hits);
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(move |_req: &Request| {
+            fb_hits.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": "msg_p1_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet",
+                "content": [{"type": "text", "text": "fallback-ok"}],
+                "stop_reason": "end_turn",
+                "usage": { "input_tokens": 100, "output_tokens": 100 }
+            }))
+        })
+        .mount(&fallback_mock)
+        .await;
+
+    let router = TestRouter::start("").await;
+
+    // Priority-0 Anthropic backend with $0.01/month local credit limit.
+    let r = router
+        .client
+        .post(router.url("/admin/backends"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "anth-primary",
+            "provider_type": "anthropic",
+            "base_url": primary_mock.uri(),
+            "api_key": "sk-ant-primary",
+            "budget_limit_usd": 0.01,
+            "budget_reset_interval": "monthly"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+
+    // Priority-1 fallback Anthropic backend (no local budget limit).
+    let r = router
+        .client
+        .post(router.url("/admin/backends"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "anth-fallback",
+            "provider_type": "anthropic",
+            "base_url": fallback_mock.uri(),
+            "api_key": "sk-ant-fallback"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+
+    // Model route with $10 / 1M tokens so 400 tokens = $0.004, 800 tokens = $0.008.
+    let r = router
+        .client
+        .post(router.url("/admin/models"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "claude-budget-test",
+            "pricing": { "input_per_mtok": 10.0, "output_per_mtok": 10.0 },
+            "targets": [
+                { "backend": "anth-primary", "priority": 0 },
+                { "backend": "anth-fallback", "priority": 1 }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+
+    let (token, _) = router.create_token().await;
+
+    let send_msg = || async {
+        router
+            .client
+            .post(router.url("/v1/messages"))
+            .header("x-api-key", &token)
+            .header("anthropic-version", "2023-06-01")
+            .json(&serde_json::json!({
+                "model": "claude-budget-test",
+                "max_tokens": 64,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap()
+    };
+
+    // Request 1: costs $0.004 -> hits primary; remaining ~ $0.006, burn_rate > 0, depletion set.
+    let resp1 = send_msg().await;
+    assert_eq!(resp1.status(), 200);
+    let body1: serde_json::Value = resp1.json().await.unwrap();
+    assert_eq!(body1["content"][0]["text"], "primary-1");
+    assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+
+    let backends: Vec<serde_json::Value> = router
+        .client
+        .get(router.url("/admin/backends"))
+        .bearer_auth(&router.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let p0 = backends
+        .iter()
+        .find(|b| b["name"] == "anth-primary")
+        .expect("anth-primary in /admin/backends");
+    assert_eq!(p0["budget_limit_usd"], 0.01);
+    assert_eq!(p0["budget_reset_interval"], "monthly");
+    let snap1 = &p0["runtime"]["budget"];
+    assert_eq!(snap1["status"], "ok");
+    let rem1 = snap1["remaining_usd"].as_f64().expect("remaining_usd");
+    assert!(
+        (rem1 - 0.006).abs() < 1e-6,
+        "expected remaining_usd ~ 0.006, got {rem1}"
+    );
+    let burn1 = snap1["burn_rate_usd_per_day"]
+        .as_f64()
+        .expect("burn_rate_usd_per_day");
+    assert!(burn1 > 0.0, "expected burn_rate > 0, got {burn1}");
+    assert!(
+        snap1["estimated_depletion_at"].as_str().is_some(),
+        "expected estimated_depletion_at to be set, got {snap1}"
+    );
+
+    // Request 2: costs $0.008 -> total $0.012 >= $0.01 -> primary exhausts.
+    let resp2 = send_msg().await;
+    assert_eq!(resp2.status(), 200);
+    let body2: serde_json::Value = resp2.json().await.unwrap();
+    assert_eq!(body2["content"][0]["text"], "primary-2");
+    assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
+
+    let p0_after: serde_json::Value = router
+        .client
+        .get(router.url("/admin/backends/anth-primary"))
+        .bearer_auth(&router.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(p0_after["runtime"]["budget"]["status"], "exhausted");
+    assert_eq!(p0_after["runtime"]["budget"]["remaining_usd"], 0.0);
+
+    // Request 3: hard-skips priority-0 and succeeds on priority-1 without hitting priority-0.
+    let resp3 = send_msg().await;
+    assert_eq!(resp3.status(), 200);
+    let body3: serde_json::Value = resp3.json().await.unwrap();
+    assert_eq!(body3["content"][0]["text"], "fallback-ok");
+    assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
 }

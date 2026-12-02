@@ -97,6 +97,8 @@ impl Routing {
                     tok_s_estimate: b.tok_s_estimate,
                     provider_type: b.provider_type,
                     provider_config: b.provider_config.clone(),
+                    budget_limit_usd: b.budget_limit_usd,
+                    budget_reset_interval: b.budget_reset_interval,
                 }),
             );
         }
@@ -303,6 +305,7 @@ impl AppState {
         let runtime = Arc::new(ProviderRuntime::new(Duration::from_secs(
             cfg.session_affinity_ttl_secs,
         )));
+        runtime.seed_local_budgets(&db, &routing.backends, time::OffsetDateTime::now_utc())?;
 
         Ok(AppState(Arc::new(Inner {
             http,
@@ -365,6 +368,8 @@ mod tests {
             tok_s_estimate: None,
             provider_type: ProviderType::Generic,
             provider_config: crate::providers::ProviderConfig::Generic,
+            budget_limit_usd: None,
+            budget_reset_interval: crate::limits::ResetInterval::Monthly,
         }]
     }
 

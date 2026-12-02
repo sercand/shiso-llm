@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::balancer::Backend;
 use crate::catalog::BackendDef;
+use crate::limits::{ResetInterval, window_start_ms};
 use crate::providers::{BudgetPollError, BudgetSnapshot, BudgetStatus, ProviderType, now_epoch_ms};
 use crate::state::AppState;
+use crate::tokens::Db;
 
 /// Interval at which the background budget poller wakes to check due backends.
 const BUDGET_POLLER_TICK: Duration = Duration::from_secs(5);
@@ -171,10 +173,18 @@ pub enum Eligibility {
     Excluded(&'static str),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LocalBudgetState {
+    window_start_ms: i64,
+    spent_usd: f64,
+    first_spend_ms: Option<i64>,
+}
+
 #[derive(Debug, Default)]
 struct BackendRuntimeState {
     auth_expired: bool,
     budget: Option<BudgetSnapshot>,
+    local_budget: Option<LocalBudgetState>,
     cooldown_until: Option<Instant>,
     consecutive_429s: u32,
 }
@@ -375,6 +385,17 @@ impl ProviderRuntime {
 
     /// Evaluates whether `backend` is eligible to serve a request at `now`.
     pub fn eligibility(&self, backend: &Backend, now: Instant) -> Eligibility {
+        self.eligibility_at(backend, now, time::OffsetDateTime::now_utc())
+    }
+
+    /// Evaluates whether `backend` is eligible to serve a request at monotonic
+    /// instant `now` and UTC wall-clock time `wall_now`.
+    pub fn eligibility_at(
+        &self,
+        backend: &Backend,
+        now: Instant,
+        wall_now: time::OffsetDateTime,
+    ) -> Eligibility {
         let has_key = backend.api_key.as_deref().is_some_and(|k| !k.is_empty());
         if requires_key(backend.provider_type) && !has_key {
             return Eligibility::Excluded("missing key");
@@ -384,21 +405,24 @@ impl ProviderRuntime {
             .backends
             .read()
             .expect("runtime backends lock poisoned");
-        let Some(state) = map.get(&backend.name) else {
-            return Eligibility::Eligible;
-        };
+        let state = map.get(&backend.name);
 
-        if state.auth_expired {
+        if state.is_some_and(|s| s.auth_expired) {
             return Eligibility::Excluded("auth expired");
         }
-        if state
-            .budget
-            .as_ref()
-            .is_some_and(|b| b.status == BudgetStatus::Exhausted)
-        {
+        let local = backend.budget_limit_usd.map(|limit| {
+            local_budget_snapshot(
+                limit,
+                backend.budget_reset_interval,
+                state.and_then(|s| s.local_budget.as_ref()),
+                wall_now,
+            )
+        });
+        let effective = combine_budgets(state.and_then(|s| s.budget.as_ref()), local);
+        if effective.is_some_and(|b| b.status == BudgetStatus::Exhausted) {
             return Eligibility::Excluded("budget exhausted");
         }
-        if let Some(until) = state.cooldown_until
+        if let Some(until) = state.and_then(|s| s.cooldown_until)
             && until > now
         {
             return Eligibility::Cooldown(until);
@@ -409,6 +433,17 @@ impl ProviderRuntime {
 
     /// Builds the admin API runtime view for `backend` at `now`.
     pub fn view(&self, backend: &BackendDef, now: Instant) -> BackendRuntimeView {
+        self.view_at(backend, now, time::OffsetDateTime::now_utc())
+    }
+
+    /// Builds the admin API runtime view for `backend` at monotonic instant
+    /// `now` and UTC wall-clock time `wall_now`.
+    pub fn view_at(
+        &self,
+        backend: &BackendDef,
+        now: Instant,
+        wall_now: time::OffsetDateTime,
+    ) -> BackendRuntimeView {
         let has_key = backend.api_key.as_deref().is_some_and(|k| !k.is_empty())
             || backend
                 .api_key_env
@@ -429,7 +464,15 @@ impl ProviderRuntime {
             AuthStatus::Ok
         };
 
-        let budget = state.and_then(|s| s.budget.clone());
+        let local = backend.budget_limit_usd.map(|limit| {
+            local_budget_snapshot(
+                limit,
+                backend.budget_reset_interval,
+                state.and_then(|s| s.local_budget.as_ref()),
+                wall_now,
+            )
+        });
+        let budget = combine_budgets(state.and_then(|s| s.budget.as_ref()), local);
         let cooldown_until = state
             .and_then(|s| s.cooldown_until)
             .filter(|&until| until > now)
@@ -439,6 +482,105 @@ impl ProviderRuntime {
             auth_status,
             budget,
             cooldown_until,
+        }
+    }
+
+    /// Seeds current-window local spend from `request_logs` for every backend
+    /// in `backends` that has `budget_limit_usd` configured, and clears local
+    /// spend state for any backend in `backends` without a local limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if querying SQLite fails.
+    pub fn seed_local_budgets(
+        &self,
+        db: &Db,
+        backends: &[BackendDef],
+        now: time::OffsetDateTime,
+    ) -> anyhow::Result<()> {
+        let mut seeded: Vec<(String, Option<LocalBudgetState>)> =
+            Vec::with_capacity(backends.len());
+        for b in backends {
+            if b.budget_limit_usd.is_some() {
+                let start_ms = window_start_ms(b.budget_reset_interval, now);
+                let (spent_usd, first_spend_ms): (f64, Option<i64>) = db.with_read(|conn| {
+                    let row = conn.query_row(
+                        "SELECT COALESCE(SUM(cost), 0.0), MIN(created_at)
+                         FROM request_logs
+                         WHERE backend = ?1 AND created_at >= ?2 AND cost IS NOT NULL",
+                        rusqlite::params![b.name, start_ms],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?;
+                    Ok(row)
+                })?;
+                seeded.push((
+                    b.name.clone(),
+                    Some(LocalBudgetState {
+                        window_start_ms: start_ms,
+                        spent_usd,
+                        first_spend_ms,
+                    }),
+                ));
+            } else {
+                seeded.push((b.name.clone(), None));
+            }
+        }
+
+        let mut map = self
+            .backends
+            .write()
+            .expect("runtime backends lock poisoned");
+        for (name, local) in seeded {
+            match local {
+                Some(state) => {
+                    map.entry(name).or_default().local_budget = Some(state);
+                }
+                None => {
+                    if let Some(entry) = map.get_mut(&name) {
+                        entry.local_budget = None;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Records `cost_usd` of completed spend for `backend` in the UTC window
+    /// containing `now`, rolling over to `0.0` when `now` enters a new window.
+    pub fn record_spend(
+        &self,
+        backend: &str,
+        cost_usd: f64,
+        interval: ResetInterval,
+        now: time::OffsetDateTime,
+    ) {
+        if !cost_usd.is_finite() || cost_usd <= 0.0 {
+            return;
+        }
+        let now_ms = offset_datetime_ms(now);
+        let current_start = window_start_ms(interval, now);
+        let mut map = self
+            .backends
+            .write()
+            .expect("runtime backends lock poisoned");
+        let entry = map.entry(backend.to_string()).or_default();
+        match &mut entry.local_budget {
+            Some(local) => {
+                if current_start > local.window_start_ms {
+                    local.window_start_ms = current_start;
+                    local.spent_usd = 0.0;
+                    local.first_spend_ms = None;
+                }
+                local.spent_usd += cost_usd;
+                local.first_spend_ms.get_or_insert(now_ms);
+            }
+            None => {
+                entry.local_budget = Some(LocalBudgetState {
+                    window_start_ms: current_start,
+                    spent_usd: cost_usd,
+                    first_spend_ms: Some(now_ms),
+                });
+            }
         }
     }
 
@@ -502,6 +644,8 @@ impl ProviderRuntime {
                     usage_pct: None,
                     payg_enabled: None,
                     reset_at: None,
+                    burn_rate_usd_per_day: None,
+                    estimated_depletion_at: None,
                     error: None,
                     checked_at_ms,
                 });
@@ -675,6 +819,8 @@ pub async fn poll_backend_budget(state: &AppState, backend: &Backend) -> Option<
                 usage_pct: None,
                 payg_enabled: None,
                 reset_at: None,
+                burn_rate_usd_per_day: None,
+                estimated_depletion_at: None,
                 error: Some(BudgetPollError::AuthExpired.to_string()),
                 checked_at_ms: now_epoch_ms(),
             }
@@ -704,6 +850,8 @@ pub async fn poll_backend_budget(state: &AppState, backend: &Backend) -> Option<
                 usage_pct: None,
                 payg_enabled: None,
                 reset_at: None,
+                burn_rate_usd_per_day: None,
+                estimated_depletion_at: None,
                 error: Some(msg),
                 checked_at_ms: now_epoch_ms(),
             }
@@ -764,6 +912,149 @@ pub fn spawn_budget_poller(state: AppState) -> tokio::task::JoinHandle<()> {
     })
 }
 
+/// Returns the start of the next UTC reset window after `now` as Unix epoch
+/// milliseconds, or `None` for [`ResetInterval::Never`].
+pub fn next_reset_ms(interval: ResetInterval, now: time::OffsetDateTime) -> Option<i64> {
+    let next_date = match interval {
+        ResetInterval::Never => return None,
+        ResetInterval::Daily => now.date() + time::Duration::days(1),
+        ResetInterval::Weekly => {
+            let days_from_monday = now.date().weekday().number_days_from_monday() as i64;
+            now.date() + time::Duration::days(7 - days_from_monday)
+        }
+        ResetInterval::Monthly => {
+            let date = now.date();
+            let (year, month) = if date.month() == time::Month::December {
+                (date.year() + 1, time::Month::January)
+            } else {
+                (date.year(), date.month().next())
+            };
+            time::Date::from_calendar_date(year, month, 1)
+                .expect("1st of next month is always a valid date")
+        }
+    };
+    Some(next_date.midnight().assume_utc().unix_timestamp() * 1000)
+}
+
+fn offset_datetime_ms(dt: time::OffsetDateTime) -> i64 {
+    dt.unix_timestamp() * 1000 + i64::from(dt.millisecond())
+}
+
+fn local_budget_snapshot(
+    limit_usd: f64,
+    interval: ResetInterval,
+    local: Option<&LocalBudgetState>,
+    now: time::OffsetDateTime,
+) -> BudgetSnapshot {
+    let now_ms = offset_datetime_ms(now);
+    let current_start = window_start_ms(interval, now);
+    let (spent, first_spend_ms) = match local {
+        Some(l) if current_start <= l.window_start_ms => (l.spent_usd.max(0.0), l.first_spend_ms),
+        _ => (0.0, None),
+    };
+
+    let remaining_usd = (limit_usd - spent).max(0.0);
+    let usage_pct = ((spent / limit_usd) * 100.0).clamp(0.0, 100.0);
+    let status = if remaining_usd <= 0.0 {
+        BudgetStatus::Exhausted
+    } else {
+        BudgetStatus::Ok
+    };
+    let reset_at = next_reset_ms(interval, now).map(crate::admin::logs::ms_to_rfc3339);
+
+    let (burn_rate_usd_per_day, estimated_depletion_at) = if spent > 0.0 {
+        let origin_ms = match interval {
+            ResetInterval::Never => first_spend_ms.unwrap_or(now_ms),
+            _ => current_start,
+        };
+        let elapsed_ms = (now_ms - origin_ms).max(0);
+        // 1-hour floor prevents initial bursts from producing absurd burn rates.
+        let elapsed_days = (elapsed_ms as f64 / 86_400_000.0).max(1.0 / 24.0);
+        let burn_rate = spent / elapsed_days;
+        let depletion = if remaining_usd > 0.0 && burn_rate > 0.0 {
+            let days_left = remaining_usd / burn_rate;
+            if days_left.is_finite() && days_left <= 3650.0 {
+                let dep_ms = now_ms.saturating_add((days_left * 86_400_000.0) as i64);
+                Some(crate::admin::logs::ms_to_rfc3339(dep_ms))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        (Some(burn_rate), depletion)
+    } else {
+        (None, None)
+    };
+
+    BudgetSnapshot {
+        status,
+        remaining_usd: Some(remaining_usd),
+        limit_usd: Some(limit_usd),
+        usage_pct: Some(usage_pct),
+        payg_enabled: None,
+        reset_at,
+        burn_rate_usd_per_day,
+        estimated_depletion_at,
+        error: None,
+        checked_at_ms: now_ms,
+    }
+}
+
+fn combine_budgets(
+    remote: Option<&BudgetSnapshot>,
+    local: Option<BudgetSnapshot>,
+) -> Option<BudgetSnapshot> {
+    match (remote, local) {
+        (None, None) => None,
+        (Some(r), None) => Some(r.clone()),
+        (None, Some(l)) => Some(l),
+        (Some(r), Some(l)) => {
+            let pick_local = if l.status == BudgetStatus::Exhausted
+                && r.status != BudgetStatus::Exhausted
+            {
+                true
+            } else if r.status == BudgetStatus::Exhausted && l.status != BudgetStatus::Exhausted {
+                false
+            } else {
+                match (r.remaining_usd, l.remaining_usd) {
+                    (Some(rr), Some(lr)) => lr <= rr,
+                    (None, Some(_)) => true,
+                    (Some(_), None) => false,
+                    (None, None) => true,
+                }
+            };
+            let mut chosen = if pick_local {
+                l
+            } else {
+                let mut r_clone = r.clone();
+                if r_clone.burn_rate_usd_per_day.is_none() {
+                    r_clone.burn_rate_usd_per_day = l.burn_rate_usd_per_day;
+                    if let (Some(rem), Some(rate)) =
+                        (r_clone.remaining_usd, r_clone.burn_rate_usd_per_day)
+                        && rem > 0.0
+                        && rate > 0.0
+                    {
+                        let days_left = rem / rate;
+                        if days_left.is_finite() && days_left <= 3650.0 {
+                            let dep_ms = l
+                                .checked_at_ms
+                                .saturating_add((days_left * 86_400_000.0) as i64);
+                            r_clone.estimated_depletion_at =
+                                Some(crate::admin::logs::ms_to_rfc3339(dep_ms));
+                        }
+                    }
+                }
+                r_clone
+            };
+            if r.status == BudgetStatus::Exhausted {
+                chosen.status = BudgetStatus::Exhausted;
+            }
+            Some(chosen)
+        }
+    }
+}
+
 fn requires_key(provider_type: ProviderType) -> bool {
     provider_type != ProviderType::Generic
 }
@@ -809,6 +1100,8 @@ mod tests {
             tok_s_estimate: None,
             provider_type,
             provider_config,
+            budget_limit_usd: None,
+            budget_reset_interval: ResetInterval::Monthly,
         }
     }
 
@@ -834,6 +1127,8 @@ mod tests {
             tok_s_estimate: None,
             provider_type,
             provider_config,
+            budget_limit_usd: None,
+            budget_reset_interval: ResetInterval::Monthly,
         }
     }
 
@@ -927,6 +1222,8 @@ mod tests {
                 usage_pct: Some(100.0),
                 payg_enabled: Some(false),
                 reset_at: None,
+                burn_rate_usd_per_day: None,
+                estimated_depletion_at: None,
                 error: None,
                 checked_at_ms: 1_700_000_000_000,
             },
@@ -1068,5 +1365,315 @@ mod tests {
             rt_cap.lookup_session("m", "k-10000", t0),
             Some("backend-a".to_string())
         );
+    }
+
+    fn utc(s: &str) -> time::OffsetDateTime {
+        time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+            .expect("valid rfc3339")
+    }
+
+    fn utc_ms(s: &str) -> i64 {
+        utc(s).unix_timestamp() * 1000
+    }
+
+    #[test]
+    fn next_reset_ms_computes_utc_boundaries() {
+        use crate::limits::ResetInterval;
+
+        assert_eq!(
+            next_reset_ms(ResetInterval::Never, utc("2026-07-19T10:30:00Z")),
+            None
+        );
+        assert_eq!(
+            next_reset_ms(ResetInterval::Daily, utc("2026-07-19T23:59:59Z")),
+            Some(utc_ms("2026-07-20T00:00:00Z"))
+        );
+        // 2026-07-13 is Monday -> next reset is Monday 2026-07-20.
+        assert_eq!(
+            next_reset_ms(ResetInterval::Weekly, utc("2026-07-13T00:00:00Z")),
+            Some(utc_ms("2026-07-20T00:00:00Z"))
+        );
+        // 2026-07-19 is Sunday -> next reset is Monday 2026-07-20.
+        assert_eq!(
+            next_reset_ms(ResetInterval::Weekly, utc("2026-07-19T12:00:00Z")),
+            Some(utc_ms("2026-07-20T00:00:00Z"))
+        );
+        // Monthly mid-month, December->January, and leap-year February.
+        assert_eq!(
+            next_reset_ms(ResetInterval::Monthly, utc("2026-07-19T10:00:00Z")),
+            Some(utc_ms("2026-08-01T00:00:00Z"))
+        );
+        assert_eq!(
+            next_reset_ms(ResetInterval::Monthly, utc("2026-12-31T23:59:59Z")),
+            Some(utc_ms("2027-01-01T00:00:00Z"))
+        );
+        assert_eq!(
+            next_reset_ms(ResetInterval::Monthly, utc("2028-02-29T12:00:00Z")),
+            Some(utc_ms("2028-03-01T00:00:00Z"))
+        );
+    }
+
+    #[test]
+    fn local_budget_exhaustion_and_window_rollover_recovery() {
+        use crate::limits::ResetInterval;
+
+        let rt = ProviderRuntime::new(Duration::from_secs(60));
+        let now_inst = Instant::now();
+        let t1 = utc("2026-07-19T10:00:00Z");
+
+        let mut backend = test_backend(
+            "anth",
+            ProviderType::Anthropic,
+            ProviderConfig::Anthropic,
+            Some("k"),
+        );
+        backend.budget_limit_usd = Some(10.0);
+        backend.budget_reset_interval = ResetInterval::Daily;
+
+        let mut def = test_backend_def(
+            "anth",
+            ProviderType::Anthropic,
+            ProviderConfig::Anthropic,
+            Some("k"),
+        );
+        def.budget_limit_usd = Some(10.0);
+        def.budget_reset_interval = ResetInterval::Daily;
+
+        // Initially eligible with full budget.
+        assert_eq!(
+            rt.eligibility_at(&backend, now_inst, t1),
+            Eligibility::Eligible
+        );
+        let v0 = rt.view_at(&def, now_inst, t1);
+        let b0 = v0.budget.expect("local budget snapshot");
+        assert_eq!(b0.status, BudgetStatus::Ok);
+        assert_eq!(b0.remaining_usd, Some(10.0));
+        assert_eq!(b0.limit_usd, Some(10.0));
+        assert_eq!(b0.usage_pct, Some(0.0));
+        assert_eq!(b0.burn_rate_usd_per_day, None);
+        assert_eq!(b0.estimated_depletion_at, None);
+
+        // Spend $4 -> still eligible, $6 remaining.
+        rt.record_spend("anth", 4.0, ResetInterval::Daily, t1);
+        assert_eq!(
+            rt.eligibility_at(&backend, now_inst, t1),
+            Eligibility::Eligible
+        );
+        let b1 = rt.view_at(&def, now_inst, t1).budget.expect("budget");
+        assert_eq!(b1.status, BudgetStatus::Ok);
+        assert!((b1.remaining_usd.unwrap() - 6.0).abs() < 1e-9);
+        assert!((b1.usage_pct.unwrap() - 40.0).abs() < 1e-9);
+
+        // Spend another $7 (total $11 >= $10) -> exhausted and hard-skipped.
+        rt.record_spend(
+            "anth",
+            7.0,
+            ResetInterval::Daily,
+            utc("2026-07-19T11:00:00Z"),
+        );
+        assert_eq!(
+            rt.eligibility_at(&backend, now_inst, utc("2026-07-19T11:00:00Z")),
+            Eligibility::Excluded("budget exhausted")
+        );
+        let b2 = rt
+            .view_at(&def, now_inst, utc("2026-07-19T11:00:00Z"))
+            .budget
+            .expect("budget");
+        assert_eq!(b2.status, BudgetStatus::Exhausted);
+        assert_eq!(b2.remaining_usd, Some(0.0));
+        assert_eq!(b2.usage_pct, Some(100.0));
+
+        // Next UTC day -> window rolls over and backend automatically recovers.
+        let t_next = utc("2026-07-20T00:00:00Z");
+        assert_eq!(
+            rt.eligibility_at(&backend, now_inst, t_next),
+            Eligibility::Eligible
+        );
+        let b3 = rt.view_at(&def, now_inst, t_next).budget.expect("budget");
+        assert_eq!(b3.status, BudgetStatus::Ok);
+        assert_eq!(b3.remaining_usd, Some(10.0));
+        assert_eq!(b3.usage_pct, Some(0.0));
+
+        // New spend in the new day starts from 0, not 11.
+        rt.record_spend(
+            "anth",
+            2.0,
+            ResetInterval::Daily,
+            utc("2026-07-20T02:00:00Z"),
+        );
+        let b4 = rt
+            .view_at(&def, now_inst, utc("2026-07-20T02:00:00Z"))
+            .budget
+            .expect("budget");
+        assert!((b4.remaining_usd.unwrap() - 8.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn local_budget_burn_rate_and_depletion_prediction() {
+        use crate::limits::ResetInterval;
+
+        let rt = ProviderRuntime::new(Duration::from_secs(60));
+        let now_inst = Instant::now();
+
+        let mut def = test_backend_def(
+            "anth",
+            ProviderType::Anthropic,
+            ProviderConfig::Anthropic,
+            Some("k"),
+        );
+        def.budget_limit_usd = Some(100.0);
+        def.budget_reset_interval = ResetInterval::Monthly;
+
+        // 10 minutes into the month: 1-hour floor (1/24 day) applies.
+        let t_early = utc("2026-07-01T00:10:00Z");
+        rt.record_spend("anth", 1.0, ResetInterval::Monthly, t_early);
+        let b_early = rt.view_at(&def, now_inst, t_early).budget.expect("budget");
+        // $1 / (1/24 day) = $24/day
+        assert!((b_early.burn_rate_usd_per_day.unwrap() - 24.0).abs() < 1e-6);
+        assert!(b_early.estimated_depletion_at.is_some());
+
+        // 4 days into the month with $20 total spent -> $5/day, $80 left -> 16 days left (July 21).
+        let t_day4 = utc("2026-07-05T00:00:00Z");
+        rt.record_spend("anth", 19.0, ResetInterval::Monthly, t_day4);
+        let b_day4 = rt.view_at(&def, now_inst, t_day4).budget.expect("budget");
+        assert!((b_day4.burn_rate_usd_per_day.unwrap() - 5.0).abs() < 1e-6);
+        assert_eq!(
+            b_day4.estimated_depletion_at.as_deref(),
+            Some("2026-07-21T00:00:00Z")
+        );
+
+        // `Never` interval uses `first_spend_ms` as origin.
+        let mut never_def = test_backend_def(
+            "never-b",
+            ProviderType::Openai,
+            ProviderConfig::Openai,
+            Some("k"),
+        );
+        never_def.budget_limit_usd = Some(50.0);
+        never_def.budget_reset_interval = ResetInterval::Never;
+        rt.record_spend(
+            "never-b",
+            10.0,
+            ResetInterval::Never,
+            utc("2026-07-01T00:00:00Z"),
+        );
+        let b_never = rt
+            .view_at(&never_def, now_inst, utc("2026-07-03T00:00:00Z"))
+            .budget
+            .expect("budget");
+        // $10 over 2 days = $5/day, $40 left = 8 days -> 2026-07-11.
+        assert!((b_never.burn_rate_usd_per_day.unwrap() - 5.0).abs() < 1e-6);
+        assert_eq!(
+            b_never.estimated_depletion_at.as_deref(),
+            Some("2026-07-11T00:00:00Z")
+        );
+        assert_eq!(b_never.reset_at, None);
+    }
+
+    #[test]
+    fn seed_local_budgets_loads_window_spend_from_request_logs() {
+        use crate::limits::ResetInterval;
+        use crate::tokens::Db;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("seed.db")).unwrap();
+        let now = utc("2026-07-15T12:00:00Z");
+
+        db.with_write(|conn| {
+            // In current monthly window
+            conn.execute(
+                "INSERT INTO request_logs (id, created_at, token_id, model, backend, path, cost)
+                 VALUES ('r1', ?1, 'k1', 'm', 'anth', '/v1/messages', 3.5),
+                        ('r2', ?2, 'k1', 'm', 'anth', '/v1/messages', 1.5),
+                        ('r3', ?3, 'k1', 'm', 'anth', '/v1/messages', NULL),
+                        ('r4', ?4, 'k1', 'm', 'other', '/v1/messages', 99.0),
+                        ('r5', ?5, 'k1', 'm', 'anth', '/v1/messages', 50.0)",
+                rusqlite::params![
+                    utc_ms("2026-07-02T00:00:00Z"),
+                    utc_ms("2026-07-10T00:00:00Z"),
+                    utc_ms("2026-07-11T00:00:00Z"),
+                    utc_ms("2026-07-12T00:00:00Z"),
+                    utc_ms("2026-06-30T23:59:59Z"), // prior month
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let mut def = test_backend_def(
+            "anth",
+            ProviderType::Anthropic,
+            ProviderConfig::Anthropic,
+            Some("k"),
+        );
+        def.budget_limit_usd = Some(20.0);
+        def.budget_reset_interval = ResetInterval::Monthly;
+
+        let rt = ProviderRuntime::new(Duration::from_secs(60));
+        rt.seed_local_budgets(&db, &[def.clone()], now).unwrap();
+
+        let snap = rt
+            .view_at(&def, Instant::now(), now)
+            .budget
+            .expect("budget");
+        assert_eq!(snap.status, BudgetStatus::Ok);
+        assert!((snap.remaining_usd.unwrap() - 15.0).abs() < 1e-9);
+        assert!((snap.usage_pct.unwrap() - 25.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn local_budget_composes_with_remote_budget_stricter_wins() {
+        use crate::limits::ResetInterval;
+
+        let rt = ProviderRuntime::new(Duration::from_secs(60));
+        let now_inst = Instant::now();
+        let t = utc("2026-07-15T12:00:00Z");
+
+        let mut backend = test_backend(
+            "or",
+            ProviderType::Openrouter,
+            ProviderConfig::Openrouter(Default::default()),
+            Some("k"),
+        );
+        backend.budget_limit_usd = Some(10.0);
+        backend.budget_reset_interval = ResetInterval::Monthly;
+
+        let mut def = test_backend_def(
+            "or",
+            ProviderType::Openrouter,
+            ProviderConfig::Openrouter(Default::default()),
+            Some("k"),
+        );
+        def.budget_limit_usd = Some(10.0);
+        def.budget_reset_interval = ResetInterval::Monthly;
+
+        // Remote has $50 remaining, local has $10 remaining -> local ($10) is stricter.
+        rt.set_budget(
+            "or",
+            BudgetSnapshot {
+                status: BudgetStatus::Ok,
+                remaining_usd: Some(50.0),
+                limit_usd: Some(100.0),
+                usage_pct: Some(50.0),
+                payg_enabled: Some(false),
+                reset_at: None,
+                burn_rate_usd_per_day: None,
+                estimated_depletion_at: None,
+                error: None,
+                checked_at_ms: utc_ms("2026-07-15T12:00:00Z"),
+            },
+        );
+        let snap1 = rt.view_at(&def, now_inst, t).budget.expect("budget");
+        assert_eq!(snap1.status, BudgetStatus::Ok);
+        assert!((snap1.remaining_usd.unwrap() - 10.0).abs() < 1e-9);
+
+        // Exhaust local -> effective is Exhausted even though remote is Ok.
+        rt.record_spend("or", 10.0, ResetInterval::Monthly, t);
+        assert_eq!(
+            rt.eligibility_at(&backend, now_inst, t),
+            Eligibility::Excluded("budget exhausted")
+        );
+        let snap2 = rt.view_at(&def, now_inst, t).budget.expect("budget");
+        assert_eq!(snap2.status, BudgetStatus::Exhausted);
     }
 }

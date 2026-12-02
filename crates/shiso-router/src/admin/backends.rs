@@ -2,6 +2,7 @@
 //! routing snapshot, so changes take effect without a restart. Stored API
 //! keys are never echoed back — responses carry `has_api_key` instead.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use axum::Json;
@@ -10,10 +11,12 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Deserializer};
 
 use crate::catalog::{
-    self, BackendDef, BackendView, DeleteBackend, SchedulingClass, default_inject_usage,
+    self, BackendDef, BackendView, DeleteBackend, SchedulingClass, default_budget_reset_interval,
+    default_inject_usage,
 };
 use crate::config::BackendKind;
 use crate::error::AppError;
+use crate::limits::ResetInterval;
 use crate::providers::{
     BudgetSnapshot, LoginStatusView, MistralAuthMode, ProviderConfig, ProviderDescriptor,
     ProviderType, mistral_login, poll_backend_budget,
@@ -58,6 +61,10 @@ pub(crate) struct CreateBackendRequest {
     pub provider_type: ProviderType,
     #[serde(default = "default_provider_config_json")]
     pub provider_config: serde_json::Value,
+    #[serde(default)]
+    pub budget_limit_usd: Option<f64>,
+    #[serde(default = "default_budget_reset_interval")]
+    pub budget_reset_interval: ResetInterval,
 }
 
 /// PATCH body: absent field = leave unchanged, `null` = clear (for the
@@ -93,6 +100,9 @@ pub(crate) struct UpdateBackendRequest {
     /// Immutable after creation; supplying a different value returns `400 Bad Request`.
     pub provider_type: Option<ProviderType>,
     pub provider_config: Option<serde_json::Value>,
+    #[serde(deserialize_with = "some_option")]
+    pub budget_limit_usd: Option<Option<f64>>,
+    pub budget_reset_interval: Option<ResetInterval>,
 }
 
 #[expect(
@@ -197,6 +207,8 @@ pub(crate) async fn create_backend(
         tok_s_estimate: req.tok_s_estimate,
         provider_type: req.provider_type,
         provider_config,
+        budget_limit_usd: req.budget_limit_usd,
+        budget_reset_interval: req.budget_reset_interval,
     };
     validate(&state, &def)?;
 
@@ -209,6 +221,15 @@ pub(crate) async fn create_backend(
         )));
     }
     reload(&state).await?;
+    if def.budget_limit_usd.is_some() {
+        let db = state.db.clone();
+        let runtime = Arc::clone(&state.runtime);
+        let def_seed = def.clone();
+        blocking(move || {
+            runtime.seed_local_budgets(&db, &[def_seed], time::OffsetDateTime::now_utc())
+        })
+        .await?;
+    }
     Ok((StatusCode::CREATED, Json(backend_view(&state, &def))))
 }
 
@@ -235,6 +256,7 @@ pub(crate) async fn update_backend(
     }
 
     let mut auth_changed = false;
+    let mut budget_changed = false;
 
     if let Some(kinds) = req.kinds {
         def.kinds = kinds;
@@ -288,6 +310,18 @@ pub(crate) async fn update_backend(
         }
         def.provider_config = new_config;
     }
+    if let Some(limit) = req.budget_limit_usd
+        && def.budget_limit_usd != limit
+    {
+        def.budget_limit_usd = limit;
+        budget_changed = true;
+    }
+    if let Some(interval) = req.budget_reset_interval
+        && def.budget_reset_interval != interval
+    {
+        def.budget_reset_interval = interval;
+        budget_changed = true;
+    }
     validate(&state, &def)?;
 
     let db = state.db.clone();
@@ -299,6 +333,15 @@ pub(crate) async fn update_backend(
     if auth_changed {
         state.runtime.cancel_login(&name);
         state.runtime.clear_backend_state(&name);
+    }
+    if auth_changed || budget_changed {
+        let db = state.db.clone();
+        let runtime = Arc::clone(&state.runtime);
+        let def_seed = def.clone();
+        blocking(move || {
+            runtime.seed_local_budgets(&db, &[def_seed], time::OffsetDateTime::now_utc())
+        })
+        .await?;
     }
     Ok(Json(backend_view(&state, &def)))
 }

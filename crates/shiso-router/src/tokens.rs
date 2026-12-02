@@ -53,8 +53,10 @@ pub fn synthetic_key_name(token_id: &str) -> Option<&'static str> {
 /// version 14 added `models.upstream_timeout_ms`, the bound on waiting for a
 /// streaming target's response head; version 15 added typed provider columns
 /// (`backends.provider_type`, `backends.provider_config`) and per-target
-/// failover priority (`model_targets.priority`).
-const SCHEMA_VERSION: i64 = 15;
+/// failover priority (`model_targets.priority`); version 16 added optional
+/// local per-backend USD credit limits (`backends.budget_limit_usd`,
+/// `backends.budget_reset_interval`).
+const SCHEMA_VERSION: i64 = 16;
 
 /// A client API key as stored — everything except the secret, which exists
 /// only as a SHA-256 hash. Records are immutable snapshots: admin updates
@@ -486,8 +488,10 @@ fn migrate(conn: &Connection) -> Result<()> {
             max_concurrency    INTEGER,
             max_tokens_cap     INTEGER,
             tok_s_estimate     REAL,
-            provider_type      TEXT NOT NULL DEFAULT 'generic',
-            provider_config    TEXT NOT NULL DEFAULT '{}'
+            provider_type         TEXT NOT NULL DEFAULT 'generic',
+            provider_config       TEXT NOT NULL DEFAULT '{}',
+            budget_limit_usd      REAL,
+            budget_reset_interval TEXT NOT NULL DEFAULT 'monthly'
         );
         CREATE TABLE IF NOT EXISTS models (
             name                    TEXT PRIMARY KEY,
@@ -561,6 +565,14 @@ fn migrate(conn: &Connection) -> Result<()> {
         (
             "provider_config",
             "ALTER TABLE backends ADD COLUMN provider_config TEXT NOT NULL DEFAULT '{}'",
+        ),
+        (
+            "budget_limit_usd",
+            "ALTER TABLE backends ADD COLUMN budget_limit_usd REAL",
+        ),
+        (
+            "budget_reset_interval",
+            "ALTER TABLE backends ADD COLUMN budget_reset_interval TEXT NOT NULL DEFAULT 'monthly'",
         ),
     ] {
         if !existing.contains(col) {
@@ -1621,5 +1633,44 @@ mod tests {
         assert_eq!(catalog.models.len(), 1);
         assert_eq!(catalog.models[0].targets.len(), 1);
         assert_eq!(catalog.models[0].targets[0].priority, 0);
+    }
+
+    #[test]
+    fn v16_adds_local_budget_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v15.db");
+        {
+            let db = Db::open(&path).unwrap();
+            db.with_write(|conn| {
+                conn.execute(
+                    "INSERT INTO backends (name, kinds, base_url, inject_usage, scheduling_class)
+                     VALUES ('legacy-b', '[\"anthropic\"]', 'https://api.anthropic.com', 1, 'unrestricted')",
+                    [],
+                )?;
+                let cols = table_columns(conn, "backends")?;
+                if cols.contains("budget_limit_usd") {
+                    conn.execute("ALTER TABLE backends DROP COLUMN budget_limit_usd", [])?;
+                }
+                if cols.contains("budget_reset_interval") {
+                    conn.execute("ALTER TABLE backends DROP COLUMN budget_reset_interval", [])?;
+                }
+                conn.pragma_update(None, "user_version", 15i64)?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let version: i64 = db
+            .with_read(|conn| Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(version, 16);
+
+        let catalog = crate::catalog::load_all(&db).unwrap();
+        assert_eq!(catalog.backends.len(), 1);
+        assert_eq!(catalog.backends[0].budget_limit_usd, None);
+        assert_eq!(
+            catalog.backends[0].budget_reset_interval,
+            ResetInterval::Monthly
+        );
     }
 }

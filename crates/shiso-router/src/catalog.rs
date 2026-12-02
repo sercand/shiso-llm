@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::config::{ConfigError, resolve_secret};
+pub use crate::limits::ResetInterval;
 use crate::providers::{
     AuthStatus, BackendRuntimeView, MistralAuthMode, ProviderConfig, ProviderType,
 };
@@ -112,6 +113,10 @@ pub(crate) fn default_inject_usage() -> bool {
 
 pub(crate) fn default_weight() -> u32 {
     1
+}
+
+pub(crate) fn default_budget_reset_interval() -> ResetInterval {
+    ResetInterval::Monthly
 }
 
 /// How a backend is scheduled against the device it runs on.
@@ -259,6 +264,12 @@ pub struct BackendDef {
     /// Typed provider-specific configuration.
     #[serde(skip)]
     pub provider_config: ProviderConfig,
+    /// Optional local USD spend limit per reset window; `None` disables local budget tracking.
+    #[serde(default)]
+    pub budget_limit_usd: Option<f64>,
+    /// Reset interval for the local USD spend limit (default `monthly`).
+    #[serde(default = "default_budget_reset_interval")]
+    pub budget_reset_interval: ResetInterval,
 }
 
 /// The admin-API view of a backend: the stored secret is never echoed
@@ -295,6 +306,10 @@ pub struct BackendView {
     pub provider_type: ProviderType,
     /// Typed provider-specific configuration serialized as JSON.
     pub provider_config: serde_json::Value,
+    /// Optional local USD spend limit per reset window.
+    pub budget_limit_usd: Option<f64>,
+    /// Reset interval for the local USD spend limit.
+    pub budget_reset_interval: ResetInterval,
     /// Live runtime state (auth status, budget snapshot, active cooldown).
     pub runtime: BackendRuntimeView,
 }
@@ -336,6 +351,8 @@ impl BackendDef {
             tok_s_estimate: self.tok_s_estimate,
             provider_type: self.provider_type,
             provider_config: self.provider_config.to_json(),
+            budget_limit_usd: self.budget_limit_usd,
+            budget_reset_interval: self.budget_reset_interval,
             runtime,
         }
     }
@@ -676,6 +693,14 @@ pub(crate) fn validate_backend(b: &BackendDef, known_groups: &[String]) -> Resul
     {
         return Err(format!(
             "backend {:?}: tok_s_estimate must be a positive number",
+            b.name
+        ));
+    }
+    if let Some(limit) = b.budget_limit_usd
+        && (!limit.is_finite() || limit <= 0.0)
+    {
+        return Err(format!(
+            "backend {:?}: budget_limit_usd must be a positive number",
             b.name
         ));
     }
@@ -1165,8 +1190,9 @@ fn write_backend(conn: &Connection, def: &BackendDef) -> Result<()> {
         "INSERT INTO backends (name, kinds, base_url, anthropic_base_url, api_key, api_key_env,
                                anthropic_version, inject_usage, scheduling_class,
                                exclusive_group_id, max_concurrency, max_tokens_cap,
-                               tok_s_estimate, provider_type, provider_config)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                               tok_s_estimate, provider_type, provider_config,
+                               budget_limit_usd, budget_reset_interval)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         rusqlite::params![
             def.name,
             serde_json::to_string(&def.kinds).context("serializing backend kinds")?,
@@ -1183,6 +1209,8 @@ fn write_backend(conn: &Connection, def: &BackendDef) -> Result<()> {
             def.tok_s_estimate,
             def.provider_type.as_str(),
             provider_config,
+            def.budget_limit_usd,
+            def.budget_reset_interval.as_str(),
         ],
     )?;
     Ok(())
@@ -1252,7 +1280,8 @@ fn read_backends(conn: &Connection) -> Result<Vec<BackendDef>> {
     let mut stmt = conn.prepare(
         "SELECT name, kinds, base_url, anthropic_base_url, api_key, api_key_env, anthropic_version,
                 inject_usage, scheduling_class, exclusive_group_id, max_concurrency,
-                max_tokens_cap, tok_s_estimate, provider_type, provider_config
+                max_tokens_cap, tok_s_estimate, provider_type, provider_config,
+                budget_limit_usd, budget_reset_interval
          FROM backends ORDER BY name",
     )?;
     let rows = stmt
@@ -1297,6 +1326,14 @@ fn read_backends(conn: &Connection) -> Result<Vec<BackendDef>> {
                         e.into(),
                     )
                 })?;
+            let bri_raw: String = row.get(16)?;
+            let budget_reset_interval = ResetInterval::parse(&bri_raw).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    16,
+                    rusqlite::types::Type::Text,
+                    format!("invalid budget_reset_interval {bri_raw:?}").into(),
+                )
+            })?;
             Ok(BackendDef {
                 name: row.get(0)?,
                 kinds,
@@ -1313,6 +1350,8 @@ fn read_backends(conn: &Connection) -> Result<Vec<BackendDef>> {
                 tok_s_estimate: row.get(12)?,
                 provider_type,
                 provider_config,
+                budget_limit_usd: row.get(15)?,
+                budget_reset_interval,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1484,6 +1523,8 @@ mod tests {
             tok_s_estimate: None,
             provider_type: ProviderType::Generic,
             provider_config: ProviderConfig::Generic,
+            budget_limit_usd: None,
+            budget_reset_interval: ResetInterval::Monthly,
         }
     }
 
@@ -1895,6 +1936,22 @@ mod tests {
             },
             BackendDef {
                 tok_s_estimate: Some(f64::NAN),
+                ..backend("ok")
+            },
+            BackendDef {
+                budget_limit_usd: Some(0.0),
+                ..backend("ok")
+            },
+            BackendDef {
+                budget_limit_usd: Some(-10.0),
+                ..backend("ok")
+            },
+            BackendDef {
+                budget_limit_usd: Some(f64::NAN),
+                ..backend("ok")
+            },
+            BackendDef {
+                budget_limit_usd: Some(f64::INFINITY),
                 ..backend("ok")
             },
         ] {
