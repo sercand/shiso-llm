@@ -160,6 +160,7 @@ details.s-disclosure summary { cursor: pointer; font-weight: var(--shiso-weight-
 details.s-disclosure summary::-webkit-details-marker { display: none; }
 details.s-disclosure[open] summary { color: var(--shiso-text); margin-bottom: var(--shiso-space-3); }
 details.s-disclosure .s-input, details.s-disclosure .s-select, details.s-disclosure .s-textarea { background: var(--shiso-card); }
+details.s-disclosure--inline { background: transparent; border-radius: 0; padding: var(--shiso-space-2) 0 0; border-top: 1px solid var(--shiso-line); margin-top: 2px; }
 .tier-head { display: flex; align-items: center; justify-content: space-between; font-size: var(--shiso-text-xs); font-weight: var(--shiso-weight-semibold); color: var(--shiso-text-2); letter-spacing: 0.04em; text-transform: uppercase; }
 .target-card { display: grid; gap: var(--shiso-space-2); }
 .model-link-row {
@@ -211,7 +212,12 @@ details.s-disclosure .s-input, details.s-disclosure .s-select, details.s-disclos
 .seg-bar { display: flex; height: 6px; border-radius: var(--shiso-radius-full); overflow: hidden; background: var(--shiso-fill); gap: 1px; }
 .seg-bar > span { height: 100%; display: block; }
 .chart-wrap { position: relative; width: 100%; }
-.chart-svg { width: 100%; height: 220px; display: block; overflow: visible; }
+.chart-grid { display: grid; grid-template-columns: 52px minmax(0, 1fr); gap: 6px 10px; align-items: stretch; }
+.chart-yaxis { display: flex; flex-direction: column; justify-content: space-between; text-align: right; font-size: var(--shiso-text-xs); color: var(--shiso-text-2); font-variant-numeric: tabular-nums; padding: 2px 0; user-select: none; }
+.chart-plot { position: relative; height: 196px; }
+.chart-svg { width: 100%; height: 100%; display: block; }
+.chart-xaxis { grid-column: 2; display: grid; font-size: var(--shiso-text-xs); color: var(--shiso-text-2); font-variant-numeric: tabular-nums; user-select: none; }
+.chart-xaxis span { text-align: center; white-space: nowrap; overflow: hidden; }
 .chart-tip {
   position: absolute; pointer-events: none; z-index: 20;
   background: var(--shiso-card); border: 1px solid var(--shiso-line);

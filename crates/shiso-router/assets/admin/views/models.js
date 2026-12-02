@@ -419,14 +419,14 @@ function targetCardHtml(t, idx, showImage) {
       </div>
     </div>
 
-    <details class="s-disclosure" style="background:var(--shiso-card)" ${showAdv ? "open" : ""}>
-      <summary>${isFal ? "fal endpoints &amp; pricing override" : "URL override, image API &amp; pricing override"} <span>▾</span></summary>
+    <details class="s-disclosure s-disclosure--inline" ${showAdv ? "open" : ""}>
+      <summary>${isFal ? "fal endpoints &amp; pricing override" : (showImage ? "URL override, image API &amp; pricing" : "URL &amp; pricing override")} <span>▾</span></summary>
       <div class="s-stack">
         <div class="s-field">
           <label class="s-label">${isFal ? "Generate URL (fal, required)" : "URL override (optional)"}</label>
           <input class="s-input s-mono" type="url" data-tf="url" value="${esc(t.url)}" placeholder="https://fal.run/...">
         </div>
-        ${!isFal ? `<div class="s-field">
+        ${!isFal && (showImage || (t.image_api && t.image_api !== "none")) ? `<div class="s-field">
           <label class="s-label">Image API</label>
           <select class="s-select" data-tf="image_api">
             <option value="none" ${(!t.image_api || t.image_api === "none") ? "selected" : ""}>As sent — no conversion</option>

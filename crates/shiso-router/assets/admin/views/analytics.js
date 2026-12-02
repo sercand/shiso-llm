@@ -36,9 +36,17 @@ function rangeDayBuckets(rows) {
   return out;
 }
 
+function niceCeiling(rawMax) {
+  if (rawMax <= 0) return 1;
+  const exp = Math.pow(10, Math.floor(Math.log10(rawMax)));
+  const frac = rawMax / exp;
+  const nice = frac <= 1 ? 1 : frac <= 1.2 ? 1.2 : frac <= 1.5 ? 1.5 : frac <= 2 ? 2 : frac <= 2.5 ? 2.5 : frac <= 3 ? 3 : frac <= 4 ? 4 : frac <= 5 ? 5 : frac <= 6 ? 6 : frac <= 8 ? 8 : 10;
+  return nice * exp;
+}
+
 function renderInteractiveChart(days, { metric, showCached }) {
-  const W = 880, H = 200, padL = 52, padR = 12, padT = 10, padB = 26;
-  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const W = 1000, H = 200, padT = 6, padB = 2;
+  const plotH = H - padT - padB;
   const vals = days.map(d =>
     metric === "tokens"
       ? ((showCached ? d.cached : 0) + d.input + d.output)
@@ -48,23 +56,28 @@ function renderInteractiveChart(days, { metric, showCached }) {
   if (rawMax <= 0) {
     return `<div class="s-muted" style="height:200px; display:grid; place-items:center">No usage recorded in this range.</div>`;
   }
-  const maxV = rawMax * 1.1;
-  const fmtY = v => metric === "cost"
-    ? "$" + (v >= 10 ? Math.round(v) : v.toFixed(2))
-    : fmtCompact(Math.round(v));
+  const maxV = niceCeiling(rawMax);
+  const fmtY = v => {
+    if (v === 0) return "0";
+    if (metric === "cost") return "$" + (v >= 10 ? Math.round(v) : v.toFixed(2).replace(/\.00$/, ""));
+    if (v >= 1e9) return (v / 1e9).toFixed(v % 1e9 === 0 ? 0 : 1) + "B";
+    if (v >= 1e6) return (v / 1e6).toFixed(v % 1e6 === 0 ? 0 : 1) + "M";
+    if (v >= 1e3) return (v / 1e3).toFixed(v % 1e3 === 0 ? 0 : 1) + "k";
+    return String(Math.round(v));
+  };
 
-  const gridLines = [0, 0.25, 0.5, 0.75, 1].map(f => {
+  const ticks = [1, 0.75, 0.5, 0.25, 0];
+  const gridLines = ticks.map(f => {
     const y = padT + plotH * (1 - f);
-    return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--shiso-line)" stroke-dasharray="${f === 0 ? "" : "2 3"}" stroke-width="1"/>
-      <text x="${padL - 8}" y="${y + 4}" text-anchor="end" fill="var(--shiso-text-2)" font-size="11">${fmtY(maxV * f)}</text>`;
+    return `<line x1="0" y1="${y}" x2="${W}" y2="${y}" stroke="var(--shiso-line)" stroke-dasharray="${f === 0 ? "" : "3 4"}" stroke-width="1" vector-effect="non-scaling-stroke"/>`;
   }).join("");
 
-  const step = plotW / days.length;
-  const barW = Math.max(3, Math.min(52, step * 0.65));
+  const step = W / days.length;
+  const barW = Math.min(step * 0.56, 72);
   const labelEvery = days.length > 45 ? 10 : days.length > 14 ? 5 : 1;
 
   const bars = days.map((d, i) => {
-    const x = padL + i * step + (step - barW) / 2;
+    const x = i * step + (step - barW) / 2;
     let rects = "";
     if (metric === "tokens") {
       const hC = showCached ? (d.cached / maxV) * plotH : 0;
@@ -74,30 +87,39 @@ function renderInteractiveChart(days, { metric, showCached }) {
       const yI = yC - hI;
       const yO = yI - hO;
       rects = `
-        ${showCached && hC > 0 ? `<rect x="${x}" y="${yC}" width="${barW}" height="${Math.max(1, hC)}" fill="var(--shiso-chart-3)" rx="2"/>` : ""}
-        ${hI > 0 ? `<rect x="${x}" y="${yI}" width="${barW}" height="${Math.max(1, hI)}" fill="var(--shiso-chart-1)" rx="1"/>` : ""}
-        ${hO > 0 ? `<rect x="${x}" y="${yO}" width="${barW}" height="${Math.max(1, hO)}" fill="var(--shiso-chart-2)" rx="2"/>` : ""}`;
+        ${showCached && hC > 0 ? `<rect x="${x}" y="${yC}" width="${barW}" height="${Math.max(1.5, hC)}" fill="var(--shiso-chart-3)"/>` : ""}
+        ${hI > 0 ? `<rect x="${x}" y="${yI}" width="${barW}" height="${Math.max(1.5, hI)}" fill="var(--shiso-chart-1)"/>` : ""}
+        ${hO > 0 ? `<rect x="${x}" y="${yO}" width="${barW}" height="${Math.max(1.5, hO)}" fill="var(--shiso-chart-2)"/>` : ""}`;
     } else if (metric === "cost") {
       const h = (d.cost / maxV) * plotH;
-      if (h > 0) rects = `<rect x="${x}" y="${padT + plotH - h}" width="${barW}" height="${Math.max(1, h)}" fill="var(--shiso-chart-1)" rx="2"/>`;
+      if (h > 0) rects = `<rect x="${x}" y="${padT + plotH - h}" width="${barW}" height="${Math.max(1.5, h)}" fill="var(--shiso-chart-1)"/>`;
     } else {
       const ok = Math.max(0, d.requests - d.errors);
       const hOk = (ok / maxV) * plotH;
       const hErr = (d.errors / maxV) * plotH;
       rects = `
-        ${hOk > 0 ? `<rect x="${x}" y="${padT + plotH - hOk}" width="${barW}" height="${Math.max(1, hOk)}" fill="var(--shiso-chart-1)" rx="2"/>` : ""}
-        ${hErr > 0 ? `<rect x="${x}" y="${padT + plotH - hOk - hErr}" width="${barW}" height="${Math.max(1, hErr)}" fill="var(--shiso-bad)" rx="2"/>` : ""}`;
+        ${hOk > 0 ? `<rect x="${x}" y="${padT + plotH - hOk}" width="${barW}" height="${Math.max(1.5, hOk)}" fill="var(--shiso-chart-1)"/>` : ""}
+        ${hErr > 0 ? `<rect x="${x}" y="${padT + plotH - hOk - hErr}" width="${barW}" height="${Math.max(1.5, hErr)}" fill="var(--shiso-bad)"/>` : ""}`;
     }
-    const showLbl = i % labelEvery === 0 || i === days.length - 1;
     return `<g class="chart-col" data-cidx="${i}" style="cursor:pointer">
-      <rect x="${padL + i * step}" y="${padT}" width="${step}" height="${plotH}" fill="transparent"/>
+      <rect x="${i * step}" y="0" width="${step}" height="${H}" fill="transparent"/>
       ${rects}
-      ${showLbl ? `<text x="${x + barW / 2}" y="${H - 6}" text-anchor="middle" fill="var(--shiso-text-2)" font-size="11">${esc(d.date)}</text>` : ""}
     </g>`;
   }).join("");
 
+  const xLabels = days.map((d, i) => {
+    const show = i % labelEvery === 0 || i === days.length - 1;
+    return `<span>${show ? esc(d.date) : ""}</span>`;
+  }).join("");
+
   return `<div class="chart-wrap">
-    <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${gridLines}${bars}</svg>
+    <div class="chart-grid">
+      <div class="chart-yaxis">${ticks.map(f => `<span>${fmtY(maxV * f)}</span>`).join("")}</div>
+      <div class="chart-plot">
+        <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${gridLines}${bars}</svg>
+      </div>
+      <div class="chart-xaxis" style="grid-template-columns:repeat(${days.length}, minmax(0, 1fr))">${xLabels}</div>
+    </div>
     <div id="chart-tip" class="chart-tip"></div>
   </div>`;
 }
