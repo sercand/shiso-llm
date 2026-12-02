@@ -34,6 +34,8 @@ pub struct Routing {
     pub backends: Vec<BackendDef>,
     /// Defined model configurations.
     pub models: Vec<ModelDef>,
+    /// Resolved backends with secrets and parsed URLs, indexed by backend name.
+    resolved_backends: HashMap<String, Arc<Backend>>,
 }
 
 impl Routing {
@@ -172,12 +174,28 @@ impl Routing {
             }
         }
 
+        let resolved_backends: HashMap<String, Arc<Backend>> = resolved
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+
         Ok(Routing {
             routes,
             groups,
             backends,
             models,
+            resolved_backends,
         })
+    }
+
+    /// Returns the resolved `Backend` for `name`, if defined in this snapshot.
+    pub fn resolved_backend(&self, name: &str) -> Option<&Arc<Backend>> {
+        self.resolved_backends.get(name)
+    }
+
+    /// Iterates over all resolved backends in this snapshot.
+    pub fn resolved_backends(&self) -> impl Iterator<Item = &Arc<Backend>> {
+        self.resolved_backends.values()
     }
 
     /// Backend names, for validating model targets on the admin path.

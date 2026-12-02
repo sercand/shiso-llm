@@ -3,14 +3,18 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::balancer::Backend;
 use crate::catalog::BackendDef;
-use crate::providers::{BudgetSnapshot, BudgetStatus, ProviderType};
+use crate::providers::{BudgetPollError, BudgetSnapshot, BudgetStatus, ProviderType, now_epoch_ms};
+use crate::state::AppState;
+
+/// Interval at which the background budget poller wakes to check due backends.
+const BUDGET_POLLER_TICK: Duration = Duration::from_secs(5);
 
 /// Maximum number of entries retained in each affinity map before evicting the
 /// oldest entry.
@@ -324,6 +328,24 @@ impl ProviderRuntime {
         map.entry(backend.to_string()).or_default().auth_expired = true;
     }
 
+    /// Returns whether `backend` is currently marked as having expired credentials.
+    pub fn is_auth_expired(&self, backend: &str) -> bool {
+        self.backends
+            .read()
+            .expect("runtime backends lock poisoned")
+            .get(backend)
+            .is_some_and(|s| s.auth_expired)
+    }
+
+    /// Returns the most recent budget snapshot recorded for `backend`, if any.
+    pub fn budget(&self, backend: &str) -> Option<BudgetSnapshot> {
+        self.backends
+            .read()
+            .expect("runtime backends lock poisoned")
+            .get(backend)
+            .and_then(|s| s.budget.clone())
+    }
+
     /// Clears all mutable runtime state for `backend` (e.g. after credential
     /// rotation or OAuth login completion).
     pub fn clear_backend_state(&self, backend: &str) {
@@ -407,15 +429,116 @@ impl ProviderRuntime {
     }
 }
 
-fn requires_key(provider_type: ProviderType) -> bool {
-    provider_type != ProviderType::Generic
+/// Polls the upstream budget for `backend`, updates `state.runtime`, and
+/// returns the recorded [`BudgetSnapshot`].
+///
+/// Returns `None` if `backend` has no configured API key or its provider driver
+/// does not support budget polling.
+pub async fn poll_backend_budget(state: &AppState, backend: &Backend) -> Option<BudgetSnapshot> {
+    let api_key = backend.api_key.as_deref().filter(|k| !k.is_empty())?;
+    let fut = backend.provider_type.driver().fetch_budget(
+        &state.http,
+        &backend.base_url,
+        api_key,
+        &backend.provider_config,
+    )?;
+
+    let snapshot = match fut.await {
+        Ok(snap) => snap,
+        Err(BudgetPollError::AuthExpired) => {
+            tracing::warn!(
+                backend = %backend.name,
+                provider = %backend.provider_type,
+                "budget poll rejected credentials; marking backend auth_expired"
+            );
+            state.runtime.mark_auth_expired(&backend.name);
+            BudgetSnapshot {
+                status: BudgetStatus::Error,
+                remaining_usd: None,
+                limit_usd: None,
+                usage_pct: None,
+                payg_enabled: None,
+                reset_at: None,
+                error: Some(BudgetPollError::AuthExpired.to_string()),
+                checked_at_ms: now_epoch_ms(),
+            }
+        }
+        Err(BudgetPollError::Transient(msg)) => {
+            tracing::warn!(
+                backend = %backend.name,
+                provider = %backend.provider_type,
+                error = %msg,
+                "transient budget poll error"
+            );
+            BudgetSnapshot {
+                status: BudgetStatus::Error,
+                remaining_usd: None,
+                limit_usd: None,
+                usage_pct: None,
+                payg_enabled: None,
+                reset_at: None,
+                error: Some(msg),
+                checked_at_ms: now_epoch_ms(),
+            }
+        }
+    };
+
+    state.runtime.set_budget(&backend.name, snapshot.clone());
+    Some(snapshot)
 }
 
-fn now_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
+/// Spawns the background budget polling task that periodically refreshes
+/// budgets for all budget-capable backends with configured credentials.
+///
+/// The caller should abort the returned handle during graceful shutdown.
+pub fn spawn_budget_poller(state: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_polled: HashMap<String, Instant> = HashMap::new();
+        let mut ticker = tokio::time::interval(BUDGET_POLLER_TICK);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            ticker.tick().await;
+            let routing = state.routing();
+            let now = Instant::now();
+
+            let live_names: HashSet<&str> = routing
+                .resolved_backends()
+                .map(|b| b.name.as_str())
+                .collect();
+            last_polled.retain(|name, _| live_names.contains(name.as_str()));
+
+            let mut due = Vec::new();
+            for backend in routing.resolved_backends() {
+                let Some(interval) = backend
+                    .provider_type
+                    .driver()
+                    .budget_poll_interval(&backend.provider_config)
+                else {
+                    continue;
+                };
+                let has_key = backend.api_key.as_deref().is_some_and(|k| !k.is_empty());
+                if !has_key || state.runtime.is_auth_expired(&backend.name) {
+                    continue;
+                }
+                let is_due = last_polled
+                    .get(&backend.name)
+                    .is_none_or(|prev| now.saturating_duration_since(*prev) >= interval);
+                if is_due {
+                    due.push(Arc::clone(backend));
+                }
+            }
+
+            for backend in due {
+                last_polled.insert(backend.name.clone(), Instant::now());
+                let _ = poll_backend_budget(&state, &backend).await;
+            }
+        }
+    })
+}
+
+fn requires_key(provider_type: ProviderType) -> bool {
+    provider_type != ProviderType::Generic
 }
 
 fn format_cooldown_until(until: Instant, now: Instant) -> String {

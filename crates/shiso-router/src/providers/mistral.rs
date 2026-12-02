@@ -3,14 +3,38 @@
 use std::time::Duration;
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use serde::Deserialize;
 use serde_json::{Map, Value};
+use url::Url;
 use uuid::Uuid;
 
 use crate::catalog::BackendKind;
 use crate::providers::{
-    AuthContext, FailureClass, MistralAuthMode, ProviderConfig, ProviderDescriptor, ProviderDriver,
-    ProviderType, default_classify_error, session_uuid,
+    AuthContext, BudgetFuture, BudgetPollError, BudgetSnapshot, BudgetStatus, FailureClass,
+    MistralAuthMode, ProviderConfig, ProviderDescriptor, ProviderDriver, ProviderType,
+    default_classify_error, join_v1_path, now_epoch_ms, session_uuid,
 };
+
+/// Per-request timeout for Mistral budget polls.
+const BUDGET_POLL_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Deserialize)]
+struct MistralBudgetResponse {
+    #[serde(default)]
+    api_budget: Option<MistralBudgetMeter>,
+    #[serde(default)]
+    vibe_budget: Option<MistralBudgetMeter>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MistralBudgetMeter {
+    initial_budget: f64,
+    usage_percentage: f64,
+    #[serde(default)]
+    reset_at: Option<String>,
+    #[serde(default)]
+    payg_enabled: Option<bool>,
+}
 
 /// Default `metadata.call_source` value sent for Mistral Vibe requests.
 pub const DEFAULT_CALL_SOURCE: &str = "vibe_code";
@@ -141,5 +165,86 @@ impl ProviderDriver for MistralDriver {
             cfg.budget_poll_interval_secs
                 .unwrap_or(DEFAULT_BUDGET_POLL_INTERVAL_SECS),
         ))
+    }
+
+    fn fetch_budget<'a>(
+        &'a self,
+        client: &'a reqwest::Client,
+        base_url: &'a Url,
+        api_key: &'a str,
+        provider_config: &'a ProviderConfig,
+    ) -> Option<BudgetFuture<'a>> {
+        let auth_mode = match provider_config {
+            ProviderConfig::Mistral(cfg) => cfg.auth_mode,
+            _ => MistralAuthMode::ApiKey,
+        };
+        Some(Box::pin(async move {
+            let url =
+                join_v1_path(base_url, "/v1/billing/budget").map_err(BudgetPollError::Transient)?;
+            let resp = client
+                .get(url)
+                .header(header::AUTHORIZATION, format!("Bearer {api_key}"))
+                .header("api-key", api_key)
+                .timeout(BUDGET_POLL_TIMEOUT)
+                .send()
+                .await
+                .map_err(|e| {
+                    BudgetPollError::Transient(format!("mistral budget request failed: {e}"))
+                })?;
+
+            let status = resp.status();
+            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                return Err(BudgetPollError::AuthExpired);
+            }
+            if !status.is_success() {
+                return Err(BudgetPollError::Transient(format!(
+                    "mistral budget endpoint returned HTTP {}",
+                    status.as_u16()
+                )));
+            }
+
+            let payload: MistralBudgetResponse = resp.json().await.map_err(|e| {
+                BudgetPollError::Transient(format!("failed to parse mistral budget response: {e}"))
+            })?;
+
+            let meter = match auth_mode {
+                MistralAuthMode::VibeLogin => payload.vibe_budget,
+                MistralAuthMode::ApiKey => payload.api_budget,
+            };
+
+            let checked_at_ms = now_epoch_ms();
+            let Some(meter) = meter else {
+                return Ok(BudgetSnapshot {
+                    status: BudgetStatus::Unknown,
+                    remaining_usd: None,
+                    limit_usd: None,
+                    usage_pct: None,
+                    payg_enabled: None,
+                    reset_at: None,
+                    error: None,
+                    checked_at_ms,
+                });
+            };
+
+            let remaining_usd =
+                meter.initial_budget * (1.0 - meter.usage_percentage / 100.0).max(0.0);
+            let budget_status =
+                if meter.usage_percentage >= 100.0 && meter.payg_enabled != Some(true) {
+                    BudgetStatus::Exhausted
+                } else {
+                    BudgetStatus::Ok
+                };
+
+            Ok(BudgetSnapshot {
+                status: budget_status,
+                remaining_usd: Some(remaining_usd),
+                limit_usd: Some(meter.initial_budget),
+                usage_pct: Some(meter.usage_percentage),
+                payg_enabled: meter.payg_enabled,
+                reset_at: meter.reset_at,
+                error: None,
+                checked_at_ms,
+            })
+        }))
     }
 }

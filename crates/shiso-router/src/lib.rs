@@ -185,25 +185,33 @@ pub async fn run(args: cli::RouterArgs) -> anyhow::Result<()> {
         tracing::info!("shutting down");
     });
 
-    if let Some(admin_addr) = cfg.admin_listen {
+    let serve_result = if let Some(admin_addr) = cfg.admin_listen {
         let admin_app = build_admin_router(state.clone());
         let admin_listener = tokio::net::TcpListener::bind(admin_addr)
             .await
             .map_err(|e| anyhow::anyhow!("failed to bind admin listener {admin_addr}: {e}"))?;
+        let budget_poller = providers::runtime::spawn_budget_poller(state.clone());
         let admin_srv = axum::serve(admin_listener, admin_app).with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         });
-        tokio::try_join!(main_srv, admin_srv).map_err(|e| anyhow::anyhow!("server error: {e}"))?;
+        let res = tokio::try_join!(main_srv, admin_srv)
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("server error: {e}"));
+        budget_poller.abort();
+        res
     } else {
-        main_srv
+        let budget_poller = providers::runtime::spawn_budget_poller(state.clone());
+        let res = main_srv
             .await
-            .map_err(|e| anyhow::anyhow!("server error: {e}"))?;
-    }
+            .map_err(|e| anyhow::anyhow!("server error: {e}"));
+        budget_poller.abort();
+        res
+    };
 
     drop(state);
     let _ = log_writer.await;
 
-    Ok(())
+    serve_result
 }
 fn admin_routes(state: AppState) -> Router<AppState> {
     Router::new()

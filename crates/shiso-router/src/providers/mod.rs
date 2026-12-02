@@ -16,13 +16,16 @@ pub mod openai;
 pub mod openrouter;
 pub mod runtime;
 
-pub use runtime::{AuthStatus, BackendRuntimeView, Eligibility, ProviderRuntime};
+pub use runtime::{
+    AuthStatus, BackendRuntimeView, Eligibility, ProviderRuntime, poll_backend_budget,
+    spawn_budget_poller,
+};
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use serde::{Deserialize, Serialize};
@@ -486,6 +489,25 @@ pub(crate) fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     raw.parse::<f64>()
         .ok()
         .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+}
+
+/// Joins a `/v1/...` API path onto `base`, avoiding a doubled `/v1/v1` segment
+/// when `base` already ends with `/v1`.
+pub(crate) fn join_v1_path(base: &Url, path: &str) -> Result<Url, String> {
+    let base = base.as_str().trim_end_matches('/');
+    let mut path = path.trim_start_matches('/');
+    if base.ends_with("/v1") {
+        path = path.strip_prefix("v1/").unwrap_or(path);
+    }
+    Url::parse(&format!("{base}/{path}")).map_err(|e| format!("invalid budget url: {e}"))
+}
+
+/// Returns the current wall-clock time as Unix epoch milliseconds.
+pub(crate) fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
 }
 
 /// Default HTTP status classification shared by provider drivers.

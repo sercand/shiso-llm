@@ -6005,3 +6005,405 @@ async fn fal_unconvertible_success_is_502_and_counted() {
     assert_eq!(rows[0]["cost"], 0.5, "{}", rows[0]);
     assert_eq!(rows[0]["backend"], "fal");
 }
+
+fn test_state_with_backends(
+    backends: Vec<shiso_router::catalog::BackendDef>,
+) -> (AppState, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().unwrap();
+    let sqlite_path = tmp.path().join("tokens.db");
+    let raw = format!(
+        "listen = \"127.0.0.1:0\"\nsqlite_path = {:?}\nadmin_token = \"test-admin\"\n",
+        sqlite_path.to_str().unwrap(),
+    );
+    let cfg: Config = toml::from_str(&raw).unwrap();
+    cfg.validate().unwrap();
+    let db = Db::open(&cfg.sqlite_path).unwrap();
+    for b in backends {
+        shiso_router::catalog::insert_backend(&db, &b).unwrap();
+    }
+    let (log_sink, _log_writer) = shiso_router::logging::start_writer(db.clone());
+    let state = AppState::from_config(&cfg, db, log_sink).unwrap();
+    (state, tmp)
+}
+
+#[tokio::test]
+async fn mistral_budget_poll_selects_meter_and_recovers() {
+    use shiso_router::catalog::{BackendDef, BackendKind, SchedulingClass};
+    use shiso_router::providers::runtime::poll_backend_budget;
+    use shiso_router::providers::{
+        BudgetStatus, MistralAuthMode, MistralConfig, ProviderConfig, ProviderType,
+    };
+
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/billing/budget"))
+        .and(header("authorization", "Bearer mistral-secret"))
+        .and(header("api-key", "mistral-secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "api_budget": {
+                "currency": "USD",
+                "initial_budget": 15.0,
+                "usage_percentage": 100.0,
+                "reset_at": "2027-01-01T00:00:00Z",
+                "payg_enabled": false
+            },
+            "vibe_budget": {
+                "currency": "USD",
+                "initial_budget": 150.0,
+                "usage_percentage": 0.26,
+                "reset_at": "2027-01-01T00:00:00Z",
+                "payg_enabled": false
+            }
+        })))
+        .mount(&mock)
+        .await;
+
+    let make_backend = |name: &str, auth_mode: MistralAuthMode| BackendDef {
+        name: name.to_string(),
+        kinds: vec![BackendKind::Openai],
+        base_url: mock.uri(),
+        anthropic_base_url: None,
+        api_key: Some("mistral-secret".to_string()),
+        api_key_env: None,
+        anthropic_version: None,
+        inject_usage: true,
+        scheduling_class: SchedulingClass::Unrestricted,
+        exclusive_group_id: None,
+        max_concurrency: None,
+        max_tokens_cap: None,
+        tok_s_estimate: None,
+        provider_type: ProviderType::Mistral,
+        provider_config: ProviderConfig::Mistral(MistralConfig {
+            auth_mode,
+            ..Default::default()
+        }),
+    };
+
+    let (state, _tmp) = test_state_with_backends(vec![
+        make_backend("mistral-api", MistralAuthMode::ApiKey),
+        make_backend("mistral-vibe", MistralAuthMode::VibeLogin),
+    ]);
+
+    let routing = state.routing();
+    let api_backend = routing.resolved_backend("mistral-api").unwrap();
+    let vibe_backend = routing.resolved_backend("mistral-vibe").unwrap();
+
+    let api_snap = poll_backend_budget(&state, api_backend)
+        .await
+        .expect("mistral-api snapshot");
+    assert_eq!(api_snap.status, BudgetStatus::Exhausted);
+    assert_eq!(api_snap.remaining_usd, Some(0.0));
+    assert_eq!(api_snap.limit_usd, Some(15.0));
+    assert_eq!(api_snap.usage_pct, Some(100.0));
+    assert_eq!(api_snap.payg_enabled, Some(false));
+    assert_eq!(api_snap.reset_at.as_deref(), Some("2027-01-01T00:00:00Z"));
+
+    let vibe_snap = poll_backend_budget(&state, vibe_backend)
+        .await
+        .expect("mistral-vibe snapshot");
+    assert_eq!(vibe_snap.status, BudgetStatus::Ok);
+    let vibe_rem = vibe_snap.remaining_usd.expect("vibe remaining_usd");
+    assert!(
+        (vibe_rem - 149.61).abs() < 1e-6,
+        "expected ~149.61, got {vibe_rem}"
+    );
+    assert_eq!(vibe_snap.limit_usd, Some(150.0));
+
+    // Update mock so api_budget drops to 10.0% usage -> recovers to Ok.
+    mock.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/billing/budget"))
+        .and(header("authorization", "Bearer mistral-secret"))
+        .and(header("api-key", "mistral-secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "api_budget": {
+                "currency": "USD",
+                "initial_budget": 15.0,
+                "usage_percentage": 10.0,
+                "reset_at": "2027-01-01T00:00:00Z",
+                "payg_enabled": false
+            }
+        })))
+        .mount(&mock)
+        .await;
+
+    let recovered = poll_backend_budget(&state, api_backend)
+        .await
+        .expect("recovered api snapshot");
+    assert_eq!(recovered.status, BudgetStatus::Ok);
+    assert!((recovered.remaining_usd.unwrap() - 13.5).abs() < 1e-6);
+
+    // Absent/null meter -> BudgetStatus::Unknown (not Exhausted).
+    let vibe_unknown = poll_backend_budget(&state, vibe_backend)
+        .await
+        .expect("vibe unknown snapshot");
+    assert_eq!(vibe_unknown.status, BudgetStatus::Unknown);
+    assert_eq!(vibe_unknown.remaining_usd, None);
+
+    // 100% usage with payg_enabled = true remains Ok (not Exhausted).
+    mock.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/billing/budget"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "api_budget": {
+                "currency": "USD",
+                "initial_budget": 15.0,
+                "usage_percentage": 100.0,
+                "reset_at": "2027-01-01T00:00:00Z",
+                "payg_enabled": true
+            }
+        })))
+        .mount(&mock)
+        .await;
+    let payg_ok = poll_backend_budget(&state, api_backend)
+        .await
+        .expect("payg api snapshot");
+    assert_eq!(payg_ok.status, BudgetStatus::Ok);
+    assert_eq!(payg_ok.payg_enabled, Some(true));
+
+    // 401 marks auth_expired on mistral-api.
+    mock.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/billing/budget"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&mock)
+        .await;
+    let _ = poll_backend_budget(&state, api_backend).await;
+    assert!(state.runtime.is_auth_expired("mistral-api"));
+
+    // 403 marks auth_expired on mistral-vibe.
+    mock.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/billing/budget"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&mock)
+        .await;
+    let _ = poll_backend_budget(&state, vibe_backend).await;
+    assert!(state.runtime.is_auth_expired("mistral-vibe"));
+}
+
+#[tokio::test]
+async fn openrouter_budget_poll_handles_credits_403_gracefully() {
+    use shiso_router::catalog::{BackendDef, BackendKind, SchedulingClass};
+    use shiso_router::providers::runtime::poll_backend_budget;
+    use shiso_router::providers::{BudgetStatus, OpenRouterConfig, ProviderConfig, ProviderType};
+
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/key"))
+        .and(header("authorization", "Bearer or-secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "limit": 10.0,
+                "limit_remaining": 4.25
+            }
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/credits"))
+        .and(header("authorization", "Bearer or-secret"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&mock)
+        .await;
+
+    let (state, _tmp) = test_state_with_backends(vec![BackendDef {
+        name: "openrouter-main".to_string(),
+        kinds: vec![BackendKind::Openai],
+        base_url: mock.uri(),
+        anthropic_base_url: None,
+        api_key: Some("or-secret".to_string()),
+        api_key_env: None,
+        anthropic_version: None,
+        inject_usage: true,
+        scheduling_class: SchedulingClass::Unrestricted,
+        exclusive_group_id: None,
+        max_concurrency: None,
+        max_tokens_cap: None,
+        tok_s_estimate: None,
+        provider_type: ProviderType::Openrouter,
+        provider_config: ProviderConfig::Openrouter(OpenRouterConfig::default()),
+    }]);
+
+    let routing = state.routing();
+    let or_backend = routing.resolved_backend("openrouter-main").unwrap();
+
+    let snap = poll_backend_budget(&state, or_backend)
+        .await
+        .expect("openrouter snapshot");
+    assert_eq!(snap.status, BudgetStatus::Ok);
+    assert_eq!(snap.remaining_usd, Some(4.25));
+    assert!(!state.runtime.is_auth_expired("openrouter-main"));
+
+    // /credits returning 200 with total_credits == total_usage -> Exhausted.
+    mock.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/key"))
+        .and(header("authorization", "Bearer or-secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "limit": 10.0,
+                "limit_remaining": 4.25
+            }
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/credits"))
+        .and(header("authorization", "Bearer or-secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "total_credits": 5.0,
+                "total_usage": 5.0
+            }
+        })))
+        .mount(&mock)
+        .await;
+
+    let exhausted = poll_backend_budget(&state, or_backend)
+        .await
+        .expect("exhausted openrouter snapshot");
+    assert_eq!(exhausted.status, BudgetStatus::Exhausted);
+    assert_eq!(exhausted.remaining_usd, Some(0.0));
+    assert!(!state.runtime.is_auth_expired("openrouter-main"));
+
+    // Both /key limit_remaining null and /credits 403 -> Unknown.
+    mock.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/key"))
+        .and(header("authorization", "Bearer or-secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {
+                "limit": null,
+                "limit_remaining": null
+            }
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/credits"))
+        .and(header("authorization", "Bearer or-secret"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&mock)
+        .await;
+    let unknown = poll_backend_budget(&state, or_backend)
+        .await
+        .expect("unknown openrouter snapshot");
+    assert_eq!(unknown.status, BudgetStatus::Unknown);
+    assert_eq!(unknown.remaining_usd, None);
+
+    // /key returning 401 -> marks auth_expired.
+    mock.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/key"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&mock)
+        .await;
+    let _ = poll_backend_budget(&state, or_backend).await;
+    assert!(state.runtime.is_auth_expired("openrouter-main"));
+}
+
+#[tokio::test]
+async fn budget_poll_background_poller_populates_due_backends_and_skips_expired() {
+    use std::time::Duration;
+
+    use shiso_router::catalog::{BackendDef, BackendKind, SchedulingClass};
+    use shiso_router::providers::runtime::spawn_budget_poller;
+    use shiso_router::providers::{
+        BudgetStatus, MistralAuthMode, MistralConfig, OpenRouterConfig, ProviderConfig,
+        ProviderType,
+    };
+
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/billing/budget"))
+        .and(header("authorization", "Bearer vibe-key"))
+        .and(header("api-key", "vibe-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "vibe_budget": {
+                "currency": "USD",
+                "initial_budget": 100.0,
+                "usage_percentage": 25.0,
+                "reset_at": "2027-01-01T00:00:00Z",
+                "payg_enabled": false
+            }
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/key"))
+        .and(header("authorization", "Bearer or-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": {"limit": 20.0, "limit_remaining": 12.5}
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/credits"))
+        .and(header("authorization", "Bearer or-key"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&mock)
+        .await;
+
+    let (state, _tmp) = test_state_with_backends(vec![
+        BackendDef {
+            name: "vibe-live".to_string(),
+            kinds: vec![BackendKind::Openai],
+            base_url: mock.uri(),
+            anthropic_base_url: None,
+            api_key: Some("vibe-key".to_string()),
+            api_key_env: None,
+            anthropic_version: None,
+            inject_usage: true,
+            scheduling_class: SchedulingClass::Unrestricted,
+            exclusive_group_id: None,
+            max_concurrency: None,
+            max_tokens_cap: None,
+            tok_s_estimate: None,
+            provider_type: ProviderType::Mistral,
+            provider_config: ProviderConfig::Mistral(MistralConfig {
+                auth_mode: MistralAuthMode::VibeLogin,
+                ..Default::default()
+            }),
+        },
+        BackendDef {
+            name: "or-expired".to_string(),
+            kinds: vec![BackendKind::Openai],
+            base_url: mock.uri(),
+            anthropic_base_url: None,
+            api_key: Some("or-key".to_string()),
+            api_key_env: None,
+            anthropic_version: None,
+            inject_usage: true,
+            scheduling_class: SchedulingClass::Unrestricted,
+            exclusive_group_id: None,
+            max_concurrency: None,
+            max_tokens_cap: None,
+            tok_s_estimate: None,
+            provider_type: ProviderType::Openrouter,
+            provider_config: ProviderConfig::Openrouter(OpenRouterConfig::default()),
+        },
+    ]);
+
+    state.runtime.mark_auth_expired("or-expired");
+    let handle = spawn_budget_poller(state.clone());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(snap) = state.runtime.budget("vibe-live") {
+            assert_eq!(snap.status, BudgetStatus::Ok);
+            assert!((snap.remaining_usd.unwrap() - 75.0).abs() < 1e-6);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for background poller to populate vibe-live"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Expired backend must not be polled.
+    assert!(state.runtime.budget("or-expired").is_none());
+
+    handle.abort();
+}
