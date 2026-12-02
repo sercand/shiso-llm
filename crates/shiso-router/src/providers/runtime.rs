@@ -619,7 +619,9 @@ impl ProviderRuntime {
             (BASE_RATE_LIMIT_BACKOFF_SECS << shift).min(MAX_RATE_LIMIT_BACKOFF_SECS),
         );
         let delay = retry_after.unwrap_or(backoff);
-        state.cooldown_until = Some(now + delay);
+        state.cooldown_until = now
+            .checked_add(delay)
+            .or_else(|| now.checked_add(Duration::from_secs(86_400)));
         delay
     }
 
@@ -689,14 +691,20 @@ impl ProviderRuntime {
             .and_then(|s| s.budget.clone())
     }
 
-    /// Clears all mutable runtime state for `backend` (e.g. after credential
-    /// rotation or OAuth login completion).
+    /// Clears volatile upstream runtime state for `backend` (e.g. after
+    /// credential rotation or OAuth login completion) while preserving
+    /// accumulated local USD budget spend.
     pub fn clear_backend_state(&self, backend: &str) {
         let mut map = self
             .backends
             .write()
             .expect("runtime backends lock poisoned");
-        map.remove(backend);
+        if let Some(state) = map.get_mut(backend) {
+            state.auth_expired = false;
+            state.budget = None;
+            state.cooldown_until = None;
+            state.consecutive_429s = 0;
+        }
     }
 
     /// Removes runtime state, login sessions, and affinity pins for any backend not present in `keep`.
@@ -1061,7 +1069,8 @@ fn requires_key(provider_type: ProviderType) -> bool {
 
 fn format_cooldown_until(until: Instant, now: Instant) -> String {
     let remaining = until.saturating_duration_since(now);
-    let wall = SystemTime::now() + remaining;
+    let wall_now = SystemTime::now();
+    let wall = wall_now.checked_add(remaining).unwrap_or(wall_now);
     let ms = wall
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1675,5 +1684,52 @@ mod tests {
         );
         let snap2 = rt.view_at(&def, now_inst, t).budget.expect("budget");
         assert_eq!(snap2.status, BudgetStatus::Exhausted);
+    }
+
+    #[test]
+    fn clear_backend_state_preserves_local_budget() {
+        use crate::limits::ResetInterval;
+
+        let rt = ProviderRuntime::new(Duration::from_secs(60));
+        let now_inst = Instant::now();
+        let t = utc("2026-07-15T12:00:00Z");
+
+        let mut def = test_backend_def(
+            "mistral-vibe",
+            ProviderType::Mistral,
+            ProviderConfig::Mistral(MistralConfig {
+                auth_mode: MistralAuthMode::VibeLogin,
+                ..Default::default()
+            }),
+            Some("k"),
+        );
+        def.budget_limit_usd = Some(10.0);
+        def.budget_reset_interval = ResetInterval::Monthly;
+
+        rt.record_spend("mistral-vibe", 4.0, ResetInterval::Monthly, t);
+        rt.mark_auth_expired("mistral-vibe");
+        rt.record_rate_limit("mistral-vibe", Some(Duration::from_secs(30)), now_inst);
+        rt.record_budget_exhausted("mistral-vibe");
+
+        rt.clear_backend_state("mistral-vibe");
+
+        assert!(!rt.is_auth_expired("mistral-vibe"));
+        assert!(rt.budget("mistral-vibe").is_none());
+        let view = rt.view_at(&def, now_inst, t);
+        assert_eq!(view.auth_status, AuthStatus::Ok);
+        assert!(view.cooldown_until.is_none());
+        let snap = view.budget.expect("local budget preserved");
+        assert_eq!(snap.status, BudgetStatus::Ok);
+        assert!((snap.remaining_usd.unwrap() - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn record_rate_limit_handles_huge_duration_without_panic() {
+        let rt = ProviderRuntime::new(Duration::from_secs(60));
+        let now = Instant::now();
+        let _ = rt.record_rate_limit("b", Some(Duration::MAX), now);
+        let def = test_backend_def("b", ProviderType::Openai, ProviderConfig::Openai, Some("k"));
+        let view = rt.view(&def, now);
+        assert!(view.cooldown_until.is_some());
     }
 }

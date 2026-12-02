@@ -333,8 +333,21 @@ pub(crate) async fn update_backend(
     if auth_changed {
         state.runtime.cancel_login(&name);
         state.runtime.clear_backend_state(&name);
+        if let Some(resolved) = state.routing().resolved_backend(&name).cloned()
+            && resolved.api_key.as_deref().is_some_and(|k| !k.is_empty())
+            && resolved
+                .provider_type
+                .driver()
+                .descriptor()
+                .supports_budget_poll
+        {
+            let state_for_budget = state.clone();
+            tokio::spawn(async move {
+                let _ = poll_backend_budget(&state_for_budget, &resolved).await;
+            });
+        }
     }
-    if auth_changed || budget_changed {
+    if budget_changed {
         let db = state.db.clone();
         let runtime = Arc::clone(&state.runtime);
         let def_seed = def.clone();

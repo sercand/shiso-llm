@@ -39,6 +39,10 @@ use crate::catalog::BackendKind;
 /// Minimum allowed background budget polling interval in seconds.
 pub const MIN_BUDGET_POLL_INTERVAL_SECS: u64 = 10;
 
+/// Upper bound on parsed `Retry-After` durations (24 hours) so a malicious or
+/// malformed upstream header cannot overflow `Instant` or `SystemTime` addition.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(86_400);
+
 /// Domain separation tag for deterministic session UUID derivation.
 const SESSION_UUID_DOMAIN: &[u8] = b"shiso-router:session-uuid:v1:";
 
@@ -432,6 +436,12 @@ pub trait ProviderDriver: Sync {
     /// Populates outbound authentication and provider-specific headers.
     fn apply_auth(&self, headers: &mut HeaderMap, ctx: &AuthContext<'_>);
 
+    /// Returns whether this driver needs to decorate the JSON request body for
+    /// `path` under `provider_config`.
+    fn needs_body_decoration(&self, _provider_config: &ProviderConfig, _path: &str) -> bool {
+        false
+    }
+
     /// Optionally mutates the outbound JSON request body before forwarding.
     fn decorate_request_body(
         &self,
@@ -487,15 +497,17 @@ pub(crate) fn apply_standard_auth(headers: &mut HeaderMap, ctx: &AuthContext<'_>
     }
 }
 
-/// Parses a numeric `Retry-After` header into a [`Duration`].
+/// Parses a numeric `Retry-After` header into a [`Duration`], clamped to
+/// [`MAX_RETRY_AFTER`].
 pub(crate) fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     let raw = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
     if let Ok(secs) = raw.parse::<u64>() {
-        return Some(Duration::from_secs(secs));
+        return Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER));
     }
     raw.parse::<f64>()
         .ok()
         .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+        .map(|d| d.min(MAX_RETRY_AFTER))
 }
 
 /// Joins a `/v1/...` API path onto `base`, avoiding a doubled `/v1/v1` segment
@@ -733,6 +745,23 @@ mod tests {
             FailureClass::RateLimited { retry_after: None }
         );
 
+        // Huge integer Retry-After (u64::MAX) must not panic and is clamped to 24h.
+        let mut huge_int_headers = HeaderMap::new();
+        huge_int_headers.insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_static("18446744073709551615"),
+        );
+        assert_eq!(
+            ProviderType::Openai.driver().classify_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                &huge_int_headers,
+                br#"{"error":{"message":"Rate limit reached"}}"#,
+            ),
+            FailureClass::RateLimited {
+                retry_after: Some(Duration::from_secs(86_400)),
+            }
+        );
+
         // Any provider: 401 -> AuthExpired, 403 -> ClientError, 503 -> ServerError
         for &pt in ProviderType::all() {
             let d = pt.driver();
@@ -808,5 +837,61 @@ mod tests {
             }
             other => panic!("expected Mistral config, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mistral_budget_poll_interval_enabled_for_both_auth_modes() {
+        let driver = ProviderType::Mistral.driver();
+        let api_key_default = ProviderConfig::Mistral(MistralConfig {
+            auth_mode: MistralAuthMode::ApiKey,
+            budget_poll_interval_secs: None,
+            ..Default::default()
+        });
+        let api_key_custom = ProviderConfig::Mistral(MistralConfig {
+            auth_mode: MistralAuthMode::ApiKey,
+            budget_poll_interval_secs: Some(30),
+            ..Default::default()
+        });
+        let vibe_default = ProviderConfig::Mistral(MistralConfig {
+            auth_mode: MistralAuthMode::VibeLogin,
+            budget_poll_interval_secs: None,
+            ..Default::default()
+        });
+        assert_eq!(
+            driver.budget_poll_interval(&api_key_default),
+            Some(Duration::from_secs(
+                mistral::DEFAULT_BUDGET_POLL_INTERVAL_SECS
+            ))
+        );
+        assert_eq!(
+            driver.budget_poll_interval(&api_key_custom),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            driver.budget_poll_interval(&vibe_default),
+            Some(Duration::from_secs(
+                mistral::DEFAULT_BUDGET_POLL_INTERVAL_SECS
+            ))
+        );
+    }
+
+    #[test]
+    fn mistral_vibe_body_decoration_gated_to_chat_and_responses() {
+        let driver = ProviderType::Mistral.driver();
+        let vibe_cfg = ProviderConfig::Mistral(MistralConfig {
+            auth_mode: MistralAuthMode::VibeLogin,
+            ..Default::default()
+        });
+        let api_key_cfg = ProviderConfig::Mistral(MistralConfig {
+            auth_mode: MistralAuthMode::ApiKey,
+            ..Default::default()
+        });
+
+        assert!(driver.needs_body_decoration(&vibe_cfg, "/v1/chat/completions"));
+        assert!(driver.needs_body_decoration(&vibe_cfg, "/v1/responses"));
+        assert!(!driver.needs_body_decoration(&vibe_cfg, "/v1/embeddings"));
+        assert!(!driver.needs_body_decoration(&vibe_cfg, "/v1/images/generations"));
+        assert!(!driver.needs_body_decoration(&api_key_cfg, "/v1/chat/completions"));
+        assert!(!driver.needs_body_decoration(&api_key_cfg, "/v1/responses"));
     }
 }

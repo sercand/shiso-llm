@@ -2937,8 +2937,11 @@ function syncBackendProviderFields(form, { applyDefaults = false } = {}) {
     const supportsBudget = !!(desc && desc.supports_budget_poll);
     pollWrap.hidden = !supportsBudget;
     const pollInput = form.budget_poll_interval_secs;
-    if (pollInput && desc && desc.default_budget_poll_interval_secs != null) {
-      pollInput.placeholder = `default (${desc.default_budget_poll_interval_secs}s)`;
+    if (pollInput) {
+      pollInput.disabled = !supportsBudget;
+      if (desc && desc.default_budget_poll_interval_secs != null) {
+        pollInput.placeholder = `default (${desc.default_budget_poll_interval_secs}s)`;
+      }
     }
   }
 }

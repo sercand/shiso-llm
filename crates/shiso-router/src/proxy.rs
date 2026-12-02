@@ -24,8 +24,7 @@ use crate::fal::{self, FalOp};
 use crate::logging::{LogRow, LogSink};
 use crate::multipart;
 use crate::providers::{
-    AuthContext, FailureClass, MistralAuthMode, ProviderConfig, ProviderDriver,
-    poll_backend_budget, session_uuid,
+    AuthContext, FailureClass, ProviderConfig, ProviderDriver, poll_backend_budget, session_uuid,
 };
 use crate::sched::SlotGuard;
 use crate::state::AppState;
@@ -49,17 +48,79 @@ pub(crate) struct SessionHint {
     pub previous_response_id: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ConversationField {
+    Id(String),
+    Obj {
+        #[serde(default)]
+        id: Option<String>,
+    },
+    Other(serde::de::IgnoredAny),
+}
+
+impl ConversationField {
+    fn into_id(self) -> Option<String> {
+        match self {
+            Self::Id(s) => Some(s),
+            Self::Obj { id } => id,
+            Self::Other(_) => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct SessionMetadataProbe {
+    #[serde(default)]
+    user_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SessionMetadataField {
+    Obj(SessionMetadataProbe),
+    Other(serde::de::IgnoredAny),
+}
+
+impl SessionMetadataField {
+    fn into_user_id(self) -> Option<String> {
+        match self {
+            Self::Obj(m) => m.user_id,
+            Self::Other(_) => None,
+        }
+    }
+}
+
+/// Lightweight probe for session affinity fields so large prompts or base64
+/// image arrays are skipped by serde without materializing a JSON DOM.
+#[derive(Deserialize, Default)]
+struct SessionBodyProbe {
+    #[serde(default)]
+    prompt_cache_key: Option<String>,
+    #[serde(default)]
+    conversation: Option<ConversationField>,
+    #[serde(default)]
+    previous_response_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    metadata: Option<SessionMetadataField>,
+}
+
 /// Extracts session affinity hints from inbound HTTP headers and optional
-/// parsed JSON body, following the precedence order:
+/// raw JSON request body, following the precedence order:
 /// 1. HTTP headers: `x-session-id`, then `session_id`
 /// 2. `/v1/responses` & `/v1/responses/input_tokens`: `prompt_cache_key`,
 ///    `conversation`, and `previous_response_id`
 /// 3. `/v1/messages` & `/v1/messages/count_tokens`: `metadata.user_id`
 /// 4. `/v1/chat/completions`: `prompt_cache_key`, `session_id`
+///
+/// On non-`/v1/responses` endpoints, body parsing is skipped completely when
+/// HTTP headers already provide `session_key`.
 pub(crate) fn extract_session_hint(
     headers: &HeaderMap,
     path: &str,
-    body_json: Option<&serde_json::Value>,
+    json_body: Option<&[u8]>,
 ) -> SessionHint {
     let header_str = |name: &str| -> Option<String> {
         headers
@@ -69,33 +130,40 @@ pub(crate) fn extract_session_hint(
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    let json_str = |v: &serde_json::Value| -> Option<String> {
-        v.as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
+    let clean_str = |s: Option<String>| -> Option<String> {
+        s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
     };
 
     let mut session_key = header_str("x-session-id").or_else(|| header_str("session_id"));
     let mut previous_response_id = None;
 
-    if let Some(body) = body_json {
+    let is_responses = matches!(path, "/v1/responses" | "/v1/responses/input_tokens");
+    let wants_body = is_responses
+        || (session_key.is_none()
+            && matches!(
+                path,
+                "/v1/messages" | "/v1/messages/count_tokens" | "/v1/chat/completions"
+            ));
+
+    if wants_body
+        && let Some(raw) = json_body
+        && let Ok(body) = serde_json::from_slice::<SessionBodyProbe>(raw)
+    {
         match path {
             "/v1/responses" | "/v1/responses/input_tokens" => {
                 if session_key.is_none() {
-                    session_key = json_str(&body["prompt_cache_key"]).or_else(|| {
-                        json_str(&body["conversation"])
-                            .or_else(|| json_str(&body["conversation"]["id"]))
+                    session_key = clean_str(body.prompt_cache_key).or_else(|| {
+                        clean_str(body.conversation.and_then(ConversationField::into_id))
                     });
                 }
-                previous_response_id = json_str(&body["previous_response_id"]);
+                previous_response_id = clean_str(body.previous_response_id);
             }
             "/v1/messages" | "/v1/messages/count_tokens" if session_key.is_none() => {
-                session_key = json_str(&body["metadata"]["user_id"]);
+                session_key = clean_str(body.metadata.and_then(SessionMetadataField::into_user_id));
             }
             "/v1/chat/completions" if session_key.is_none() => {
                 session_key =
-                    json_str(&body["prompt_cache_key"]).or_else(|| json_str(&body["session_id"]));
+                    clean_str(body.prompt_cache_key).or_else(|| clean_str(body.session_id));
             }
             _ => {}
         }
@@ -361,22 +429,14 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
     // model name on both APIs).
     let kind = required_kind(&path);
 
-    // Extract session affinity hints from headers and (for JSON text endpoints)
-    // the request body, then resolve any pinned backend in ProviderRuntime.
-    let session_body_json = if form_model.is_none()
-        && matches!(
-            path.as_str(),
-            "/v1/responses"
-                | "/v1/responses/input_tokens"
-                | "/v1/messages"
-                | "/v1/messages/count_tokens"
-                | "/v1/chat/completions"
-        ) {
-        serde_json::from_slice::<serde_json::Value>(&body).ok()
-    } else {
-        None
-    };
-    let session_hint = extract_session_hint(&headers, &path, session_body_json.as_ref());
+    // Extract session affinity hints from headers and (when needed) a
+    // lightweight streaming probe of the JSON body, then resolve any pinned
+    // backend in ProviderRuntime.
+    let session_hint = extract_session_hint(
+        &headers,
+        &path,
+        form_model.is_none().then_some(body.as_ref()),
+    );
     let now_inst = Instant::now();
     let mut session_key = session_hint.session_key;
     let mut pinned_backend = session_key
@@ -573,10 +633,7 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
         let mut fal_b64: Option<bool> = None;
         let mut fal_url: Option<Url> = None;
         let driver = backend.provider_type.driver();
-        let needs_decoration = matches!(
-            backend.provider_config,
-            ProviderConfig::Mistral(ref cfg) if cfg.auth_mode == MistralAuthMode::VibeLogin
-        );
+        let needs_decoration = driver.needs_body_decoration(&backend.provider_config, &path);
         let (upstream_path, out_body) = if target.image_api == ImageApi::Fal
             && matches!(
                 path.as_str(),
@@ -1023,6 +1080,7 @@ async fn read_error_prefix(resp: reqwest::Response) -> (Vec<u8>, UpstreamRespons
     let mut stream = resp.bytes_stream();
     let mut prefix = Vec::new();
     let mut overflow: Option<Bytes> = None;
+    let mut stream_err: Option<reqwest::Error> = None;
 
     while prefix.len() < ERROR_BODY_CAP {
         match stream.next().await {
@@ -1036,7 +1094,11 @@ async fn read_error_prefix(resp: reqwest::Response) -> (Vec<u8>, UpstreamRespons
                     break;
                 }
             }
-            Some(Err(_)) | None => break,
+            Some(Err(e)) => {
+                stream_err = Some(e);
+                break;
+            }
+            None => break,
         }
     }
 
@@ -1049,6 +1111,9 @@ async fn read_error_prefix(resp: reqwest::Response) -> (Vec<u8>, UpstreamRespons
         && !rest.is_empty()
     {
         head_chunks.push(Ok(rest));
+    }
+    if let Some(err) = stream_err {
+        head_chunks.push(Err(err));
     }
     let body: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>> =
         if head_chunks.is_empty() {
@@ -2545,12 +2610,9 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("x-session-id", HeaderValue::from_static("hdr-x"));
         h.insert("session_id", HeaderValue::from_static("hdr-s"));
-        let chat_body = serde_json::json!({
-            "prompt_cache_key": "body-pck",
-            "session_id": "body-sid"
-        });
+        let chat_body = br#"{"prompt_cache_key":"body-pck","session_id":"body-sid"}"#;
         assert_eq!(
-            extract_session_hint(&h, "/v1/chat/completions", Some(&chat_body)),
+            extract_session_hint(&h, "/v1/chat/completions", Some(chat_body)),
             SessionHint {
                 session_key: Some("hdr-x".into()),
                 previous_response_id: None,
@@ -2560,41 +2622,45 @@ mod tests {
         let mut h2 = HeaderMap::new();
         h2.insert("session_id", HeaderValue::from_static("hdr-s"));
         assert_eq!(
-            extract_session_hint(&h2, "/v1/chat/completions", Some(&chat_body)).session_key,
+            extract_session_hint(&h2, "/v1/chat/completions", Some(chat_body)).session_key,
             Some("hdr-s".into())
         );
 
         // 2. Chat body fallback: prompt_cache_key > session_id.
         let empty = HeaderMap::new();
         assert_eq!(
-            extract_session_hint(&empty, "/v1/chat/completions", Some(&chat_body)).session_key,
+            extract_session_hint(&empty, "/v1/chat/completions", Some(chat_body)).session_key,
             Some("body-pck".into())
         );
-        let chat_sid = serde_json::json!({ "session_id": "body-sid" });
+        let chat_sid = br#"{"session_id":"body-sid"}"#;
         assert_eq!(
-            extract_session_hint(&empty, "/v1/chat/completions", Some(&chat_sid)).session_key,
+            extract_session_hint(&empty, "/v1/chat/completions", Some(chat_sid)).session_key,
             Some("body-sid".into())
         );
 
-        // 3. Responses: prompt_cache_key > conversation, plus previous_response_id.
-        let resp_body = serde_json::json!({
-            "conversation": "conv-1",
-            "previous_response_id": "resp-prev"
-        });
+        // 3. Responses: prompt_cache_key > conversation (string or {id}), plus previous_response_id.
+        let resp_body = br#"{"conversation":"conv-1","previous_response_id":"resp-prev"}"#;
         assert_eq!(
-            extract_session_hint(&empty, "/v1/responses", Some(&resp_body)),
+            extract_session_hint(&empty, "/v1/responses", Some(resp_body)),
             SessionHint {
                 session_key: Some("conv-1".into()),
                 previous_response_id: Some("resp-prev".into()),
             }
         );
+        let resp_obj_body =
+            br#"{"conversation":{"id":"conv-obj"},"previous_response_id":"resp-prev-2"}"#;
+        assert_eq!(
+            extract_session_hint(&empty, "/v1/responses", Some(resp_obj_body)),
+            SessionHint {
+                session_key: Some("conv-obj".into()),
+                previous_response_id: Some("resp-prev-2".into()),
+            }
+        );
 
         // 4. Anthropic: metadata.user_id.
-        let anth_body = serde_json::json!({
-            "metadata": { "user_id": "user-99" }
-        });
+        let anth_body = br#"{"metadata":{"user_id":"user-99"}}"#;
         assert_eq!(
-            extract_session_hint(&empty, "/v1/messages", Some(&anth_body)).session_key,
+            extract_session_hint(&empty, "/v1/messages", Some(anth_body)).session_key,
             Some("user-99".into())
         );
     }

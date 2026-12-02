@@ -42,7 +42,7 @@ pub const DEFAULT_CALL_SOURCE: &str = "vibe_code";
 /// Default `User-Agent` header sent for Mistral Vibe requests.
 pub const DEFAULT_USER_AGENT: &str = "mistral-client-python/Mistral-Vibe/3.2.0";
 
-/// Default background budget poll interval in seconds for Mistral Vibe backends.
+/// Default background budget poll interval in seconds for Mistral backends.
 pub const DEFAULT_BUDGET_POLL_INTERVAL_SECS: u64 = 60;
 
 /// Provider driver for Mistral AI.
@@ -84,6 +84,13 @@ impl ProviderDriver for MistralDriver {
                 headers.insert(header::USER_AGENT, ua_val);
             }
         }
+    }
+
+    fn needs_body_decoration(&self, provider_config: &ProviderConfig, path: &str) -> bool {
+        matches!(
+            provider_config,
+            ProviderConfig::Mistral(cfg) if cfg.auth_mode == MistralAuthMode::VibeLogin
+        ) && matches!(path, "/v1/chat/completions" | "/v1/responses")
     }
 
     fn decorate_request_body(
@@ -158,9 +165,6 @@ impl ProviderDriver for MistralDriver {
         let ProviderConfig::Mistral(cfg) = provider_config else {
             return None;
         };
-        if cfg.auth_mode != MistralAuthMode::VibeLogin {
-            return None;
-        }
         Some(Duration::from_secs(
             cfg.budget_poll_interval_secs
                 .unwrap_or(DEFAULT_BUDGET_POLL_INTERVAL_SECS),
