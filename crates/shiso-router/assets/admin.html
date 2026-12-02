@@ -490,9 +490,24 @@ let TOKEN = localStorage.getItem("llmr_admin_token") || "";
 // The one live-refresh timer on the page (the Logs tab's active panel).
 // Cleared by the router, so leaving a tab always stops its polling.
 let POLL = null;
-let CATALOG = [];   // model definitions
-let BACKENDS = [];  // backend views (secrets masked)
-let GROUPS = [];    // exclusive groups (one per shared device)
+// Active Mistral OAuth login status poller inside the backend modal.
+// Cleared whenever the modal closes, the route changes, or login finishes.
+let LOGIN_POLL = null;
+let CATALOG = [];         // model definitions
+let BACKENDS = [];        // backend views (secrets masked)
+let GROUPS = [];          // exclusive groups (one per shared device)
+let PROVIDERS = [];       // provider descriptors from GET /admin/providers
+let PROVIDERS_BY_ID = {}; // provider descriptors keyed by id
+
+function clearLoginPoll() {
+  if (LOGIN_POLL != null) {
+    clearInterval(LOGIN_POLL);
+    LOGIN_POLL = null;
+  }
+}
+
+const providerDescriptor = id => PROVIDERS_BY_ID[id] || null;
+const providerDisplayName = id => (PROVIDERS_BY_ID[id] && PROVIDERS_BY_ID[id].display_name) || id || "generic";
 
 // The window every chart and every usage query on the page covers. One
 // global so the picker in a chart header keeps the whole view coherent.
@@ -547,8 +562,11 @@ function showLogin() {
 }
 
 function logout() {
+  clearLoginPoll();
   localStorage.removeItem("llmr_admin_token");
   TOKEN = "";
+  PROVIDERS = [];
+  PROVIDERS_BY_ID = {};
   showLogin();
 }
 
@@ -582,6 +600,7 @@ const ROUTES = [
 async function route() {
   clearInterval(POLL);
   POLL = null;
+  clearLoginPoll();
   const hash = location.hash || "#/keys";
   const tab = TABS.find(t => hash.startsWith("#/" + t)) || "keys";
   document.querySelectorAll(".tab").forEach(a =>
@@ -605,8 +624,19 @@ window.addEventListener("hashchange", route);
 /// The model + backend catalog is small and read by most views; keep one
 /// copy in memory and refresh it after every catalog edit.
 async function loadCatalog() {
-  [CATALOG, BACKENDS, GROUPS] = await Promise.all([
-    api("/admin/models"), api("/admin/backends"), api("/admin/groups")]);
+  const [models, backends, groups, providers] = await Promise.all([
+    api("/admin/models"),
+    api("/admin/backends"),
+    api("/admin/groups"),
+    PROVIDERS.length ? Promise.resolve(PROVIDERS) : api("/admin/providers"),
+  ]);
+  CATALOG = models;
+  BACKENDS = backends;
+  GROUPS = groups;
+  if (providers !== PROVIDERS) {
+    PROVIDERS = providers;
+    PROVIDERS_BY_ID = Object.fromEntries(providers.map(p => [p.id, p]));
+  }
 }
 
 async function boot() {
@@ -900,7 +930,10 @@ function keyFormFields(k = {}) {
     <div class="text-sm">Force flex on models${flexChecks(k.flex_models)}</div>`;
 }
 
-function closeModal() { $("#modal-root").innerHTML = ""; }
+function closeModal() {
+  clearLoginPoll();
+  $("#modal-root").innerHTML = "";
+}
 
 function openModal(inner, width = "max-w-md") {
   $("#modal-root").innerHTML = `
@@ -1162,7 +1195,7 @@ function chatPreview() {
   const base = b.base_url.replace(/\/$/, "");
   let endpointHtml;
   let imgApi = "";
-  if (CHAT.path === IMAGES && t && t.image_api === "fal") {
+  if (CHAT.path === IMAGES && ((t && t.image_api === "fal") || b.provider_type === "fal")) {
     const editing = CHAT.images.length > 0;
     const url = editing ? t.edit_url : t.url;
     endpointHtml = url
@@ -2145,20 +2178,23 @@ function shortUrlLabel(raw) {
 }
 
 function targetChip(t) {
+  const b = backendNamed(t.backend);
   const rename = t.model ? ` <span class="text-ink-2">→</span> ${esc(t.model)}` : "";
   const urlTag = t.url
     ? ` <span class="font-mono text-[11px] text-soft-ink" title="${esc(t.url)}">↗ ${esc(shortUrlLabel(t.url))}</span>`
     : "";
+  const prio = t.priority ? `<span class="text-ink-2"> p${t.priority}</span>` : "";
   // A fallback target is off the normal rotation, so its weight is only
   // meaningful against the other fallbacks — show the role, not the weight.
   const role = t.fallback_only
     ? '<span class="text-warn"> fallback</span>'
     : `<span class="text-ink-2"> ×${t.weight}</span>`;
-  const imgConv = t.image_api && t.image_api !== "none"
-    ? ` <span class="text-[11px] text-soft-ink" title="Image requests are converted to the ${esc(t.image_api)} image API">${esc(t.image_api)}-img</span>`
+  const effectiveImgApi = (b && b.provider_type === "fal") ? "fal" : t.image_api;
+  const imgConv = effectiveImgApi && effectiveImgApi !== "none"
+    ? ` <span class="text-[11px] text-soft-ink" title="Image requests are converted to the ${esc(effectiveImgApi)} image API">${esc(effectiveImgApi)}-img</span>`
     : "";
   return `<span class="s-pill mr-1 mb-1 inline-block">
-    ${esc(t.backend)}${rename}${urlTag}${role}${imgConv}</span>`;
+    ${esc(t.backend)}${rename}${urlTag}${prio}${role}${imgConv}</span>`;
 }
 
 /// Inline deadline note shown under targets only when QoS is configured.
@@ -2361,32 +2397,39 @@ async function renderModels() {
 }
 
 function targetRowHtml(t = {}, showImage = false) {
+  const selectedBackendName = t.backend || (BACKENDS[0] ? BACKENDS[0].name : "");
+  const selectedBackend = backendNamed(selectedBackendName);
+  const isFal = !!(selectedBackend && selectedBackend.provider_type === "fal");
   const opts = BACKENDS.map(b =>
-    `<option value="${esc(b.name)}" ${t.backend === b.name ? "selected" : ""}>${esc(b.name)}</option>`).join("");
+    `<option value="${esc(b.name)}" ${selectedBackendName === b.name ? "selected" : ""}>${esc(b.name)}</option>`).join("");
+  const showImageSection = isFal || showImage || (t.image_api && t.image_api !== "none");
+  const showEditUrl = isFal || t.image_api === "fal";
   return `<div class="s-inset target-row p-3">
     <div class="flex gap-2">
       <label class="s-label block flex-1">Backend
-        <select name="t_backend" class="s-select mt-1 w-full">${opts}</select></label>
+        <select name="t_backend" onchange="syncTargetRow(this.closest('.target-row'))" class="s-select mt-1 w-full">${opts}</select></label>
       <label class="s-label block flex-1">Upstream model (optional)
         ${input("t_model", 'placeholder="same as inbound"', t.model || "")}</label>
+      <label class="s-label block w-20" title="Failover priority tier (lower = higher priority)">Priority
+        ${input("t_priority", 'type="number" min="0" step="1"', t.priority ?? 0)}</label>
       <label class="s-label block w-20">Weight
         ${input("t_weight", 'type="number" min="1" step="1"', t.weight ?? 1)}</label>
       <button type="button" title="Remove target" onclick="this.closest('.target-row').remove()"
         class="s-btn s-btn--ghost s-btn--sm mt-5 h-8">✕</button>
     </div>
-    <label class="s-label mt-2 block">URL override (optional)
-      ${input("t_url", 'type="url" placeholder="https://fal.run/fal-ai/flux/dev — POSTs directly here instead of backend base URL"', t.url || "")}</label>
+    <label class="s-label mt-2 block"><span class="target-url-label">${isFal ? "Generate URL (fal)" : "URL override (optional)"}</span>
+      ${input("t_url", `type="url"${isFal ? " required" : ""} placeholder="${isFal ? "https://fal.run/fal-ai/flux/dev (required)" : "https://fal.run/fal-ai/flux/dev — POSTs directly here instead of backend base URL"}"`, t.url || "")}</label>
     <label class="mt-2 flex items-center gap-2 text-xs text-ink-2">
       <input type="checkbox" name="t_fallback_only" class="accent-warn" ${t.fallback_only ? "checked" : ""}>
       Fallback only — skipped by normal routing, used when a request would miss its deadline</label>
-    <div class="target-field-image mt-2"${showImage || (t.image_api && t.image_api !== "none") ? "" : " hidden"}>
-      <label class="s-label block">Image API
-        <select name="t_image_api" class="s-input" onchange="this.closest('.target-row').querySelector('.target-field-fal').hidden = this.value !== 'fal'">
+    <div class="target-field-image mt-2"${showImageSection ? "" : " hidden"}>
+      <label class="target-field-image-api s-label block"${isFal ? " hidden" : ""}>Image API
+        <select name="t_image_api" class="s-input" onchange="syncTargetRow(this.closest('.target-row'))">
           <option value="none"${!t.image_api || t.image_api === "none" ? " selected" : ""}>As sent — no conversion</option>
           <option value="openai"${t.image_api === "openai" ? " selected" : ""}>OpenAI — OpenRouter /v1/images → /v1/images/generations or /edits</option>
           <option value="fal"${t.image_api === "fal" ? " selected" : ""}>fal — URL override is the generate endpoint</option>
         </select></label>
-      <label class="target-field-fal s-label mt-2 block"${t.image_api === "fal" ? "" : " hidden"}>Edit URL (fal)
+      <label class="target-field-fal s-label mt-2 block"${showEditUrl ? "" : " hidden"}>Edit URL (fal, optional)
         ${input("t_edit_url", 'type="url" placeholder="https://fal.run/openai/gpt-image-2.6/sunburst/edit"', t.edit_url || "")}</label>
     </div>
     <details class="mt-2" ${t.pricing ? "open" : ""}>
@@ -2396,14 +2439,47 @@ function targetRowHtml(t = {}, showImage = false) {
   </div>`;
 }
 
+function syncTargetRow(row) {
+  const form = row.closest("form");
+  const showImage = form ? isImageModelType(form.model_type.value) : false;
+  const backendName = $('[name=t_backend]', row).value;
+  const b = backendNamed(backendName);
+  const isFal = !!(b && b.provider_type === "fal");
+
+  const urlLabel = $('.target-url-label', row);
+  const urlInput = $('[name=t_url]', row);
+  if (urlLabel) urlLabel.textContent = isFal ? "Generate URL (fal)" : "URL override (optional)";
+  if (urlInput) {
+    urlInput.required = isFal;
+    urlInput.placeholder = isFal
+      ? "https://fal.run/fal-ai/flux/dev (required)"
+      : "https://fal.run/fal-ai/flux/dev — POSTs directly here instead of backend base URL";
+  }
+
+  const imgWrap = $('.target-field-image', row);
+  const imgSelectWrap = $('.target-field-image-api', row);
+  const imgSel = $('select[name=t_image_api]', row);
+  const editWrap = $('.target-field-fal', row);
+
+  if (isFal) {
+    if (imgWrap) imgWrap.hidden = false;
+    if (imgSelectWrap) imgSelectWrap.hidden = true;
+    if (editWrap) editWrap.hidden = false;
+  } else {
+    if (imgSelectWrap) imgSelectWrap.hidden = false;
+    const selVal = imgSel ? imgSel.value : "none";
+    if (imgWrap) imgWrap.hidden = !showImage && selVal === "none";
+    if (editWrap) editWrap.hidden = selVal !== "fal";
+  }
+}
+
 function syncImagePricingVisibility(form) {
   const showImage = isImageModelType(form.model_type.value);
   for (const el of $$(".price-field-image", form)) {
     el.hidden = !showImage;
   }
-  for (const el of $$(".target-field-image", form)) {
-    const sel = $('select[name=t_image_api]', el);
-    el.hidden = !showImage && !(sel && sel.value !== "none");
+  for (const row of $$(".target-row", form)) {
+    syncTargetRow(row);
   }
 }
 
@@ -2502,16 +2578,32 @@ function openModelForm(name) {
       const includeImage = isImageModelType(model_type);
       const rows = $$(".target-row", form);
       if (!rows.length) throw new Error("a model needs at least one target");
-      const targets = rows.map((row, i) => ({
-        backend: $('[name=t_backend]', row).value,
-        model: $('[name=t_model]', row).value.trim() || null,
-        url: $('[name=t_url]', row).value.trim() || null,
-        weight: Number($('[name=t_weight]', row).value || 1),
-        pricing: readPricing(row, "t_", `target ${i + 1}`, includeImage),
-        fallback_only: $('[name=t_fallback_only]', row).checked,
-        image_api: $('[name=t_image_api]', row).value,
-        edit_url: $('[name=t_image_api]', row).value === "fal" ? ($('[name=t_edit_url]', row).value.trim() || null) : null,
-      }));
+      const targets = rows.map((row, i) => {
+        const backend = $('[name=t_backend]', row).value;
+        const b = backendNamed(backend);
+        const isFal = !!(b && b.provider_type === "fal");
+        const image_api = isFal ? "fal" : $('[name=t_image_api]', row).value;
+        const url = $('[name=t_url]', row).value.trim() || null;
+        if (isFal && !url) {
+          throw new Error(`target ${i + 1} (${backend}): Generate URL is required for fal backends`);
+        }
+        const prioRaw = $('[name=t_priority]', row).value.trim();
+        const priority = prioRaw === "" ? 0 : Number(prioRaw);
+        if (!Number.isInteger(priority) || priority < 0) {
+          throw new Error(`target ${i + 1}: priority must be a non-negative integer`);
+        }
+        return {
+          backend,
+          model: $('[name=t_model]', row).value.trim() || null,
+          url,
+          weight: Number($('[name=t_weight]', row).value || 1),
+          priority,
+          pricing: readPricing(row, "t_", `target ${i + 1}`, includeImage),
+          fallback_only: $('[name=t_fallback_only]', row).checked,
+          image_api,
+          edit_url: image_api === "fal" ? ($('[name=t_edit_url]', row).value.trim() || null) : null,
+        };
+      });
       if (targets.every(t => t.fallback_only)) {
         throw new Error("at least one target must not be fallback-only");
       }
@@ -2578,9 +2670,98 @@ function schedulingSummary(b) {
 }
 
 function credentialSummary(b) {
-  if (b.api_key_env) return `<span class="text-ink-2">env: <code class="text-xs">${esc(b.api_key_env)}</code></span>`;
-  if (b.has_api_key) return '<span class="text-ok">stored key</span>';
-  return '<span class="text-ink-2">none</span>';
+  const isVibe = b.provider_type === "mistral" && b.provider_config && b.provider_config.auth_mode === "vibe_login";
+  let base;
+  if (b.api_key_env) base = `<span class="text-ink-2">env: <code class="text-xs">${esc(b.api_key_env)}</code></span>`;
+  else if (b.has_api_key) base = `<span class="text-ok">${isVibe ? "vibe token" : "stored key"}</span>`;
+  else base = `<span class="text-ink-2">${isVibe ? "not signed in" : "none"}</span>`;
+
+  const authStatus = b.runtime && b.runtime.auth_status;
+  if (authStatus === "expired") {
+    const startLogin = isVibe;
+    return `<div class="space-y-1">
+      <div>${base}</div>
+      <div class="flex flex-wrap items-center gap-1.5">
+        <span class="s-pill s-pill--bad">Auth expired</span>
+        <button type="button" onclick='openBackendForm(${esc(JSON.stringify(b.name))}, { startLogin: ${startLogin} })'
+          class="s-btn s-btn--sm s-btn--outline">Re-login</button>
+      </div>
+    </div>`;
+  }
+  if (authStatus === "missing_key") {
+    return `<div class="space-y-1">
+      <div>${base}</div>
+      <span class="s-pill s-pill--warn">Missing key</span>
+    </div>`;
+  }
+  return base;
+}
+
+function budgetAndRuntimeSummary(b) {
+  const parts = [];
+  const desc = providerDescriptor(b.provider_type);
+  const supportsBudget = !!(desc && desc.supports_budget_poll);
+  const rt = b.runtime || {};
+  const snap = rt.budget;
+
+  if (supportsBudget) {
+    let meter;
+    if (!snap || snap.status === "unknown") {
+      meter = '<span class="text-xs text-ink-2">unchecked</span>';
+    } else if (snap.status === "exhausted") {
+      const tip = snap.remaining_usd != null && snap.limit_usd != null
+        ? ` title="$${Number(snap.remaining_usd).toFixed(2)} / $${Number(snap.limit_usd).toFixed(2)}"`
+        : "";
+      meter = `<span class="s-pill s-pill--bad"${tip}>Exhausted</span>`;
+    } else if (snap.status === "error") {
+      meter = `<span class="s-pill s-pill--warn" title="${esc(snap.error || "budget poll failed")}">Poll error</span>`;
+    } else if (snap.remaining_usd != null && snap.limit_usd != null) {
+      const rem = "$" + Number(snap.remaining_usd).toFixed(2);
+      const lim = "$" + Number(snap.limit_usd).toFixed(2);
+      const usedPct = snap.usage_pct != null
+        ? Number(snap.usage_pct)
+        : (snap.limit_usd > 0 ? Math.max(0, Math.min(100, (1 - snap.remaining_usd / snap.limit_usd) * 100)) : 0);
+      const clamped = Math.max(0, Math.min(100, usedPct));
+      const barColor = clamped >= 95 ? "bg-bad" : clamped >= 75 ? "bg-warn" : "bg-primary";
+      meter = `<div class="min-w-36">
+        <div class="text-xs tabular-nums text-ink">${rem} / ${lim} <span class="text-ink-2">(${usedPct.toFixed(2)}%)</span></div>
+        <div class="mt-1 h-1.5 rounded bg-fill"><div class="h-1.5 rounded ${barColor}" style="width:${clamped.toFixed(1)}%"></div></div>
+      </div>`;
+    } else if (snap.remaining_usd != null) {
+      meter = `<span class="text-xs tabular-nums text-ink">$${Number(snap.remaining_usd).toFixed(2)} left</span>`;
+    } else if (snap.usage_pct != null) {
+      meter = `<span class="text-xs tabular-nums text-ink">${Number(snap.usage_pct).toFixed(2)}% used</span>`;
+    } else {
+      meter = '<span class="s-pill s-pill--ok">Budget OK</span>';
+    }
+    parts.push(`<div class="flex items-center gap-1.5">
+      ${meter}
+      <button type="button" onclick='refreshBackendBudget(${esc(JSON.stringify(b.name))}, this)'
+        title="Refresh budget" aria-label="Refresh budget"
+        class="s-btn s-btn--ghost s-btn--sm px-1.5">↻</button>
+    </div>`);
+  }
+
+  if (rt.cooldown_until) {
+    const untilMs = new Date(rt.cooldown_until).getTime();
+    if (Number.isFinite(untilMs) && untilMs > Date.now()) {
+      const secs = Math.max(1, Math.ceil((untilMs - Date.now()) / 1000));
+      parts.push(`<div><span class="s-pill s-pill--warn" title="Rate-limited until ${esc(fmtDate(rt.cooldown_until))}">Cooldown (${secs}s)</span></div>`);
+    }
+  }
+
+  return parts.length ? `<div class="space-y-1">${parts.join("")}</div>` : '<span class="text-xs text-ink-2">—</span>';
+}
+
+async function refreshBackendBudget(name, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    await api("/admin/backends/" + encodeURIComponent(name) + "/refresh-budget", { method: "POST" });
+    await renderBackends();
+  } catch (err) {
+    if (btn) btn.disabled = false;
+    toast(err.message);
+  }
 }
 
 async function renderBackends() {
@@ -2588,10 +2769,15 @@ async function renderBackends() {
   const usedBy = name => CATALOG.filter(m => m.targets.some(t => t.backend === name)).map(m => m.name);
   const rows = BACKENDS.map(b => {
     const used = usedBy(b.name);
+    const pt = b.provider_type || "generic";
+    const ptPill = `<span class="s-pill ${pt === "generic" ? "" : "s-pill--soft"} text-[11px]">${esc(providerDisplayName(pt))}</span>`;
     return `<tr class="border-t border-line">
       <td class="px-4 py-3">
-        <a class="" href="#/analytics/providers/${encodeURIComponent(b.name)}"
-          title="Usage analytics">${esc(b.name)}</a>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <a class="" href="#/analytics/providers/${encodeURIComponent(b.name)}"
+            title="Usage analytics">${esc(b.name)}</a>
+          ${ptPill}
+        </div>
         <div class="text-xs text-ink-2">${used.length ? esc(used.join(", ")) : "unused"}</div>
       </td>
       <td class="px-4 py-3">${b.kinds.map(k =>
@@ -2601,6 +2787,7 @@ async function renderBackends() {
           ? `<div class="mt-1 text-[11px] text-ink-2">anthropic: ${esc(b.anthropic_base_url)}</div>` : ""
       }</td>
       <td class="px-4 py-3 text-sm">${credentialSummary(b)}</td>
+      <td class="px-4 py-3 text-sm">${budgetAndRuntimeSummary(b)}</td>
       <td class="px-4 py-3 text-sm text-ink-2">${b.inject_usage ? "on" : "off"}</td>
       <td class="px-4 py-3 text-sm">${schedulingSummary(b)}</td>
       <td class="px-4 py-3 text-right text-sm whitespace-nowrap">
@@ -2621,22 +2808,161 @@ async function renderBackends() {
     ${card(`<table class="s-table w-full text-left">
       <thead><tr class="text-xs text-ink-2">
         <th class="px-4 py-3">Backend</th><th class="px-4 py-3">Kinds</th><th class="px-4 py-3">Base URL</th>
-        <th class="px-4 py-3">Credential</th><th class="px-4 py-3">Inject usage</th>
-        <th class="px-4 py-3">Scheduling</th><th class="px-4 py-3"></th>
+        <th class="px-4 py-3">Credential</th><th class="px-4 py-3">Budget / Status</th>
+        <th class="px-4 py-3">Inject usage</th><th class="px-4 py-3">Scheduling</th><th class="px-4 py-3"></th>
       </tr></thead>
-      <tbody>${rows || '<tr><td colspan="7" class="px-4 py-8 text-center text-ink-2">No backends yet.</td></tr>'}</tbody>
+      <tbody>${rows || '<tr><td colspan="8" class="px-4 py-8 text-center text-ink-2">No backends yet.</td></tr>'}</tbody>
     </table>`, "mt-4 overflow-x-auto")}`;
 }
 
-function openBackendForm(name) {
+function renderMistralLoginView(name, view) {
+  const box = $("#mistral-login-status");
+  if (!box) return;
+  if (!view || view.status === "idle") {
+    box.innerHTML = "";
+    return;
+  }
+  if (view.status === "pending") {
+    const safeUrl = view.sign_in_url && /^https?:\/\//i.test(view.sign_in_url) ? view.sign_in_url : null;
+    box.innerHTML = `<div class="s-alert mt-2 flex-col items-start gap-2">
+      <div class="flex w-full items-center justify-between gap-2">
+        <span class="s-pill s-pill--live">Waiting for sign-in…</span>
+        <button type="button" onclick='cancelMistralLogin(${esc(JSON.stringify(name))})'
+          class="s-btn s-btn--sm s-btn--ghost">Cancel</button>
+      </div>
+      ${safeUrl ? `<a href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer"
+        class="break-all font-mono text-xs underline">${esc(safeUrl)}</a>` : ""}
+      ${view.expires_at ? `<div class="text-xs text-ink-2">Expires ${esc(fmtDate(view.expires_at))}</div>` : ""}
+    </div>`;
+    return;
+  }
+  if (view.status === "completed") {
+    box.innerHTML = `<div class="s-alert s-alert--ok mt-2">
+      <span>Signed in with Mistral. Credentials saved.</span>
+    </div>`;
+    return;
+  }
+  box.innerHTML = `<div class="s-alert s-alert--bad mt-2">
+    <span>Login ${esc(view.status)}${view.error ? `: ${esc(view.error)}` : ""}</span>
+  </div>`;
+}
+
+async function pollMistralLogin(name) {
+  if (!$("#mistral-login-status")) {
+    clearLoginPoll();
+    return;
+  }
+  try {
+    const view = await api("/admin/backends/" + encodeURIComponent(name) + "/login/status");
+    renderMistralLoginView(name, view);
+    if (view.status !== "pending") {
+      clearLoginPoll();
+      if (view.status === "completed") {
+        await loadCatalog();
+        if ((location.hash || "").startsWith("#/backends")) await renderBackends();
+      }
+    }
+  } catch (err) {
+    clearLoginPoll();
+    if (err.message !== "unauthorized") toast(err.message);
+  }
+}
+
+async function startMistralLogin(name) {
+  clearLoginPoll();
+  const btn = $("#mistral-login-start");
+  if (btn) btn.disabled = true;
+  try {
+    const view = await api("/admin/backends/" + encodeURIComponent(name) + "/login/start", { method: "POST" });
+    renderMistralLoginView(name, view);
+    if (view.status === "pending") {
+      LOGIN_POLL = setInterval(() => pollMistralLogin(name), 2000);
+    }
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function cancelMistralLogin(name) {
+  clearLoginPoll();
+  try {
+    const view = await api("/admin/backends/" + encodeURIComponent(name) + "/login/cancel", { method: "POST" });
+    renderMistralLoginView(name, view);
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+function syncBackendProviderFields(form, { applyDefaults = false } = {}) {
+  const pt = form.provider_type.value;
+  const desc = providerDescriptor(pt);
+  if (applyDefaults && desc) {
+    if (desc.default_base_url) {
+      form.base_url.value = desc.default_base_url;
+    }
+    if (Array.isArray(desc.supported_kinds) && desc.supported_kinds.length) {
+      for (const cb of $$('input[name=kinds]', form)) {
+        cb.checked = desc.supported_kinds.includes(cb.value);
+      }
+    }
+  }
+
+  const isMistral = pt === "mistral";
+  const mistralSection = $("#mistral-config-section", form);
+  if (mistralSection) mistralSection.hidden = !isMistral;
+
+  const authMode = isMistral && form.mistral_auth_mode ? form.mistral_auth_mode.value : "api_key";
+  const isVibe = isMistral && authMode === "vibe_login";
+
+  const vibeSection = $("#mistral-vibe-section", form);
+  if (vibeSection) vibeSection.hidden = !isVibe;
+
+  const stdCreds = $("#standard-cred-section", form);
+  if (stdCreds) stdCreds.hidden = isVibe;
+
+  const pollWrap = $("#budget-poll-section", form);
+  if (pollWrap) {
+    const supportsBudget = !!(desc && desc.supports_budget_poll);
+    pollWrap.hidden = !supportsBudget;
+    const pollInput = form.budget_poll_interval_secs;
+    if (pollInput && desc && desc.default_budget_poll_interval_secs != null) {
+      pollInput.placeholder = `default (${desc.default_budget_poll_interval_secs}s)`;
+    }
+  }
+}
+
+function openBackendForm(name, opts = {}) {
   const b = name ? BACKENDS.find(x => x.name === name) : null;
+  const initialPt = b ? (b.provider_type || "generic") : "generic";
+  const providerList = PROVIDERS.length
+    ? PROVIDERS
+    : [{ id: "generic", display_name: "Generic" }];
+  const cfg = (b && b.provider_config) || {};
+  const initialAuthMode = (initialPt === "mistral" && cfg.auth_mode) || "api_key";
+  const initialExtraMeta = cfg.extra_metadata && Object.keys(cfg.extra_metadata).length
+    ? JSON.stringify(cfg.extra_metadata, null, 2)
+    : "";
+  const savedVibeBackend = !!(b && initialPt === "mistral" && initialAuthMode === "vibe_login");
+
   openModal(`
     <h3 class="s-h3 mb-4">${b ? "Edit backend" : "Add backend"}</h3>
     <form id="backend-form" class="space-y-3">
-      <label class="s-label block">Name
-        ${input("name", `required ${b ? "readonly" : ""} placeholder="openai"`, b ? b.name : "")}
-        ${b ? '<span class="text-xs text-ink-2">Names are referenced by model targets and cannot be changed.</span>' : ""}
-      </label>
+      <div class="grid grid-cols-2 gap-3">
+        <label class="s-label block">Name
+          ${input("name", `required ${b ? "readonly" : ""} placeholder="openai"`, b ? b.name : "")}
+          ${b ? '<span class="text-xs text-ink-2">Cannot be changed.</span>' : ""}
+        </label>
+        <label class="s-label block">Provider type
+          <select name="provider_type" ${b ? "disabled" : ""}
+            onchange="syncBackendProviderFields(this.form, { applyDefaults: true })"
+            class="s-select mt-1 w-full">
+            ${providerList.map(p => `<option value="${esc(p.id)}" ${p.id === initialPt ? "selected" : ""}>${esc(p.display_name)}</option>`).join("")}
+          </select>
+          ${b ? '<span class="text-xs text-ink-2">Immutable after creation.</span>' : ""}
+        </label>
+      </div>
       <div class="text-sm">API kinds
         <div class="mt-1 flex gap-4">
           ${KINDS.map(k => `<label class="flex items-center gap-2 text-sm text-ink">
@@ -2652,7 +2978,44 @@ function openBackendForm(name) {
         <span class="text-xs text-ink-2">Used only for <code>/v1/messages</code>. Set it when the
           provider exposes Anthropic on a different endpoint; blank means the base URL above serves both.</span>
       </label>
-      <div class="grid grid-cols-2 gap-3">
+
+      <div id="mistral-config-section" class="s-inset space-y-3 p-3" hidden>
+        <label class="s-label block">Auth mode
+          <select name="mistral_auth_mode" onchange="syncBackendProviderFields(this.form)"
+            class="s-select mt-1 w-full">
+            <option value="api_key"${initialAuthMode === "api_key" ? " selected" : ""}>API key</option>
+            <option value="vibe_login"${initialAuthMode === "vibe_login" ? " selected" : ""}>Vibe login (OAuth)</option>
+          </select>
+        </label>
+        <div id="mistral-vibe-section" class="space-y-3" hidden>
+          ${savedVibeBackend ? `<div class="space-y-2 border-t border-line pt-3">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-medium text-ink">Mistral Vibe OAuth</span>
+              <button type="button" id="mistral-login-start"
+                onclick='startMistralLogin(${esc(JSON.stringify(b.name))})'
+                class="s-btn s-btn--primary s-btn--sm">Login with Mistral</button>
+            </div>
+            <div id="mistral-login-status"></div>
+          </div>` : `<p class="text-xs text-ink-2">Save this backend first to start interactive Mistral Vibe login, or paste a token below.</p>`}
+          <div class="grid grid-cols-2 gap-3">
+            <label class="s-label block">Call source (optional)
+              ${input("mistral_call_source", 'placeholder="vibe_code"', cfg.call_source || "")}</label>
+            <label class="s-label block">User-Agent (optional)
+              ${input("mistral_user_agent", 'placeholder="mistral-client-python/Mistral-Vibe/3.2.0"', cfg.user_agent || "")}</label>
+          </div>
+          <label class="s-label block">Extra metadata (optional JSON)
+            <textarea name="mistral_extra_metadata" rows="2" placeholder='{"key": "value"}'
+              class="s-textarea mt-1 w-full font-mono text-xs">${esc(initialExtraMeta)}</textarea>
+          </label>
+          <details class="border-t border-line pt-2">
+            <summary class="cursor-pointer text-xs text-ink-2">Paste API key manually</summary>
+            <label class="s-label mt-2 block">API key
+              ${input("vibe_api_key", `type="password" autocomplete="new-password" placeholder="${b && b.has_api_key ? "unchanged" : "paste token"}"`)}</label>
+          </details>
+        </div>
+      </div>
+
+      <div id="standard-cred-section" class="grid grid-cols-2 gap-3">
         <label class="s-label block">API key
           ${input("api_key", `type="password" autocomplete="new-password" placeholder="${b && b.has_api_key ? "unchanged" : "none"}"`)}</label>
         <label class="s-label block">…or key from env var
@@ -2662,6 +3025,13 @@ function openBackendForm(name) {
         ? `<label class="flex items-center gap-2 text-sm text-ink">
              <input type="checkbox" name="clear_credential" class="accent-bad"> Remove the stored credential (send no auth header)</label>`
         : ""}
+      <div id="budget-poll-section" hidden>
+        <label class="s-label block">Budget poll interval (seconds, optional)
+          ${input("budget_poll_interval_secs", 'type="number" min="10" step="1" placeholder="provider default"',
+            cfg.budget_poll_interval_secs != null ? cfg.budget_poll_interval_secs : "")}
+          <span class="text-xs text-ink-2">Minimum 10 seconds. Leave blank for the provider default.</span>
+        </label>
+      </div>
       <div class="grid grid-cols-2 gap-3">
         <label class="s-label block">anthropic-version
           ${input("anthropic_version", 'placeholder="2023-06-01"', b ? (b.anthropic_version || "") : "")}</label>
@@ -2709,18 +3079,39 @@ function openBackendForm(name) {
         <button type="button" onclick="closeModal()" class="s-btn s-btn--ghost">Cancel</button>
         <button class="s-btn s-btn--primary">Save</button>
       </div>
-    </form>`);
+    </form>`, "max-w-lg");
 
-  syncSchedulingFields($("#backend-form"));
+  const backendForm = $("#backend-form");
+  syncBackendProviderFields(backendForm);
+  syncSchedulingFields(backendForm);
 
-  $("#backend-form").addEventListener("submit", async e => {
+  if (savedVibeBackend) {
+    if (opts.startLogin) {
+      startMistralLogin(b.name);
+    } else {
+      pollMistralLogin(b.name).then(() => {
+        if ($("#mistral-login-status") && $("#mistral-login-status").querySelector(".s-pill--live") && LOGIN_POLL == null) {
+          LOGIN_POLL = setInterval(() => pollMistralLogin(b.name), 2000);
+        }
+      });
+    }
+  }
+
+  backendForm.addEventListener("submit", async e => {
     e.preventDefault();
     const form = e.target;
     try {
       const kinds = $$('input[name=kinds]:checked', form).map(c => c.value);
       if (!kinds.length) throw new Error("pick at least one API kind");
-      const apiKey = form.api_key.value.trim();
-      const envVar = form.api_key_env.value.trim();
+      const pt = b ? (b.provider_type || "generic") : form.provider_type.value;
+      const isMistral = pt === "mistral";
+      const authMode = isMistral ? form.mistral_auth_mode.value : "api_key";
+      const isVibe = isMistral && authMode === "vibe_login";
+
+      const apiKey = isVibe
+        ? (form.vibe_api_key ? form.vibe_api_key.value.trim() : "")
+        : form.api_key.value.trim();
+      const envVar = isVibe ? "" : form.api_key_env.value.trim();
       if (apiKey && envVar) throw new Error("set an API key or an env var, not both");
       const cls = form.scheduling_class.value;
       const group = form.exclusive_group_id.value || null;
@@ -2728,10 +3119,39 @@ function openBackendForm(name) {
       if (cls === "unrestricted" && group) {
         throw new Error('a backend on a group must be "grouped" or "exempt"');
       }
-      const optNum = name => {
-        const v = form[name].value.trim();
+      const optNum = fieldName => {
+        const el = form[fieldName];
+        if (!el) return null;
+        const v = el.value.trim();
         return v === "" ? null : Number(v);
       };
+
+      const providerConfig = {};
+      if (isMistral) {
+        providerConfig.auth_mode = authMode;
+        if (isVibe) {
+          const callSource = form.mistral_call_source.value.trim();
+          const userAgent = form.mistral_user_agent.value.trim();
+          if (callSource) providerConfig.call_source = callSource;
+          if (userAgent) providerConfig.user_agent = userAgent;
+          const rawMeta = form.mistral_extra_metadata.value.trim();
+          if (rawMeta) {
+            let parsed;
+            try { parsed = JSON.parse(rawMeta); }
+            catch { throw new Error("extra_metadata must be valid JSON"); }
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              throw new Error("extra_metadata must be a JSON object");
+            }
+            if (Object.keys(parsed).length) providerConfig.extra_metadata = parsed;
+          }
+        }
+        const pollSecs = optNum("budget_poll_interval_secs");
+        if (pollSecs != null) providerConfig.budget_poll_interval_secs = pollSecs;
+      } else if (pt === "openrouter") {
+        const pollSecs = optNum("budget_poll_interval_secs");
+        if (pollSecs != null) providerConfig.budget_poll_interval_secs = pollSecs;
+      }
+
       const body = {
         kinds,
         base_url: form.base_url.value.trim(),
@@ -2743,6 +3163,7 @@ function openBackendForm(name) {
         max_concurrency: optNum("max_concurrency"),
         max_tokens_cap: optNum("max_tokens_cap"),
         tok_s_estimate: optNum("tok_s_estimate"),
+        provider_config: providerConfig,
       };
       if (b) {
         // PATCH: an omitted credential field keeps what is stored, so only
@@ -2751,13 +3172,18 @@ function openBackendForm(name) {
         if (clear) { body.api_key = null; body.api_key_env = null; }
         else {
           if (apiKey) body.api_key = apiKey;
-          if (envVar !== (b.api_key_env || "")) body.api_key_env = envVar || null;
+          if (isVibe) {
+            if (b.api_key_env) body.api_key_env = null;
+          } else if (envVar !== (b.api_key_env || "")) {
+            body.api_key_env = envVar || null;
+          }
         }
         await api("/admin/backends/" + encodeURIComponent(b.name), { method: "PATCH", body: JSON.stringify(body) });
       } else {
         body.name = form.name.value.trim();
+        body.provider_type = pt;
         body.api_key = apiKey || null;
-        body.api_key_env = envVar || null;
+        body.api_key_env = isVibe ? null : (envVar || null);
         await api("/admin/backends", { method: "POST", body: JSON.stringify(body) });
       }
       closeModal();
