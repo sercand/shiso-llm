@@ -5,6 +5,7 @@ use url::Url;
 
 use crate::catalog::{ImageApi, OnShedWithoutFallback, SchedulingClass};
 use crate::config::{BackendKind, PricingCfg};
+use crate::providers::{ProviderConfig, ProviderType};
 
 /// A backend with all secrets resolved at startup.
 #[derive(Debug)]
@@ -27,6 +28,10 @@ pub struct Backend {
     /// Validation guarantees this is set whenever `class` is `Grouped`.
     pub max_tokens_cap: Option<i64>,
     pub tok_s_estimate: Option<f64>,
+    /// Upstream provider type driving auth, body decoration, and error classification.
+    pub provider_type: ProviderType,
+    /// Typed provider-specific configuration.
+    pub provider_config: ProviderConfig,
 }
 
 impl Backend {
@@ -137,6 +142,8 @@ pub struct Target {
     pub image_api: ImageApi,
     /// fal only: the edit endpoint (`url` is the generate one).
     pub edit_url: Option<Url>,
+    /// Failover priority tier (lower values are preferred; default `0`).
+    pub priority: u32,
 }
 
 /// The route's deadline policy, compiled from its `ModelDef`.
@@ -267,6 +274,8 @@ mod tests {
             max_concurrency: None,
             max_tokens_cap: None,
             tok_s_estimate: None,
+            provider_type: ProviderType::Generic,
+            provider_config: ProviderConfig::Generic,
         })
     }
 
@@ -286,6 +295,7 @@ mod tests {
                     fallback_only: false,
                     image_api: ImageApi::None,
                     edit_url: None,
+                    priority: 0,
                 })
                 .collect(),
             RouteQos::default(),
@@ -367,6 +377,8 @@ mod tests {
             max_concurrency: None,
             max_tokens_cap: None,
             tok_s_estimate: None,
+            provider_type: ProviderType::Generic,
+            provider_config: ProviderConfig::Generic,
         };
         assert_eq!(
             b.base_url_for(BackendKind::Openai).as_str(),
@@ -506,6 +518,7 @@ mod tests {
                     fallback_only: *fb,
                     image_api: ImageApi::None,
                     edit_url: None,
+                    priority: 0,
                 })
                 .collect(),
             RouteQos::default(),

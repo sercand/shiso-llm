@@ -12,6 +12,7 @@ use crate::catalog::{
 };
 use crate::config::BackendKind;
 use crate::error::AppError;
+use crate::providers::{ProviderConfig, ProviderType};
 use crate::state::AppState;
 
 use super::keys::blocking;
@@ -131,6 +132,8 @@ pub(crate) async fn create_backend(
         max_concurrency: req.max_concurrency,
         max_tokens_cap: req.max_tokens_cap,
         tok_s_estimate: req.tok_s_estimate,
+        provider_type: ProviderType::default(),
+        provider_config: ProviderConfig::default(),
     };
     validate(&state, &def)?;
 

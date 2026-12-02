@@ -170,6 +170,8 @@ fn seed_test_db(db: &Db, config_body: &str) {
             max_concurrency: b.max_concurrency,
             max_tokens_cap: b.max_tokens_cap,
             tok_s_estimate: b.tok_s_estimate,
+            provider_type: shiso_router::providers::ProviderType::Generic,
+            provider_config: shiso_router::providers::ProviderConfig::Generic,
         };
         shiso_router::catalog::insert_backend(db, &def).expect("insert test backend");
     }
@@ -197,6 +199,7 @@ fn seed_test_db(db: &Db, config_body: &str) {
                     fallback_only: t.fallback_only,
                     image_api: t.image_api,
                     edit_url: t.edit_url,
+                    priority: 0,
                 })
                 .collect(),
         };
@@ -4267,6 +4270,8 @@ async fn catalog_persists_across_restarts() {
         max_concurrency: None,
         max_tokens_cap: None,
         tok_s_estimate: None,
+        provider_type: shiso_router::providers::ProviderType::Generic,
+        provider_config: shiso_router::providers::ProviderConfig::Generic,
     };
     shiso_router::catalog::insert_backend(&state.db, &b).unwrap();
     state.reload_routing().unwrap();

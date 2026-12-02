@@ -1854,6 +1854,8 @@ mod tests {
             max_concurrency: None,
             max_tokens_cap: None,
             tok_s_estimate: None,
+            provider_type: crate::providers::ProviderType::Generic,
+            provider_config: crate::providers::ProviderConfig::Generic,
         }
     }
 

@@ -152,7 +152,7 @@ fn normalize_targets(targets: Vec<TargetDef>) -> Vec<TargetDef> {
 
 fn validate(state: &AppState, def: &ModelDef) -> Result<(), AppError> {
     let routing = state.routing();
-    catalog::validate_model(def, &routing.backend_names()).map_err(AppError::BadRequest)?;
+    catalog::validate_model(def, &routing.backends).map_err(AppError::BadRequest)?;
     // Aliases share one namespace with model names: whatever this
     // definition answers to must not already be served by another route.
     // (Its own row, if any, is excluded — a PUT keeps its name.)

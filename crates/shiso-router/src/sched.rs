@@ -988,6 +988,8 @@ mod tests {
             max_concurrency,
             max_tokens_cap: None,
             tok_s_estimate: None,
+            provider_type: crate::providers::ProviderType::Generic,
+            provider_config: crate::providers::ProviderConfig::Generic,
         }
     }
 
@@ -1034,6 +1036,7 @@ mod tests {
                     fallback_only: false,
                     image_api: crate::catalog::ImageApi::None,
                     edit_url: None,
+                    priority: 0,
                 }],
             })
             .collect();
@@ -1073,6 +1076,7 @@ mod tests {
                     fallback_only: false,
                     image_api: crate::catalog::ImageApi::None,
                     edit_url: None,
+                    priority: 0,
                 }],
             })
             .collect();

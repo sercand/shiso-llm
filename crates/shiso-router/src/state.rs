@@ -8,11 +8,13 @@ use url::Url;
 use crate::active::ActiveRegistry;
 use crate::balancer::{Backend, ModelRoute, Pricing, RouteQos, Target};
 use crate::catalog::{
-    self, BackendDef, Catalog, DEFAULT_ANTHROPIC_VERSION, GroupDef, ModelDef, SchedulingClass,
+    self, BackendDef, Catalog, DEFAULT_ANTHROPIC_VERSION, GroupDef, ImageApi, ModelDef,
+    SchedulingClass,
 };
 use crate::config::Config;
 use crate::limits::UsageTracker;
 use crate::logging::LogSink;
+use crate::providers::ProviderType;
 use crate::sched::Scheduler;
 use crate::tokens::{Db, TokenCache};
 
@@ -91,6 +93,8 @@ impl Routing {
                     max_concurrency: b.max_concurrency,
                     max_tokens_cap: b.max_tokens_cap,
                     tok_s_estimate: b.tok_s_estimate,
+                    provider_type: b.provider_type,
+                    provider_config: b.provider_config.clone(),
                 }),
             );
         }
@@ -115,6 +119,11 @@ impl Routing {
                     .with_context(|| {
                         format!("model {:?}: target {:?}: invalid url", m.name, t.backend)
                     })?;
+                let effective_image_api = if backend.provider_type == ProviderType::Fal {
+                    ImageApi::Fal
+                } else {
+                    t.image_api
+                };
                 targets.push(Target {
                     backend: Arc::clone(backend),
                     rename: t.model.clone(),
@@ -122,7 +131,7 @@ impl Routing {
                     weight: t.weight,
                     pricing: t.pricing.as_ref().map(Pricing::from_cfg).or(model_pricing),
                     fallback_only: t.fallback_only,
-                    image_api: t.image_api,
+                    image_api: effective_image_api,
                     edit_url: t
                         .edit_url
                         .as_deref()
@@ -134,6 +143,7 @@ impl Routing {
                                 m.name, t.backend
                             )
                         })?,
+                    priority: t.priority,
                 });
             }
             if targets.is_empty() {
@@ -325,6 +335,8 @@ mod tests {
             max_concurrency: None,
             max_tokens_cap: None,
             tok_s_estimate: None,
+            provider_type: ProviderType::Generic,
+            provider_config: crate::providers::ProviderConfig::Generic,
         }]
     }
 
@@ -347,8 +359,9 @@ mod tests {
                 weight: 1,
                 pricing: None,
                 fallback_only: false,
-                image_api: catalog::ImageApi::None,
+                image_api: ImageApi::None,
                 edit_url: None,
+                priority: 0,
             }],
         }
     }
