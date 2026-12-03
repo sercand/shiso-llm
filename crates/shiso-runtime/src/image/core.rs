@@ -64,11 +64,15 @@ pub enum ImageRoute {
 /// service serves its remover by exactly that name, the image model for
 /// every other name or none - a client that names the model it believes is
 /// behind this server is answered by whichever generator is loaded, as it
-/// always was.
+/// always was. A service that serves the remover alone answers every name
+/// with it, by the same rule.
 #[must_use]
 pub fn route(state: &AppState, model: Option<&str>) -> ImageRoute {
-    let served = state.image.as_ref().and_then(ImageService::cutout_model_id);
-    match (served, model) {
+    let Some(service) = state.image.as_ref() else {
+        return ImageRoute::Generate;
+    };
+    match (service.cutout_model_id(), model) {
+        (Some(_), _) if !service.generates() => ImageRoute::Cutout,
         (Some(served), Some(named)) if served == named => ImageRoute::Cutout,
         _ => ImageRoute::Generate,
     }
@@ -351,6 +355,11 @@ fn prepare<'a>(
 ) -> Result<(Plan, &'a ImageService), AppError> {
     let plan = Plan::from_request(request, state.image.as_ref())?;
     let service = state.image()?;
+    // A service serving the background remover alone has no model to
+    // generate with: the same 503 as no image service at all.
+    if !service.generates() {
+        return Err(AppError::NoImageModel);
+    }
     if plan.background == Background::Transparent && !service.has_matte() {
         return Err(super::refuse(
             shiso_vision::generator::ImageGenError::NoBackgroundRemover,
@@ -707,7 +716,7 @@ impl Plan {
             return Err(AppError::bad_request(
                 format!(
                     "the loaded model '{}' does not take reference images",
-                    service.model_id()
+                    service.model_id().unwrap_or_default()
                 ),
                 Some("image"),
                 "unsupported_parameter",
@@ -718,7 +727,7 @@ impl Plan {
                 format!(
                     "{} reference images were given; the loaded model '{}' accepts at most {max}",
                     references.len(),
-                    service.model_id()
+                    service.model_id().unwrap_or_default()
                 ),
                 Some("image"),
                 "invalid_request",
@@ -1049,6 +1058,57 @@ mod tests {
             };
             assert_eq!((image.width, image.height), (16, 16));
             assert_eq!(usage.total_tokens(), 0);
+        }
+
+        /// The remover served alone, as a remover-only recipe boots it.
+        fn remover_alone() -> AppState {
+            let service = ImageService::start_remover(crate::image::RemoverServiceDesc {
+                cutout: CutoutDesc {
+                    remover: Arc::new(TopHalf),
+                    model_id: "remover".to_owned(),
+                },
+                max_queue: 4,
+                profile: None,
+            })
+            .expect("starts");
+            AppState::without_language_model().with_image(service)
+        }
+
+        #[test]
+        fn a_remover_served_alone_answers_every_name() {
+            let state = remover_alone();
+            for name in [None, Some("remover"), Some("painter"), Some("gpt-image-1")] {
+                assert_eq!(route(&state, name), ImageRoute::Cutout, "{name:?}");
+            }
+            let service = state.image.as_ref().expect("an image service");
+            assert_eq!(service.model_id(), None);
+            assert_eq!(service.cutout_model_id(), Some("remover"));
+            assert!(!service.generates() && !service.has_matte());
+        }
+
+        #[tokio::test]
+        async fn a_remover_served_alone_cuts_out_and_refuses_a_generation() {
+            let state = remover_alone();
+            let images = cutout(&state, request(vec![png(30, 20)]), "image")
+                .await
+                .expect("cuts out");
+            assert_eq!((images.images[0].width, images.images[0].height), (30, 20));
+            let generation = shiso_ir::image::Generate {
+                prompt: "a cat".to_owned(),
+                n: None,
+                size: None,
+                aspect_ratio: None,
+                steps: None,
+                seed: None,
+                output_format: None,
+                output_compression: None,
+                background: Background::Auto,
+                quality: None,
+            };
+            let refused = super::super::generate(&state, generation)
+                .await
+                .expect_err("no image model");
+            assert!(matches!(refused, AppError::NoImageModel), "{refused:?}");
         }
     }
 }

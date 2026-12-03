@@ -36,6 +36,7 @@ fn make_test_recipe() -> Recipe {
         Component {
             provider: Provider::HuggingFace,
             serve_as: None,
+            matte_kind: None,
             repo: Some("shiso/test-model".to_string()),
             revision: Some(CommitSha::parse("3f1c2a9d8e7b6a5c4d3e2f1a0b9c8d7e6f5a4b3c").unwrap()),
             entry: None,
@@ -390,6 +391,7 @@ fn single_repo_variant() -> Variant {
         Component {
             provider: Provider::HuggingFace,
             serve_as: None,
+            matte_kind: None,
             repo: Some("shiso/test-gguf".to_string()),
             revision: Some(CommitSha::parse("3f1c2a9d8e7b6a5c4d3e2f1a0b9c8d7e6f5a4b3c").unwrap()),
             entry: Some("model.gguf".to_string()),
@@ -405,6 +407,7 @@ fn single_repo_variant() -> Variant {
         Component {
             provider: Provider::HuggingFace,
             serve_as: None,
+            matte_kind: None,
             repo: Some("shiso/test-upstream".to_string()),
             revision: Some(CommitSha::parse("3f1c2a9d8e7b6a5c4d3e2f1a0b9c8d7e6f5a4b3c").unwrap()),
             entry: Some("config.json".to_string()),
@@ -573,6 +576,7 @@ fn image_variant() -> Variant {
     let component = |repo: &str, entry: Option<&str>, files: Vec<FileEntry>| Component {
         provider: Provider::HuggingFace,
         serve_as: None,
+        matte_kind: None,
         repo: Some(repo.to_string()),
         revision: Some(CommitSha::parse("3f1c2a9d8e7b6a5c4d3e2f1a0b9c8d7e6f5a4b3c").unwrap()),
         entry: entry.map(str::to_string),
@@ -965,6 +969,7 @@ fn hub_vocab_variant() -> Variant {
         Component {
             provider: Provider::Shiso,
             serve_as: None,
+            matte_kind: None,
             repo: None,
             revision: None,
             entry: Some("draft_vocab_counts.txt".to_string()),
@@ -1278,12 +1283,13 @@ fn image_matte_role_parses_and_names_its_flag() {
 }
 
 /// A background remover rides beside an image model, as a file or as its
-/// repository's directory, and is a part of no other model.
+/// repository's directory, or makes a variant on its own.
 #[test]
 fn image_matte_is_a_part_of_an_image_variant() {
     let matte = || Component {
         provider: Provider::HuggingFace,
         serve_as: None,
+        matte_kind: None,
         repo: Some("shiso/test-matte".to_string()),
         revision: Some(CommitSha::parse("3f1c2a9d8e7b6a5c4d3e2f1a0b9c8d7e6f5a4b3c").unwrap()),
         entry: Some("model.safetensors".to_string()),
@@ -1305,11 +1311,46 @@ fn image_matte_is_a_part_of_an_image_variant() {
     validate_recipe(&recipe, ValidationMode::Strict).expect("a remover beside an image model");
 
     let mut variant = make_test_recipe().variants.remove(0);
+    variant.components.clear();
     variant.components.insert(Role::ImageMatte, matte());
-    variant.requirements.disk_bytes += 10;
+    variant.requirements.disk_bytes = 10;
     recipe.variants = vec![variant];
-    let err = validate_recipe(&recipe, ValidationMode::Strict).unwrap_err();
-    assert!(err.to_string().contains("requires 'image'"), "{err}");
+    validate_recipe(&recipe, ValidationMode::Strict).expect("a remover on its own");
+}
+
+#[test]
+fn matte_kind_round_trips_and_only_a_remover_names_one() {
+    let mut recipe = image_recipe_serving_matte_as(None);
+    recipe.variants[0]
+        .components
+        .get_mut(&Role::ImageMatte)
+        .unwrap()
+        .matte_kind = Some("rmbg-2.0".to_string());
+    validate_recipe(&recipe, ValidationMode::Strict).expect("a remover of a named kind");
+    let json = serde_json::to_string(&recipe).unwrap();
+    assert!(json.contains(r#""matte_kind":"rmbg-2.0""#), "{json}");
+    let back: Recipe = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, recipe);
+    let plain = serde_json::to_string(&image_recipe_serving_matte_as(None)).unwrap();
+    assert!(!plain.contains("matte_kind"), "{plain}");
+
+    let mut blank = recipe.clone();
+    blank.variants[0]
+        .components
+        .get_mut(&Role::ImageMatte)
+        .unwrap()
+        .matte_kind = Some(" ".to_string());
+    let err = validate_recipe(&blank, ValidationMode::Strict).unwrap_err();
+    assert!(err.to_string().contains("blank matte_kind"), "{err}");
+
+    let mut elsewhere = image_recipe_serving_matte_as(None);
+    elsewhere.variants[0]
+        .components
+        .get_mut(&Role::ImageAssets)
+        .unwrap()
+        .matte_kind = Some("rmbg-2.0".to_string());
+    let err = validate_recipe(&elsewhere, ValidationMode::Strict).unwrap_err();
+    assert!(err.to_string().contains("matte_kind"), "{err}");
 }
 
 /// An image variant with a background remover that answers to `serve_as`.
@@ -1321,6 +1362,7 @@ fn image_recipe_serving_matte_as(serve_as: Option<&str>) -> Recipe {
         Component {
             provider: Provider::HuggingFace,
             serve_as: serve_as.map(str::to_string),
+            matte_kind: None,
             repo: Some("shiso/test-matte".to_string()),
             revision: Some(CommitSha::parse("3f1c2a9d8e7b6a5c4d3e2f1a0b9c8d7e6f5a4b3c").unwrap()),
             entry: Some("model.safetensors".to_string()),

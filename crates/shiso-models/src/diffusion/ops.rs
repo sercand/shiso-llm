@@ -51,7 +51,7 @@ const GEMM_TILE: u32 = 16;
 const G64_TILE: u32 = 64;
 /// The simdgroup tile's k slice: a reduction length that is not a multiple
 /// of it goes to the scalar kernels.
-const G64_K: usize = 16;
+pub(crate) const G64_K: usize = 16;
 /// The smallest projection, in multiply-adds, the host is given a share of.
 /// Sharing costs a wait that orders the device ahead of the host's reads
 /// and wakes the matrix library's threads; below about 6 ms of device work

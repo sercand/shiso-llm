@@ -803,6 +803,13 @@ pub struct Component {
     /// background remover is then served on the image route by this name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serve_as: Option<String>,
+    /// Which background remover checkpoint the component's files hold, as
+    /// `--image-matte-kind` spells it (e.g. `"rmbg-2.0"`). Only an
+    /// `image_matte` component may carry one; absent is the server's default
+    /// kind. The checkpoints share their tensor names, so the files alone
+    /// cannot say how the remover reads a picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matte_kind: Option<String>,
 }
 
 impl Component {

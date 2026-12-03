@@ -670,6 +670,7 @@ fn the_background_remover_matches_the_reference_matte() {
         &dir.join("birefnet.safetensors"),
         ops,
         crate::idol::birefnet::InputSize::Fixed(crate::idol::birefnet::FIXED_SIDE),
+        crate::idol::birefnet::PatchOrder::ChannelMajor,
     )
     .expect("the remover loads");
     let rgb = image::open(&png).expect("the fixture picture").to_rgb8();
@@ -737,8 +738,13 @@ fn the_native_remover_matches_the_upstream_dynamic_reference() {
     .expect("the meta is JSON");
     let backend = need!(case, device());
     let ops = Arc::new(Ops::new(&backend).expect("the diffusion kernel set"));
-    let net = BiRefNet::load(&dir.join("model.safetensors"), ops, InputSize::Native)
-        .expect("the remover loads");
+    let net = BiRefNet::load(
+        &dir.join("model.safetensors"),
+        ops,
+        InputSize::Native,
+        crate::idol::birefnet::PatchOrder::ChannelMajor,
+    )
+    .expect("the remover loads");
     let rgb = image::open(&png).expect("the fixture picture").to_rgb8();
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
     let field = |key: &str| meta[key].as_u64().expect("a meta field") as usize;
@@ -778,6 +784,181 @@ fn the_native_remover_matches_the_upstream_dynamic_reference() {
     assert!(worst <= 16, "a pixel is {worst} levels off");
 }
 
+/// A fixture of the fixed-square remover's reference, captured by
+/// `scripts/reference/rmbg2_reference.py`.
+fn rmbg2_fixture(name: &str) -> Result<PathBuf, String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/references/rmbg2")
+        .join(name);
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(format!(
+            "{} is missing; run scripts/reference/rmbg2_reference.py",
+            path.display()
+        ))
+    }
+}
+
+/// The fixed-square checkpoint through the family-neutral door, on a
+/// non-square picture: squashed to 1024 x 1024, its grid-major patch order
+/// reordered at load, and the matte stretched back.
+#[test]
+#[ignore = "needs RMBG-2.0 (SHISO_TEST_MODEL_RMBG2), its reference fixtures and a Metal device"]
+fn the_fixed_square_remover_matches_the_upstream_rmbg2_reference() {
+    let case = "fixed-square background remover";
+    let dir = need!(case, checkpoint("SHISO_TEST_MODEL_RMBG2"));
+    let png = need!(case, dynamic_fixture("input.png"));
+    let alpha_ref =
+        std::fs::read(need!(case, rmbg2_fixture("alpha.u8"))).expect("the reference matte");
+    let backend = need!(case, device());
+    let remover = crate::matte_registry::open_background_remover(
+        &dir,
+        crate::matte_registry::MatteKind::Rmbg2,
+        &backend,
+    )
+    .expect("the remover loads");
+    let rgb = image::open(&png).expect("the fixture picture").to_rgb8();
+    assert_ne!(
+        rgb.width(),
+        rgb.height(),
+        "the case is about a non-square picture"
+    );
+    let alpha = remover.alpha(&rgb).expect("the remover runs");
+    assert_eq!(
+        alpha.len(),
+        alpha_ref.len(),
+        "the matte is the picture's size"
+    );
+    let mut off_by_more_than_one = 0usize;
+    let mut worst = 0u8;
+    for (got, want) in alpha.iter().zip(&alpha_ref) {
+        let diff = got.abs_diff(*want);
+        worst = worst.max(diff);
+        if diff > 1 {
+            off_by_more_than_one += 1;
+        }
+    }
+    let share = off_by_more_than_one as f64 / alpha.len() as f64;
+    #[expect(
+        clippy::print_stderr,
+        reason = "the measured agreement is the case's report"
+    )]
+    {
+        eprintln!("rmbg2 matte: worst {worst} levels, {share:.3e} of pixels off by more than one");
+    }
+    assert!(
+        share < 1e-3,
+        "{share} of the matte is off by more than one level"
+    );
+    assert!(worst <= 16, "a pixel is {worst} levels off");
+}
+
+#[test]
+#[ignore = "needs RMBG-2.0 (SHISO_TEST_MODEL_RMBG2) and a Metal device"]
+fn the_fixed_remover_peak_fits_the_reservation() {
+    use crate::matte_registry::MatteKind;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let case = "fixed remover peak";
+    let dir = need!(case, checkpoint("SHISO_TEST_MODEL_RMBG2"));
+    let backend = need!(case, device());
+    let used = |b: &Arc<dyn Backend>| {
+        b.memory_info()
+            .map(|m| m.total.saturating_sub(m.free))
+            .expect("the device reports its memory")
+    };
+    let remover = crate::matte_registry::open_background_remover(&dir, MatteKind::Rmbg2, &backend)
+        .expect("the remover loads");
+    // Any picture is read at 1024 x 1024; a large one also exercises the
+    // host-side resample both ways.
+    let rgb = image::RgbImage::from_fn(4000, 3000, |x, y| {
+        image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8])
+    });
+    let baseline = used(&backend);
+    let peak = AtomicU64::new(baseline);
+    let done = AtomicBool::new(false);
+    let began = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                peak.fetch_max(used(&backend), Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+        remover.alpha(&rgb).expect("the remover runs");
+        done.store(true, Ordering::Relaxed);
+    });
+    let seconds = began.elapsed().as_secs_f64();
+    let taken = peak.load(Ordering::Relaxed).saturating_sub(baseline);
+    #[expect(
+        clippy::print_stderr,
+        reason = "the measured peak is the case's report"
+    )]
+    {
+        eprintln!(
+            "fixed remover peak at 1024x1024: {} MiB beyond the weights, {seconds:.2} s",
+            taken >> 20
+        );
+    }
+    assert!(
+        taken <= MatteKind::Rmbg2.peak_bytes(),
+        "the forward took {taken} bytes; the reservation holds {}",
+        MatteKind::Rmbg2.peak_bytes()
+    );
+}
+
+/// Where one fixed-square cut-out spends its time: the warm forward (lower
+/// median of four, after a warm-up) and the per-kernel profile of one more.
+/// `SHISO_MATTE_PROFILE_SIDE` sets the picture's square side (default 1024,
+/// where no host resample runs).
+#[test]
+#[ignore = "needs RMBG-2.0 (SHISO_TEST_MODEL_RMBG2) and a Metal device"]
+#[expect(
+    clippy::print_stderr,
+    reason = "the profile table is the case's report"
+)]
+fn the_fixed_remover_profile() {
+    let case = "fixed remover profile";
+    let dir = need!(case, checkpoint("SHISO_TEST_MODEL_RMBG2"));
+    let backend = need!(case, device());
+    let remover = crate::matte_registry::open_background_remover(
+        &dir,
+        crate::matte_registry::MatteKind::Rmbg2,
+        &backend,
+    )
+    .expect("the remover loads");
+    let side: u32 = std::env::var("SHISO_MATTE_PROFILE_SIDE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1024);
+    let rgb = image::RgbImage::from_fn(side, side, |x, y| {
+        image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8])
+    });
+    let pass = || {
+        remover.alpha(&rgb).expect("the remover runs");
+    };
+    pass();
+    let mut times: Vec<f64> = (0..4)
+        .map(|_| {
+            let began = std::time::Instant::now();
+            pass();
+            began.elapsed().as_secs_f64()
+        })
+        .collect();
+    eprintln!("cut-outs at {side}x{side}: {times:.3?}");
+    times.sort_by(f64::total_cmp);
+    let warm = times[1];
+    let profiler = backend.as_profiler().expect("the Metal backend profiles");
+    let region = shiso_core::ProfileRegion::open(profiler).expect("opens");
+    pass();
+    let report = region.finish().expect("finishes");
+    eprintln!(
+        "warm cut-out (lower median of 4) {warm:.3}s\n{}",
+        report.table(30)
+    );
+}
+
 /// The image route's remover, opened through the family-neutral door from
 /// the hub's `model.safetensors` layout: a dark disc on white is kept and the
 /// white around it cut away. Against the splat checkpoint's reference matte
@@ -788,8 +969,12 @@ fn birefnet_dynamic_mattes_a_subject() {
     let case = "dynamic background remover";
     let dir = need!(case, checkpoint("SHISO_TEST_MODEL_BIREFNET"));
     let backend = need!(case, device());
-    let remover =
-        crate::matte_registry::open_background_remover(&dir, &backend).expect("the remover loads");
+    let remover = crate::matte_registry::open_background_remover(
+        &dir,
+        crate::matte_registry::MatteKind::BiRefNetDynamic,
+        &backend,
+    )
+    .expect("the remover loads");
     let side = 512u32;
     let centre = f64::from(side) / 2.0;
     let inside = |x: u32, y: u32| {
@@ -1157,8 +1342,13 @@ fn the_native_remover_peak_at_the_trained_ceiling_fits_the_reservation() {
             .expect("the device reports its memory")
     };
     let ops = Arc::new(Ops::new(&backend).expect("the diffusion kernel set"));
-    let net = BiRefNet::load(&dir.join("model.safetensors"), ops, InputSize::Native)
-        .expect("the remover loads");
+    let net = BiRefNet::load(
+        &dir.join("model.safetensors"),
+        ops,
+        InputSize::Native,
+        crate::idol::birefnet::PatchOrder::ChannelMajor,
+    )
+    .expect("the remover loads");
     // Larger than the ceiling, so the working size is the ceiling itself.
     let rgb = image::RgbImage::from_fn(3000, 3000, |x, y| {
         image::Rgb([(x % 251) as u8, (y % 241) as u8, ((x + y) % 239) as u8])
@@ -1206,8 +1396,13 @@ fn the_native_remover_runs_at_the_trained_extremes() {
     let dir = need!(case, checkpoint("SHISO_TEST_MODEL_BIREFNET"));
     let backend = need!(case, device());
     let ops = Arc::new(Ops::new(&backend).expect("the diffusion kernel set"));
-    let net = BiRefNet::load(&dir.join("model.safetensors"), ops, InputSize::Native)
-        .expect("the remover loads");
+    let net = BiRefNet::load(
+        &dir.join("model.safetensors"),
+        ops,
+        InputSize::Native,
+        crate::idol::birefnet::PatchOrder::ChannelMajor,
+    )
+    .expect("the remover loads");
     // The floor's half-scale pass ends on a 4 x 4 token grid, smaller than
     // the 12-token window; the long thin shapes put the floor on one side.
     for (w, h) in [(256u32, 256u32), (2304, 256), (256, 2304), (100, 40)] {
@@ -1243,8 +1438,13 @@ fn the_first_large_native_matte_after_load_is_not_empty() {
     let png = need!(case, dynamic_fixture("input.png"));
     let backend = need!(case, device());
     let ops = Arc::new(Ops::new(&backend).expect("the diffusion kernel set"));
-    let net = BiRefNet::load(&dir.join("model.safetensors"), ops, InputSize::Native)
-        .expect("the remover loads");
+    let net = BiRefNet::load(
+        &dir.join("model.safetensors"),
+        ops,
+        InputSize::Native,
+        crate::idol::birefnet::PatchOrder::ChannelMajor,
+    )
+    .expect("the remover loads");
     let src = image::open(&png).expect("the fixture picture").to_rgb8();
     let rgb = image::imageops::resize(&src, 4000, 3000, image::imageops::FilterType::Triangle);
     let alpha = net.alpha(&rgb).expect("the remover runs");

@@ -242,10 +242,24 @@ fn validate_family_facts(recipe: &Recipe) -> Result<(), HubError> {
 
 /// A component's `serve_as`: only on a background remover, never blank, and
 /// never one of the recipe's own names, which would make two models answer to
-/// one name on the wire.
+/// one name on the wire. Its `matte_kind` likewise: only on a background
+/// remover, never blank (the server knows which kinds exist, and refuses an
+/// unknown one at boot).
 fn validate_served_names(recipe: &Recipe) -> Result<(), HubError> {
     for variant in &recipe.variants {
         for (role, comp) in &variant.components {
+            if let Some(kind) = comp.matte_kind.as_deref() {
+                if *role != Role::ImageMatte {
+                    return Err(component_error(
+                        variant,
+                        *role,
+                        "carries matte_kind, which only an image_matte component may",
+                    ));
+                }
+                if kind.trim().is_empty() {
+                    return Err(component_error(variant, *role, "has a blank matte_kind"));
+                }
+            }
             let Some(name) = comp.serve_as.as_deref() else {
                 continue;
             };
@@ -398,11 +412,38 @@ fn validate_role_shapes(
     Ok(())
 }
 
+/// A variant serves a model: a language model, or one of the models that
+/// need none. A background remover alone is a model of its own: it answers
+/// to the recipe's name on the image route.
+fn validate_something_to_serve<T>(
+    variant: &Variant,
+    roles: &BTreeMap<Role, T>,
+) -> Result<(), HubError> {
+    let serves = [
+        Role::Base,
+        Role::Asr,
+        Role::Image,
+        Role::Splat,
+        Role::ImageMatte,
+    ]
+    .iter()
+    .any(|role| roles.contains_key(role));
+    if !serves {
+        return Err(HubError::Validation {
+            reason: format!(
+                "variant '{}' must contain a 'base' component unless it has 'asr', 'image', \
+                 'splat' or 'image_matte'",
+                variant.key.as_str()
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn validate_role_dependencies(variant: &Variant) -> Result<(), HubError> {
     // Roles a bound file supplies count exactly as a component's would: the
     // server cannot tell the two apart, so neither can these rules.
     let roles = variant.role_paths()?;
-    let has_base = roles.contains_key(&Role::Base);
     let has_asr = roles.contains_key(&Role::Asr);
     let has_draft = roles.contains_key(&Role::Draft);
     let has_draft_vocab = roles.contains_key(&Role::DraftVocab);
@@ -413,14 +454,7 @@ fn validate_role_dependencies(variant: &Variant) -> Result<(), HubError> {
 
     validate_role_shapes(variant, &roles)?;
 
-    if !has_base && !has_asr && !has_image && !has_splat {
-        return Err(HubError::Validation {
-            reason: format!(
-                "variant '{}' must contain a 'base' component unless it has 'asr', 'image' or 'splat'",
-                variant.key.as_str()
-            ),
-        });
-    }
+    validate_something_to_serve(variant, &roles)?;
 
     // The splat model cannot condition on a picture without both encoders,
     // and the encoders are parts of no other model.
@@ -492,12 +526,7 @@ fn validate_role_dependencies(variant: &Variant) -> Result<(), HubError> {
         });
     }
 
-    for role in [
-        Role::ImageTextEncoder,
-        Role::ImageVae,
-        Role::ImageTokenizer,
-        Role::ImageMatte,
-    ] {
+    for role in [Role::ImageTextEncoder, Role::ImageVae, Role::ImageTokenizer] {
         if roles.contains_key(&role) && !has_image {
             return Err(HubError::Validation {
                 reason: format!(

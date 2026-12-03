@@ -229,6 +229,28 @@ pub struct CutoutDesc {
     pub model_id: String,
 }
 
+/// What a service that serves the background remover alone is started
+/// with: no image model is loaded, so every request is a cut-out.
+#[derive(Debug)]
+pub struct RemoverServiceDesc {
+    /// The remover and the name it answers to.
+    pub cutout: CutoutDesc,
+    /// The most cut-outs that may wait in the queue beyond the running one;
+    /// the next is refused.
+    pub max_queue: usize,
+    /// Where per-job profile reports go; `None` unless `--profile-dir`.
+    pub profile: Option<crate::profile::ProfileSink>,
+}
+
+/// What the worker thread runs: a generator, a remover served by name, or
+/// both.
+#[derive(Debug)]
+struct WorkerDesc {
+    generator: Option<Arc<dyn ImageGenerator>>,
+    profile: Option<crate::profile::ProfileSink>,
+    cutout: Option<CutoutDesc>,
+}
+
 /// What the worker thread is started with.
 #[derive(Debug)]
 pub struct ImageServiceDesc {
@@ -250,12 +272,14 @@ pub struct ImageServiceDesc {
 #[derive(Debug, Clone)]
 pub struct ImageService {
     tx: mpsc::Sender<Queued>,
-    model_id: String,
+    /// The generator's wire name; `None` when the remover is served alone.
+    model_id: Option<String>,
     limits: ImageLimits,
     defaults: ImageDefaults,
     /// The generator, kept for the questions that need no queue slot: how
-    /// many references it takes and what size they imply.
-    generator: Arc<dyn ImageGenerator>,
+    /// many references it takes and what size they imply. `None` when the
+    /// remover is served alone.
+    generator: Option<Arc<dyn ImageGenerator>>,
     /// The most references one job may carry: the model's limit, or the
     /// operator's lower one.
     max_references: usize,
@@ -283,18 +307,66 @@ impl ImageService {
         let limits = desc.generator.limits();
         let service = Self {
             tx,
-            model_id: desc.model_id.clone(),
+            model_id: Some(desc.model_id.clone()),
             limits,
             defaults: ImageDefaults::of(&limits),
             max_references: desc.generator.max_references(),
-            generator: Arc::clone(&desc.generator),
+            generator: Some(Arc::clone(&desc.generator)),
             max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
             cutout_id: desc.cutout.as_ref().map(|cutout| cutout.model_id.clone()),
         };
+        Self::spawn(
+            WorkerDesc {
+                generator: Some(desc.generator),
+                profile: desc.profile,
+                cutout: desc.cutout,
+            },
+            rx,
+        )?;
+        Ok(service)
+    }
+
+    /// Starts the worker thread for the background remover alone: every
+    /// request is answered by the remover, whatever model it names, as a
+    /// generator answers every name when it is loaded alone.
+    ///
+    /// # Errors
+    ///
+    /// The operating system's refusal to start a thread.
+    pub fn start_remover(desc: RemoverServiceDesc) -> std::io::Result<Self> {
+        let (tx, rx) = mpsc::channel(desc.max_queue.max(1));
+        let service = Self {
+            tx,
+            model_id: None,
+            limits: UNLOADED_LIMITS,
+            defaults: ImageDefaults::of(&UNLOADED_LIMITS),
+            max_references: 0,
+            generator: None,
+            max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
+            cutout_id: Some(desc.cutout.model_id.clone()),
+        };
+        Self::spawn(
+            WorkerDesc {
+                generator: None,
+                profile: desc.profile,
+                cutout: Some(desc.cutout),
+            },
+            rx,
+        )?;
+        Ok(service)
+    }
+
+    fn spawn(desc: WorkerDesc, rx: mpsc::Receiver<Queued>) -> std::io::Result<()> {
         std::thread::Builder::new()
             .name("shiso-image".to_owned())
-            .spawn(move || worker::run_worker(&desc, rx))?;
-        Ok(service)
+            .spawn(move || worker::run_worker(&desc, rx))
+            .map(drop)
+    }
+
+    /// The generator, or the 503 that says none is loaded (the remover is
+    /// served alone).
+    fn generator(&self) -> Result<&Arc<dyn ImageGenerator>, AppError> {
+        self.generator.as_ref().ok_or(AppError::NoImageModel)
     }
 
     /// The same service with the operator's default size and step count
@@ -336,7 +408,10 @@ impl ImageService {
             return Ok(self);
         };
         let requested = cap.get();
-        let model = self.generator.max_references();
+        let model = self
+            .generator
+            .as_ref()
+            .map_or(0, |generator| generator.max_references());
         if model == 0 {
             return Err(ReferenceCapError::NoReferences { requested });
         }
@@ -369,7 +444,7 @@ impl ImageService {
         &self,
         references: &[InputReferenceImage],
     ) -> Result<(u32, u32), AppError> {
-        self.generator
+        self.generator()?
             .default_size_for_references(references)
             .map_err(refuse)
     }
@@ -386,10 +461,18 @@ impl ImageService {
         &self.defaults
     }
 
-    /// The name the generator answers to on the wire.
+    /// The name the generator answers to on the wire; `None` when the
+    /// background remover is served alone.
     #[must_use]
-    pub fn model_id(&self) -> &str {
-        &self.model_id
+    pub fn model_id(&self) -> Option<&str> {
+        self.model_id.as_deref()
+    }
+
+    /// Whether an image model is loaded: `false` when the background remover
+    /// is served alone, and every request is a cut-out.
+    #[must_use]
+    pub const fn generates(&self) -> bool {
+        self.generator.is_some()
     }
 
     /// The name the background remover answers to on the wire, when it is
@@ -433,7 +516,9 @@ impl ImageService {
     /// can be answered for any picture.
     #[must_use]
     pub fn has_matte(&self) -> bool {
-        self.generator.removes_backgrounds()
+        self.generator
+            .as_ref()
+            .is_some_and(|generator| generator.removes_backgrounds())
     }
 
     /// Queues a generation and waits for the image.
@@ -498,6 +583,7 @@ impl ImageService {
     ) -> Result<ImageAnswer, AppError> {
         // Checked before the queue: a job the generator would refuse must not
         // cost a waiting slot.
+        self.generator()?;
         job.validate(&self.limits).map_err(refuse)?;
         self.enqueue(Work::Generate { job, progress })
     }

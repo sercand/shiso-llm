@@ -707,8 +707,9 @@ pub struct ServeOptions {
     /// The background remover's weights: a `.safetensors` file, or a
     /// directory holding `model.safetensors` or `birefnet.safetensors`.
     /// Loaded beside `--image-model` so `background: transparent` can cut out
-    /// any picture; without it such a request is refused. Given with a
-    /// recipe, it replaces the recipe's.
+    /// any picture; without it such a request is refused. Without
+    /// `--image-model` the remover is served on its own, under
+    /// `--image-matte-id`. Given with a recipe, it replaces the recipe's.
     #[cfg_attr(feature = "clap", arg(long, env = "SHISO_IMAGE_MATTE"))]
     pub image_matte: Option<PathBuf>,
     /// The model name the background remover answers to on the image route:
@@ -718,6 +719,13 @@ pub struct ServeOptions {
     /// recipe's `serve_as`.
     #[cfg_attr(feature = "clap", arg(long, env = "SHISO_IMAGE_MATTE_ID"))]
     pub image_matte_id: Option<String>,
+    /// Which background remover checkpoint `--image-matte` holds:
+    /// `birefnet-dynamic` (the default; reads a picture at its own shape) or
+    /// `rmbg-2.0` (reads every picture at 1024 x 1024). The two share their
+    /// tensor names, so the files cannot say. Given with a recipe, it
+    /// replaces the recipe's `matte_kind`.
+    #[cfg_attr(feature = "clap", arg(long, env = "SHISO_IMAGE_MATTE_KIND"))]
+    pub image_matte_kind: Option<String>,
     /// Image requests that may wait in the queue beyond the one generating;
     /// the next is refused with a 503 a retry can fix.
     #[cfg_attr(
@@ -928,9 +936,12 @@ pub enum ConfigError {
         /// The path as it was given.
         path: String,
     },
-    /// Neither a language model, a recognizer, an image model nor a splat
-    /// model was named.
-    #[error("nothing to serve: give --model, --asr-model, --image-model, or --splat-model")]
+    /// Neither a language model, a recognizer, an image model, a splat
+    /// model nor a background remover was named.
+    #[error(
+        "nothing to serve: give --model, --asr-model, --image-model, --splat-model, or \
+         --image-matte"
+    )]
     NothingToServe,
     /// The splat model was named without a part it cannot run without.
     #[error("--splat-model needs --{flag}: {what}")]
@@ -949,6 +960,18 @@ pub enum ConfigError {
     /// A name for the background remover with no remover to serve under it.
     #[error("--image-matte-id needs --image-matte (or a recipe that ships a background remover)")]
     MatteIdWithoutMatte,
+    /// A remover kind with no remover to read as it.
+    #[error("--image-matte-kind needs --image-matte (or a recipe that ships a background remover)")]
+    MatteKindWithoutMatte,
+    /// A remover kind this build does not know.
+    #[error("--image-matte-kind: {0}")]
+    UnknownMatteKind(#[from] shiso_models::matte_registry::UnknownMatteKind),
+    /// A remover served without an image model, with no name to serve it by.
+    #[error(
+        "--image-matte without --image-model serves the remover on its own and needs \
+         --image-matte-id to name it"
+    )]
+    StandaloneMatteNeedsId,
     /// A diarizer was named with no recognizer to attribute speech from.
     #[error("--diarization-model needs --asr-model: a diarizer labels a transcript")]
     DiarizerWithoutRecognizer,
@@ -1173,6 +1196,7 @@ impl Default for ServeOptions {
             image_tokenizer: None,
             image_matte: None,
             image_matte_id: None,
+            image_matte_kind: None,
             image_max_queue: 16,
             splat_model: None,
             splat_model_id: None,
@@ -1345,12 +1369,39 @@ impl ServeOptions {
         self.validate_profile()
     }
 
-    /// A name for the background remover needs a remover to serve under it.
+    /// A name or a kind for the background remover needs a remover; a kind
+    /// must be one this build reads; a remover with no image model beside it
+    /// is served on its own, so it needs a name.
     fn validate_matte(&self) -> Result<(), ConfigError> {
-        if self.image_matte_id.is_some() && self.image_matte.is_none() {
-            return Err(ConfigError::MatteIdWithoutMatte);
+        if self.image_matte.is_none() {
+            if self.image_matte_id.is_some() {
+                return Err(ConfigError::MatteIdWithoutMatte);
+            }
+            if self.image_matte_kind.is_some() {
+                return Err(ConfigError::MatteKindWithoutMatte);
+            }
+            return Ok(());
+        }
+        self.matte_kind()?;
+        if self.image_model.is_none() && self.image_matte_id.is_none() {
+            return Err(ConfigError::StandaloneMatteNeedsId);
         }
         Ok(())
+    }
+
+    /// The kind `--image-matte` is read as: `--image-matte-kind`, else the
+    /// default kind.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError::UnknownMatteKind`] for a kind this build does not know.
+    pub fn matte_kind(&self) -> Result<shiso_models::matte_registry::MatteKind, ConfigError> {
+        Ok(self
+            .image_matte_kind
+            .as_deref()
+            .map(str::parse)
+            .transpose()?
+            .unwrap_or_default())
     }
 
     /// `--spec-confidence` is a probability, and it stops a chain that only
@@ -1667,8 +1718,9 @@ impl ServeOptions {
             &self.asr_model,
             &self.image_model,
             &self.splat_model,
+            &self.image_matte,
         ) {
-            (None, None, None, None) => Err(ConfigError::NothingToServe),
+            (None, None, None, None, None) => Err(ConfigError::NothingToServe),
             _ => Ok(()),
         }
     }
@@ -2015,6 +2067,59 @@ mod tests {
             ..options
         };
         served.validate().expect("a named remover");
+    }
+
+    #[test]
+    fn a_matte_kind_must_be_known_and_have_a_matte() {
+        let options = ServeOptions {
+            image_model: Some(PathBuf::from("/models/image")),
+            image_matte_kind: Some("rmbg-2.0".to_owned()),
+            ..ServeOptions::default()
+        };
+        assert!(matches!(
+            options.validate(),
+            Err(ConfigError::MatteKindWithoutMatte)
+        ));
+        let given = ServeOptions {
+            image_matte: Some(PathBuf::from("/models/matte")),
+            ..options
+        };
+        given.validate().expect("a known kind");
+        assert_eq!(
+            given.matte_kind().expect("parses"),
+            shiso_models::matte_registry::MatteKind::Rmbg2
+        );
+        let unknown = ServeOptions {
+            image_matte_kind: Some("rmbg".to_owned()),
+            ..given
+        };
+        let err = unknown.validate().expect_err("an unknown kind");
+        assert!(err.to_string().contains("'rmbg'"), "{err}");
+        let default = ServeOptions {
+            image_matte_kind: None,
+            ..unknown
+        };
+        assert_eq!(
+            default.matte_kind().expect("the default"),
+            shiso_models::matte_registry::MatteKind::BiRefNetDynamic
+        );
+    }
+
+    #[test]
+    fn a_remover_alone_is_something_to_serve_under_a_name() {
+        let options = ServeOptions {
+            image_matte: Some(PathBuf::from("/models/matte")),
+            ..ServeOptions::default()
+        };
+        assert!(matches!(
+            options.validate(),
+            Err(ConfigError::StandaloneMatteNeedsId)
+        ));
+        let named = ServeOptions {
+            image_matte_id: Some("rmbg-2.0".to_owned()),
+            ..options
+        };
+        named.validate().expect("a remover served on its own");
     }
 
     fn splat_options() -> ServeOptions {

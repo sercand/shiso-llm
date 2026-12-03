@@ -448,25 +448,29 @@ pub fn model_listing(state: &AppState) -> ModelListResponse {
     // The generator answers to its own id the same way, for the same reason:
     // a client discovers what to name in `model` by reading this list.
     if let Some(image) = &state.image {
-        data.push(ModelInfo {
-            id: image.model_id().to_owned(),
-            object: "model",
-            created,
-            owned_by: "shiso",
-            name: image.model_id().to_owned(),
-            context_length: 0,
-            top_provider: TopProvider {
+        // A service serving the background remover alone has no generator
+        // to list; the remover is listed below.
+        if let Some(model_id) = image.model_id() {
+            data.push(ModelInfo {
+                id: model_id.to_owned(),
+                object: "model",
+                created,
+                owned_by: "shiso",
+                name: model_id.to_owned(),
                 context_length: 0,
-                max_completion_tokens: 0,
-                is_moderated: false,
-            },
-            supported_parameters: Vec::new(),
-            image: Some(ImageListing {
-                steps: image.defaults().steps,
-                width: image.defaults().width,
-                height: image.defaults().height,
-            }),
-        });
+                top_provider: TopProvider {
+                    context_length: 0,
+                    max_completion_tokens: 0,
+                    is_moderated: false,
+                },
+                supported_parameters: Vec::new(),
+                image: Some(ImageListing {
+                    steps: image.defaults().steps,
+                    width: image.defaults().width,
+                    height: image.defaults().height,
+                }),
+            });
+        }
         // The background remover, when served by a name of its own, is a
         // model a client names in `model` too. It has no steps or default
         // size: it answers at the size of the picture it is sent.

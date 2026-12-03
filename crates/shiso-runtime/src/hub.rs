@@ -1149,9 +1149,17 @@ fn fill_options_from_variant(
             // generation config does: it changes no weight the image model
             // reads, only how its pictures are cut out afterwards, so a recipe
             // without one can be given one.
+            // The recipe's kind describes the recipe's file, so it comes
+            // with that file and not over an operator's own.
             Role::ImageMatte => {
                 if options.image_matte.is_none() {
                     options.image_matte = Some(target);
+                    if options.image_matte_kind.is_none() {
+                        options.image_matte_kind = variant
+                            .components
+                            .get(&Role::ImageMatte)
+                            .and_then(|matte| matte.matte_kind.clone());
+                    }
                 }
             }
             Role::Splat => options.splat_model = Some(target),
@@ -1172,12 +1180,18 @@ fn fill_options_from_variant(
         options.image_model_id = Some(recipe_name.to_string());
     }
     // The remover's wire name rides on its component; an operator's own
-    // `--image-matte-id` wins, as their `--image-matte` does.
-    if options.image_matte_id.is_none() {
-        options.image_matte_id = variant
-            .components
-            .get(&Role::ImageMatte)
-            .and_then(|matte| matte.serve_as.clone());
+    // `--image-matte-id` wins, as their `--image-matte` does. A remover with
+    // no image model beside it is the recipe's model, so it answers to the
+    // recipe's name, as an image model does.
+    if options.image_matte_id.is_none()
+        && let Some(matte) = variant.components.get(&Role::ImageMatte)
+    {
+        options.image_matte_id = matte.serve_as.clone().or_else(|| {
+            options
+                .image_model
+                .is_none()
+                .then(|| recipe_name.to_string())
+        });
     }
     if options.splat_model.is_some() && options.splat_model_id.is_none() {
         options.splat_model_id = Some(recipe_name.to_string());
