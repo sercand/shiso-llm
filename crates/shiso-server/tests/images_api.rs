@@ -1416,3 +1416,44 @@ async fn models_lists_the_image_model_and_the_cutout() {
     assert!(ids.contains(&"mock-flux".to_owned()), "{ids:?}");
     assert!(ids.contains(&"birefnet-dynamic".to_owned()), "{ids:?}");
 }
+
+/// A server whose image service is the background remover alone, as a
+/// remover-only recipe boots it.
+fn state_with_remover_alone() -> Arc<AppState> {
+    let service = ImageService::start_remover(shiso_server::image::RemoverServiceDesc {
+        cutout: shiso_server::image::CutoutDesc {
+            remover: Arc::new(LeftHalf),
+            model_id: "rmbg-2.0".to_owned(),
+        },
+        max_queue: 8,
+        profile: None,
+    })
+    .expect("starts image service");
+    Arc::new(AppState::without_language_model().with_image(service))
+}
+
+#[tokio::test]
+async fn a_remover_alone_answers_its_name_and_is_the_only_model_listed() {
+    let state = state_with_remover_alone();
+    assert_eq!(
+        model_ids(Arc::clone(&state)).await,
+        vec!["rmbg-2.0".to_owned()]
+    );
+    let (status, body) = post_json(
+        state,
+        "/v1/images",
+        json!({
+            "model": "rmbg-2.0",
+            "input_references": [reference(&data_url_jpeg(48, 24))],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["background"], "transparent");
+    assert_eq!(body["size"], "48x24");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(body["data"][0]["b64_json"].as_str().expect("b64"))
+        .expect("base64");
+    let png = image::load_from_memory(&bytes).expect("a png").to_rgba8();
+    assert_eq!(png.get_pixel(40, 10)[3], 0);
+}

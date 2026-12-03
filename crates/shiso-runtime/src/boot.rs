@@ -133,10 +133,11 @@ pub fn boot_audio(args: &ServeOptions) -> Result<Option<audio::AudioService>, Bo
 ///
 /// A checkpoint that will not load, an asset the locator could not find, or
 /// a device that will not open.
-// `Ok(None)` is a server without image generation: no `--image-model` was given.
+// `Ok(None)` is a server without an image service: neither `--image-model`
+// nor `--image-matte` was given.
 pub fn boot_image(args: &ServeOptions) -> Result<Option<image::ImageService>, BootError> {
     let Some(path) = args.image_model.as_deref() else {
-        return Ok(None);
+        return boot_remover(args);
     };
     let OpenedDevice { backend, kind } = open_device(args, Purpose::Image)?;
     let started = std::time::Instant::now();
@@ -172,8 +173,12 @@ pub fn boot_image(args: &ServeOptions) -> Result<Option<image::ImageService>, Bo
         .map(|matte| {
             on_device(
                 kind,
-                shiso_models::matte_registry::open_background_remover(matte, &backend)
-                    .with_context(|| format!("loading background remover at {}", matte.display())),
+                shiso_models::matte_registry::open_background_remover(
+                    matte,
+                    args.matte_kind().context("--image-matte-kind")?,
+                    &backend,
+                )
+                .with_context(|| format!("loading background remover at {}", matte.display())),
             )
         })
         .transpose()?;
@@ -239,6 +244,61 @@ pub fn boot_image(args: &ServeOptions) -> Result<Option<image::ImageService>, Bo
         .with_max_upload_bytes(args.image_max_upload_bytes())
         .with_max_references(args.image_max_references)
         .context("--image-max-references")?;
+    Ok(Some(service))
+}
+
+/// Opens the background remover alone and starts the image worker for it,
+/// when `--image-matte` was given without `--image-model`: every image
+/// request is then a cut-out, answered under `--image-matte-id` (the recipe's
+/// name when a recipe ships the remover alone).
+///
+/// On a backend instance of its own, for the reason the image model has one.
+///
+/// # Errors
+///
+/// A remover that will not load, an unknown `--image-matte-kind`, a missing
+/// name, or a device that will not open.
+// `Ok(None)` is a server without an image service: no `--image-matte` either.
+fn boot_remover(args: &ServeOptions) -> Result<Option<image::ImageService>, BootError> {
+    let Some(matte) = args.image_matte.as_deref() else {
+        return Ok(None);
+    };
+    let Some(model_id) = args.image_matte_id.clone() else {
+        return Err(refuse!(
+            "--image-matte without --image-model serves the remover on its own and needs \
+             --image-matte-id to name it"
+        ));
+    };
+    let kind = args.matte_kind().context("--image-matte-kind")?;
+    let OpenedDevice {
+        backend,
+        kind: device,
+    } = open_device(args, Purpose::Image)?;
+    let started = std::time::Instant::now();
+    let remover = on_device(
+        device,
+        shiso_models::matte_registry::open_background_remover(matte, kind, &backend)
+            .with_context(|| format!("loading background remover at {}", matte.display())),
+    )?;
+    backend.finish_imports();
+    tracing::info!(
+        path = %matte.display(),
+        id = %model_id,
+        kind = %kind,
+        seconds = started.elapsed().as_secs_f64(),
+        "the background remover is resident and served on its own"
+    );
+    let service = image::ImageService::start_remover(image::RemoverServiceDesc {
+        cutout: image::CutoutDesc { remover, model_id },
+        max_queue: args.image_max_queue,
+        profile: args
+            .profile_dir
+            .as_deref()
+            .map(|dir| profile::ProfileSink::new(dir, Arc::clone(&backend)))
+            .transpose()?,
+    })
+    .context("starting image service worker")?
+    .with_max_upload_bytes(args.image_max_upload_bytes());
     Ok(Some(service))
 }
 

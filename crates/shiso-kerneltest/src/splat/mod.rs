@@ -685,7 +685,8 @@ pub fn deform_im2col_samples_bilinearly_with_the_mask(gpu: &Gpu) {
 
 /// The remover's own window: 12 wide (144 tokens, more than one
 /// threadgroup's 64 threads, so each thread takes several queries), shifted
-/// by 6, on a grid that is not a multiple of it, with a 23x23 bias table.
+/// by 6, on a grid that is not a multiple of it, with a 23x23 bias table;
+/// at a narrow head and at the backbone's 32-wide one.
 ///
 /// # Panics
 ///
@@ -716,6 +717,26 @@ pub fn window_attention_at_the_production_window(gpu: &Gpu) {
         1e-2,
         "window attention, 12-wide, unshifted, padded",
     );
+    // The backbone's own head width (32), which a backend may serve on a
+    // path of its own: shifted and not, padded on both axes.
+    for (shift, seed) in [(6usize, 97u32), (0, 101)] {
+        let shape = Window {
+            h: 15,
+            w: 26,
+            side: 12,
+            shift,
+            heads: 3,
+            head_dim: 32,
+        };
+        let (got, want) = window_case(gpu, shape, seed);
+        close(
+            &got,
+            &want,
+            1e-4,
+            1e-2,
+            "window attention, 12-wide, 32-wide heads",
+        );
+    }
 }
 
 /// `softmax(scale * q k^T) v` per head in `f64`, max-subtracted, for the

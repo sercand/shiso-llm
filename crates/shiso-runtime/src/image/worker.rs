@@ -13,11 +13,11 @@ use std::time::Instant;
 use shiso_vision::generator::ImageStepEvent;
 use tokio::sync::mpsc;
 
-use super::{GeneratorPanicked, ImageServiceDesc, NoCutout, Queued, Work, refuse};
+use super::{GeneratorPanicked, NoCutout, Queued, Work, WorkerDesc, refuse};
 use crate::error::AppError;
 
 /// The thread body: runs until every service handle is gone.
-pub(super) fn run_worker(desc: &ImageServiceDesc, mut rx: mpsc::Receiver<Queued>) {
+pub(super) fn run_worker(desc: &WorkerDesc, mut rx: mpsc::Receiver<Queued>) {
     let mut served: u64 = 0;
     while let Some(request) = rx.blocking_recv() {
         let Queued { work, reply } = request;
@@ -27,9 +27,15 @@ pub(super) fn run_worker(desc: &ImageServiceDesc, mut rx: mpsc::Receiver<Queued>
             continue;
         }
         let began = Instant::now();
-        let (job, progress) = match work {
-            Work::Generate { job, progress } => (job, progress),
-            Work::Cutout { picture } => {
+        let (job, progress, generator) = match (work, desc.generator.as_ref()) {
+            (Work::Generate { job, progress }, Some(generator)) => (job, progress, generator),
+            // `admit` refuses a generation where no generator is loaded, so
+            // none reaches here; were one to, it is still answered.
+            (Work::Generate { .. }, None) => {
+                let _gone = reply.send(Err(AppError::NoImageModel));
+                continue;
+            }
+            (Work::Cutout { picture }, _) => {
                 served += 1;
                 let outcome = run_cutout(desc, &picture, served);
                 tracing::info!(
@@ -62,9 +68,7 @@ pub(super) fn run_worker(desc: &ImageServiceDesc, mut rx: mpsc::Receiver<Queued>
             .profile
             .as_ref()
             .and_then(|sink| sink.begin(format!("{served:06}")));
-        let outcome = catch_unwind(AssertUnwindSafe(|| {
-            desc.generator.generate(&job, progress_cb)
-        }));
+        let outcome = catch_unwind(AssertUnwindSafe(|| generator.generate(&job, progress_cb)));
         let outcome = settle(outcome);
         if let Some(region) = region
             && let Some(sink) = desc.profile.as_ref()
@@ -86,7 +90,7 @@ pub(super) fn run_worker(desc: &ImageServiceDesc, mut rx: mpsc::Receiver<Queued>
 /// One cut-out on this thread, under the same panic guard and profile region
 /// a generation gets.
 fn run_cutout(
-    desc: &ImageServiceDesc,
+    desc: &WorkerDesc,
     picture: &[u8],
     served: u64,
 ) -> Result<shiso_vision::generator::GeneratedImage, AppError> {

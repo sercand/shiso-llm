@@ -295,6 +295,7 @@ fn open_matte(path: &Path, ops: &Arc<Ops>) -> Result<Box<dyn BackgroundRemover>,
         path,
         Arc::clone(ops),
         super::birefnet::InputSize::Fixed(super::birefnet::FIXED_SIDE),
+        super::birefnet::PatchOrder::ChannelMajor,
     )?))
 }
 

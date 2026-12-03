@@ -206,11 +206,11 @@ fn note_ignored(state: &AppState, parsed: &ImageGenerationRequest) {
         );
     }
     if let Some(model) = parsed.model.as_deref()
-        && let Some(service) = state.image.as_ref()
+        && let Some(served) = state.image.as_ref().and_then(|service| service.model_id())
     {
         tracing::debug!(
             model,
-            served = service.model_id(),
+            served,
             "the named model is answered by whichever generator is loaded"
         );
     }

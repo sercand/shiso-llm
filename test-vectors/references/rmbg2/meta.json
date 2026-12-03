@@ -1,0 +1,12 @@
+{
+  "width": 1500,
+  "height": 1000,
+  "work_width": 1024,
+  "work_height": 1024,
+  "input": "test-vectors/references/birefnet_dynamic/input.png",
+  "repo": "briaai/RMBG-2.0",
+  "revision": "6a88d6a65119856a743be87ec1e6bee6f08e1f93",
+  "torch": "2.15.0",
+  "transformers": "5.24.1",
+  "alpha": "uint8, row-major, (pred.clamp(0, 1) * 255) truncated"
+}

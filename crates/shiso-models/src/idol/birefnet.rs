@@ -36,7 +36,9 @@ use super::nn::{Affine, bytes, host_lin, layer_norm, linear};
 use super::resample::{ResizeDesc, resize_bilinear_aligned};
 use super::splat_ops::{DeformCall, ResizeCall, SplatOps, WindowAttnCall};
 use crate::diffusion::lin::Lin;
-use crate::diffusion::ops::{Conv2dCall, GemmCall, LinWeight, Ops, Scratch, SliceExt, WeightKind};
+use crate::diffusion::ops::{
+    Conv2dCall, G64_K, GemmCall, LinWeight, Ops, Scratch, SliceExt, WeightKind,
+};
 use crate::diffusion::weights::StStore;
 use shiso_vision::matte::BackgroundRemover;
 
@@ -94,16 +96,32 @@ impl Shape {
 /// Reads `{name}.weight`/`.bias` and, when `bn` names one, folds that
 /// `BatchNorm` in: `w' = w g / s`, `b' = (b - mean) g / s + beta` with
 /// `s = sqrt(var + eps)`. `scale` multiplies the folded weight.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "conv kernel dims are small element counts"
-)]
 fn load_conv(
     store: &StStore,
     ops: &Ops,
     name: &str,
     bn: Option<&str>,
+    geometry: (usize, usize, f32),
+) -> Result<Conv, ImageGenError> {
+    load_conv_reordered(store, ops, name, bn, geometry, None)
+}
+
+/// [`load_conv`], and for a convolution that reads the picture cut into
+/// patches (see [`BiRefNet::patches`]; `patches` names the order the
+/// checkpoint was trained on) its input columns put in the port's
+/// channel-major patch order and widened for the GEMM path
+/// ([`widen_for_gemm`]), which only a patch input's zero planes allow.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "conv kernel dims are small element counts"
+)]
+fn load_conv_reordered(
+    store: &StStore,
+    ops: &Ops,
+    name: &str,
+    bn: Option<&str>,
     (stride, pad, scale): (usize, usize, f32),
+    patches: Option<PatchOrder>,
 ) -> Result<Conv, ImageGenError> {
     let wname = format!("{name}.weight");
     let shape = store.require(&wname)?.shape.clone();
@@ -149,6 +167,15 @@ fn load_conv(
             *v *= scale;
         }
     }
+    if patches == Some(PatchOrder::GridMajor) {
+        w = grid_major_to_channel_major(&w, out_c, in_c, k * k)
+            .map_err(|e| ImageGenError::Checkpoint(format!("{wname}: {e}")))?;
+    }
+    let (w, in_c) = if patches.is_some() {
+        widen_for_gemm(w, out_c, in_c, k * k)
+    } else {
+        (w, in_c)
+    };
     Ok(Conv {
         w: ops.upload_f32("birefnet conv", &w)?,
         bias: ops.upload_f32("birefnet conv", &b)?,
@@ -321,6 +348,83 @@ impl InputSize {
     }
 }
 
+/// How a checkpoint's decoder stacks the picture's patches on channels
+/// (see [`BiRefNet::patches`]). Both cut the same `g x g` grid of patches;
+/// they differ only in which index varies fastest, which the decoder's
+/// input convolutions were trained against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PatchOrder {
+    /// Channel `(c * g + gi) * g + gj`: colour slowest, grid column fastest.
+    /// The order the port cuts, so its weights load as they are.
+    ChannelMajor,
+    /// Channel `(gj * g + gi) * 3 + c`: grid column slowest, colour fastest
+    /// (the patches of each grid column in turn, each patch's three colours
+    /// together). Loaded by reordering the decoder's input convolutions'
+    /// columns into [`PatchOrder::ChannelMajor`], so the forward pass is the
+    /// same for both and the reorder costs nothing per picture.
+    GridMajor,
+}
+
+/// A conv kernel `(out_c, in_c, taps)` whose input channels are the
+/// [`PatchOrder::GridMajor`] stacking, with its columns moved to the
+/// [`PatchOrder::ChannelMajor`] one.
+///
+/// The grid is square (`in_c = 3 g^2`): every level's field is the working
+/// size divided by the same power of two on both axes.
+fn grid_major_to_channel_major(
+    w: &[f32],
+    out_c: usize,
+    in_c: usize,
+    taps: usize,
+) -> Result<Vec<f32>, String> {
+    let cells = in_c / 3;
+    let g = cells.isqrt();
+    if 3 * g * g != in_c || w.len() != out_c * in_c * taps {
+        return Err(format!(
+            "{in_c} input channels are not three colours of a square patch grid"
+        ));
+    }
+    let mut out = vec![0.0f32; w.len()];
+    for o in 0..out_c {
+        let row = o * in_c * taps;
+        for c in 0..3 {
+            for gi in 0..g {
+                for gj in 0..g {
+                    let to = row + ((c * g + gi) * g + gj) * taps;
+                    let from = row + ((gj * g + gi) * 3 + c) * taps;
+                    out[to..to + taps].copy_from_slice(&w[from..from + taps]);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A conv kernel `(out_c, in_c, taps)` with zero input channels appended
+/// until its reduction (`in_c * taps`) is a whole number of the implicit
+/// GEMM's steps ([`G64_K`]), so [`Ops::conv2d`] takes that path rather than
+/// the one-threadgroup-per-pixel kernel. The added channels read the zero
+/// planes [`BiRefNet::patches`] appends, so the answer is unchanged.
+///
+/// Only the read-out level's picture conv needs it (3 channels, 3 x 3: 27
+/// taps); measured on an M1 Max at 1024 x 1024, the per-pixel kernel took
+/// 269 ms for it.
+fn widen_for_gemm(w: Vec<f32>, out_c: usize, in_c: usize, taps: usize) -> (Vec<f32>, usize) {
+    let mut wide_c = in_c;
+    while !(wide_c * taps).is_multiple_of(G64_K) {
+        wide_c += 1;
+    }
+    if wide_c == in_c {
+        return (w, in_c);
+    }
+    let per_out = in_c * taps;
+    let mut wide = vec![0.0f32; out_c * wide_c * taps];
+    for (o, row) in w.chunks_exact(per_out).enumerate() {
+        wide[o * wide_c * taps..o * wide_c * taps + per_out].copy_from_slice(row);
+    }
+    (wide, wide_c)
+}
+
 fn load_deform(store: &StStore, ops: &Ops, base: &str, k: usize) -> Result<Deform, ImageGenError> {
     let pad = k / 2;
     let regular = load_conv(
@@ -476,6 +580,7 @@ impl BiRefNet {
         path: &Path,
         ops: Arc<Ops>,
         input: InputSize,
+        order: PatchOrder,
     ) -> Result<Self, ImageGenError> {
         let store = StStore::open_files(&[path.to_path_buf()])?;
         let o = &*ops;
@@ -506,14 +611,11 @@ impl BiRefNet {
             });
         }
         let simple = |name: &str| -> Result<SimpleConvs, ImageGenError> {
+            let conv1 = format!("decoder.{name}.conv1");
             Ok(SimpleConvs {
-                conv1: load_conv(
-                    &store,
-                    o,
-                    &format!("decoder.{name}.conv1"),
-                    None,
-                    (1, 1, 1.0),
-                )?,
+                // The first convolution reads the stacked patches; the
+                // second reads its answer, which has no patch order.
+                conv1: load_conv_reordered(&store, o, &conv1, None, (1, 1, 1.0), Some(order))?,
                 conv_out: load_conv(
                     &store,
                     o,
@@ -728,7 +830,7 @@ impl BiRefNet {
         // Level 4 (the coarsest) up to level 1: picture patches, the block,
         // the gate, then up a level plus the lateral of the level above.
         for level in (1..=4usize).rev() {
-            let (patches, pshape) = self.patches(host, work, ps)?;
+            let (patches, pshape) = self.patches(host, work, ps, self.ipt[level].conv1.in_c)?;
             let (conv_in, conv_in_s) = self.simple(&self.ipt[level], patches.view(), pshape)?;
             drop(patches);
             let (joined, js) = self.concat(&[(p.view(), ps), (conv_in.view(), conv_in_s)])?;
@@ -815,7 +917,7 @@ impl BiRefNet {
         };
         let up = self.resize(level.view(), level_s, side)?;
         drop(level);
-        let (patches, pshape) = self.patches(host, work, work)?;
+        let (patches, pshape) = self.patches(host, work, work, self.ipt[0].conv1.in_c)?;
         let (img, imgs) = self.simple(&self.ipt[0], patches.view(), pshape)?;
         drop(patches);
         let (picture, _) = self.conv(tail, img.view(), imgs)?;
@@ -832,17 +934,27 @@ impl BiRefNet {
 
     /// The picture (`host`, at the working size `work`) cut into patches the
     /// size of `target`'s grid, stacked on channels:
-    /// `(3 * hg * wg, target.h, target.w)` with `hg = work.h / target.h` and
-    /// `wg = work.w / target.w`.
+    /// `(channels, target.h, target.w)`, the first `3 * hg * wg` of them the
+    /// patches (`hg = work.h / target.h`, `wg = work.w / target.w`) and the
+    /// rest zero.
     fn patches(
         &self,
         host: &[f32],
         work: Shape,
         target: Shape,
+        channels: usize,
     ) -> Result<(Scratch<'_>, Shape), ImageGenError> {
         let (hg, wg) = (work.h / target.h, work.w / target.w);
         let (h, w) = (target.h, target.w);
-        let mut out = vec![0.0f32; 3 * hg * wg * h * w];
+        if channels < 3 * hg * wg {
+            return Err(ImageGenError::Backend(format!(
+                "{} patch planes do not fit {channels} channels",
+                3 * hg * wg
+            )));
+        }
+        // Planes past the patches stay zero: a conv widened for the GEMM
+        // path reads them (see `widen_for_gemm`).
+        let mut out = vec![0.0f32; channels * h * w];
         for c in 0..3 {
             for gi in 0..hg {
                 for gj in 0..wg {
@@ -857,11 +969,7 @@ impl BiRefNet {
         }
         Ok((
             self.ops().upload_scratch("birefnet patches", &out)?,
-            Shape {
-                c: 3 * hg * wg,
-                h,
-                w,
-            },
+            Shape { c: channels, h, w },
         ))
     }
 
@@ -1292,6 +1400,99 @@ pub(crate) fn native_working_size(w: usize, h: usize) -> (usize, usize) {
         (grid * NATIVE_MULTIPLE).clamp(NATIVE_MIN_SIDE, NATIVE_MAX_SIDE)
     };
     (side(w), side(h))
+}
+
+#[cfg(test)]
+mod patch_order_tests {
+    use super::grid_major_to_channel_major;
+
+    /// The grid-major stacking cut from a `(3, g * h, g * w)` picture, as the
+    /// checkpoint that trained on it cut it: each grid column's patches in
+    /// turn, each patch's colours together.
+    fn grid_major(picture: &[f32], g: usize, h: usize, w: usize) -> Vec<f32> {
+        let (ph, pw) = (g * h, g * w);
+        let mut out = Vec::with_capacity(picture.len());
+        for gj in 0..g {
+            for gi in 0..g {
+                for c in 0..3 {
+                    for y in 0..h {
+                        let at = (c * ph + gi * h + y) * pw + gj * w;
+                        out.extend_from_slice(&picture[at..at + w]);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The channel-major stacking [`super::BiRefNet::patches`] cuts.
+    fn channel_major(picture: &[f32], g: usize, h: usize, w: usize) -> Vec<f32> {
+        let (ph, pw) = (g * h, g * w);
+        let mut out = Vec::with_capacity(picture.len());
+        for c in 0..3 {
+            for gi in 0..g {
+                for gj in 0..g {
+                    for y in 0..h {
+                        let at = (c * ph + gi * h + y) * pw + gj * w;
+                        out.extend_from_slice(&picture[at..at + w]);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// A 1x1 conv over `(in_c, plane)` channels: `out[o][p]`.
+    fn conv1x1(w: &[f32], x: &[f32], out_c: usize, in_c: usize, plane: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; out_c * plane];
+        for o in 0..out_c {
+            for i in 0..in_c {
+                for p in 0..plane {
+                    out[o * plane + p] += w[o * in_c + i] * x[i * plane + p];
+                }
+            }
+        }
+        out
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "small integers, exact in f32")]
+    #[test]
+    fn a_reordered_kernel_reads_the_ports_patches_as_the_checkpoint_read_its_own() {
+        let (g, h, w, out_c) = (4usize, 2usize, 3usize, 5usize);
+        let in_c = 3 * g * g;
+        let picture: Vec<f32> = (0..3 * g * h * g * w)
+            .map(|i| ((i * 37 + 11) % 101) as f32 / 101.0)
+            .collect();
+        let kernel: Vec<f32> = (0..out_c * in_c)
+            .map(|i| ((i * 53 + 7) % 89) as f32 / 89.0 - 0.5)
+            .collect();
+        let want = conv1x1(&kernel, &grid_major(&picture, g, h, w), out_c, in_c, h * w);
+        let moved = grid_major_to_channel_major(&kernel, out_c, in_c, 1).expect("a square grid");
+        let got = conv1x1(
+            &moved,
+            &channel_major(&picture, g, h, w),
+            out_c,
+            in_c,
+            h * w,
+        );
+        let worst = got
+            .iter()
+            .zip(&want)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 1e-5, "worst {worst}");
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "small integers, exact in f32")]
+    #[test]
+    fn one_patch_is_left_as_it_is_and_a_ragged_grid_is_refused() {
+        let kernel: Vec<f32> = (0..2 * 3 * 9).map(|i| i as f32).collect();
+        assert_eq!(
+            grid_major_to_channel_major(&kernel, 2, 3, 9).expect("a 1x1 grid"),
+            kernel
+        );
+        assert!(grid_major_to_channel_major(&[0.0; 6 * 2], 1, 6, 2).is_err());
+    }
 }
 
 #[cfg(test)]
