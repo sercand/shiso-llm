@@ -38,6 +38,28 @@ extern "C" __global__ void q4e_ple_dequant_kernel(
     }
 }
 
+/* Decode the streamed Q8_0 rows into the flat per-token embedding. Same
+ * placement and signature as q4e_ple_dequant_kernel. */
+extern "C" __global__ void q4e_ple_dequant_q8_0_kernel(
+        float *out, const uint8_t *rows, uint32_t head_dim, uint32_t n_heads,
+        uint32_t row_bytes, uint32_t n_rows) {
+    const uint32_t r = blockIdx.x;
+    if (r >= n_rows) return;
+    const uint8_t *src = rows + (uint64_t)r * row_bytes;
+    const uint32_t t = r / n_heads;
+    const uint32_t h = r % n_heads;
+    float *dst = out + (uint64_t)t * n_heads * head_dim + (uint64_t)h * head_dim;
+
+    for (uint32_t b = threadIdx.x; b < head_dim / 32u; b += blockDim.x) {
+        const uint8_t *blk = src + (uint64_t)b * 34u;
+        const float d = __half2float(*(const __half *)blk);
+        const int8_t *q = (const int8_t *)(blk + 2);
+        for (uint32_t j = 0; j < 32u; j++) {
+            dst[b * 32u + j] = d * (float)q[j];
+        }
+    }
+}
+
 /* The EXL3 checkpoint's row codec, one 160-thread block per row: bit m of
  * weight i sits at ring position ((i - m/6) mod 160) * 6 + m%6 of a 6-bit
  * tail-biting trellis; the 16-bit state decodes through the mul1 codebook,

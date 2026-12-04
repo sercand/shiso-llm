@@ -47,6 +47,10 @@ pub enum Format {
     F32,
     /// 32 signed bytes and a half scale.
     Q8_0,
+    /// 4-bit `K`-quant, 256 weights.
+    Q4K,
+    /// 5-bit `K`-quant, 256 weights.
+    Q5K,
     /// 6-bit `K`-quant, 256 weights.
     Q6K,
     /// 3-bit grid i-quant, 256 weights.
@@ -62,9 +66,11 @@ pub enum Format {
 }
 
 /// Every format, in instantiation order.
-pub const FORMATS: [Format; 8] = [
+pub const FORMATS: [Format; 10] = [
     Format::F32,
     Format::Q8_0,
+    Format::Q4K,
+    Format::Q5K,
     Format::Q6K,
     Format::Iq3Xxs,
     Format::Iq4Nl,
@@ -85,6 +91,8 @@ impl Format {
         match self {
             Self::F32 => "f32",
             Self::Q8_0 => "q8_0",
+            Self::Q4K => "q4_k",
+            Self::Q5K => "q5_k",
             Self::Q6K => "q6_k",
             Self::Iq3Xxs => "iq3_xxs",
             Self::Iq4Nl => "iq4_nl",
@@ -100,6 +108,8 @@ impl Format {
         match self {
             Self::F32 => (32, 128),
             Self::Q8_0 => (32, 34),
+            Self::Q4K => (256, 144),
+            Self::Q5K => (256, 176),
             Self::Q6K => (256, 210),
             Self::Iq3Xxs => (256, 98),
             Self::Iq4Nl => (32, 18),
@@ -127,6 +137,10 @@ impl Format {
         let scale = 0.002 + (next(rng) % 1000) as f32 * 1e-5;
         let at = self.scale_at();
         b[at..at + 2].copy_from_slice(&f16::from_f32(scale).to_le_bytes());
+        if matches!(self, Self::Q4K | Self::Q5K) {
+            let dmin = 0.002 + (next(rng) % 1000) as f32 * 1e-5;
+            b[2..4].copy_from_slice(&f16::from_f32(dmin).to_le_bytes());
+        }
         if self == Self::Q6K {
             // Sub-block scales are signed bytes; keep them small.
             for s in &mut b[192..208] {
@@ -155,6 +169,41 @@ impl Format {
                     d * (f32::from(q) - 1.0)
                 })
                 .collect(),
+            Self::Q4K | Self::Q5K => {
+                let dmin = f16::from_le_bytes([b[2], b[3]]).to_f32();
+                let sc_bytes = &b[4..16];
+                let qh = if self == Self::Q5K { &b[16..48] } else { &[] };
+                let qs = if self == Self::Q5K {
+                    &b[48..176]
+                } else {
+                    &b[16..144]
+                };
+                let mut out = vec![0f32; 256];
+                for is in 0..8usize {
+                    let (sc, mn) = if is < 4 {
+                        (sc_bytes[is] & 63, sc_bytes[is + 4] & 63)
+                    } else {
+                        (
+                            (sc_bytes[is + 4] & 0xF) | ((sc_bytes[is - 4] >> 6) << 4),
+                            (sc_bytes[is + 4] >> 4) | ((sc_bytes[is] >> 6) << 4),
+                        )
+                    };
+                    let ds = d * f32::from(sc);
+                    let dm = dmin * f32::from(mn);
+                    let shift = (is & 1) * 4;
+                    let chunk = &qs[(is / 2) * 32..];
+                    for l in 0..32usize {
+                        let lo = (chunk[l] >> shift) & 0xF;
+                        let hi = if self == Self::Q5K {
+                            ((qh[l] >> is) & 1) << 4
+                        } else {
+                            0
+                        };
+                        out[is * 32 + l] = ds * f32::from(lo | hi) - dm;
+                    }
+                }
+                out
+            }
             Self::Q6K => {
                 let mut out = vec![0f32; 256];
                 for n in 0..2 {
@@ -233,6 +282,8 @@ fn entry(format: Format, stage: Stage) -> &'static str {
     match format {
         Format::F32 => names!("f32"),
         Format::Q8_0 => names!("q8_0"),
+        Format::Q4K => names!("q4_k"),
+        Format::Q5K => names!("q5_k"),
         Format::Q6K => names!("q6_k"),
         Format::Iq3Xxs => names!("iq3_xxs"),
         Format::Iq4Nl => names!("iq4_nl"),
@@ -734,38 +785,56 @@ pub fn the_vocabulary_gather_decodes_rows_exactly(gpu: &Gpu) {
     }
 }
 
-/// The n-gram table's `IQ4_NL` row decode places each gathered row at its
-/// token and head slot, exactly.
+/// The n-gram table's `IQ4_NL` and `Q8_0` row decodes place each gathered row
+/// at its token and head slot, exactly.
 pub fn the_ngram_row_decode_places_iq4_nl_rows_exactly(gpu: &Gpu) {
-    let (head_dim, n_heads, n_tok) = (160usize, 3usize, 2usize);
-    let n_rows = n_heads * n_tok;
-    let bank = Bank::new(Format::Iq4Nl, 1, n_rows, head_dim, 1234);
-    let row_bytes = head_dim / 32 * 18;
-    let rows = gpu.upload(&bank.bytes);
-    let out = gpu.upload(&vec![0u8; n_rows * head_dim * 4]);
-    run(
-        gpu,
-        KernelRef::new("q4e_ple", "q4e_ple_dequant_kernel"),
-        &LaunchArgs::new(
-            Extent3::new(n_rows as u32, 1, 1),
-            Extent3::linear(32),
-            &[
-                KernelArg::Buffer(out.view()),
-                KernelArg::Buffer(rows.view()),
-                KernelArg::U32(head_dim as u32),
-                KernelArg::U32(n_heads as u32),
-                KernelArg::U32(row_bytes as u32),
-                KernelArg::U32(n_rows as u32),
-            ],
+    for (format, kernel, head_dim, block_bytes, seed) in [
+        (
+            Format::Iq4Nl,
+            "q4e_ple_dequant_kernel",
+            160usize,
+            18usize,
+            1234u32,
         ),
-    );
-    drain(gpu);
-    // Row r is token r / n_heads, head r % n_heads: the gather order is
-    // already the output order.
-    assert!(
-        gpu.read_f32(&out) == bank.values,
-        "decoded n-gram rows differ"
-    );
+        (
+            Format::Q8_0,
+            "q4e_ple_dequant_q8_0_kernel",
+            128usize,
+            34usize,
+            1235u32,
+        ),
+    ] {
+        let (n_heads, n_tok) = (3usize, 2usize);
+        let n_rows = n_heads * n_tok;
+        let bank = Bank::new(format, 1, n_rows, head_dim, seed);
+        let row_bytes = head_dim / 32 * block_bytes;
+        let rows = gpu.upload(&bank.bytes);
+        let out = gpu.upload(&vec![0u8; n_rows * head_dim * 4]);
+        run(
+            gpu,
+            KernelRef::new("q4e_ple", kernel),
+            &LaunchArgs::new(
+                Extent3::new(n_rows as u32, 1, 1),
+                Extent3::linear(32),
+                &[
+                    KernelArg::Buffer(out.view()),
+                    KernelArg::Buffer(rows.view()),
+                    KernelArg::U32(head_dim as u32),
+                    KernelArg::U32(n_heads as u32),
+                    KernelArg::U32(row_bytes as u32),
+                    KernelArg::U32(n_rows as u32),
+                ],
+            ),
+        );
+        drain(gpu);
+        // Row r is token r / n_heads, head r % n_heads: the gather order is
+        // already the output order.
+        assert!(
+            gpu.read_f32(&out) == bank.values,
+            "{}: decoded n-gram rows differ",
+            format.name()
+        );
+    }
 }
 
 fn step_matvec(

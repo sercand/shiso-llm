@@ -138,3 +138,32 @@ kernel void q4e_ple_dequant_kernel(device float *out [[buffer(0)]],
         }
     }
 }
+
+/// `q4e_ple_dequant_q8_0_kernel`: the streamed Q8_0 rows into the flat
+/// per-token embedding. Same placement and signature as `q4e_ple_dequant_kernel`.
+kernel void q4e_ple_dequant_q8_0_kernel(device float *out [[buffer(0)]],
+                                        device const uchar *rows [[buffer(1)]],
+                                        constant uint &head_dim [[buffer(2)]],
+                                        constant uint &n_heads [[buffer(3)]],
+                                        constant uint &row_bytes [[buffer(4)]],
+                                        constant uint &n_rows [[buffer(5)]],
+                                        uint3 group [[threadgroup_position_in_grid]],
+                                        uint3 tid [[thread_position_in_threadgroup]],
+                                        uint3 tpg [[threads_per_threadgroup]]) {
+    const uint r = group.x;
+    if (r >= n_rows) {
+        return;
+    }
+    device const uchar *src = rows + ulong(r) * row_bytes;
+    const uint t = r / n_heads;
+    const uint h = r % n_heads;
+    device float *dst = out + ulong(t) * n_heads * head_dim + ulong(h) * head_dim;
+    for (uint b = tid.x; b < head_dim / 32u; b += tpg.x) {
+        device const uchar *blk = src + ulong(b) * 34ul;
+        const float d = float(*(device const half *)blk);
+        device const char *q = (device const char *)(blk + 2u);
+        for (uint j = 0; j < 32u; ++j) {
+            dst[b * 32u + j] = d * float(q[j]);
+        }
+    }
+}

@@ -89,6 +89,8 @@ pub const fn is_block(dtype: DType) -> bool {
     matches!(
         dtype,
         DType::Q8_0
+            | DType::Q4_K
+            | DType::Q5_K
             | DType::Q6_K
             | DType::IQ3_XXS
             | DType::IQ4_NL
@@ -138,6 +140,8 @@ pub const fn entry(dtype: DType, stage: Stage) -> Option<Entry> {
     let name = match dtype {
         DType::F32 => names!("f32"),
         DType::Q8_0 => names!("q8_0"),
+        DType::Q4_K => names!("q4_k"),
+        DType::Q5_K => names!("q5_k"),
         DType::Q6_K => names!("q6_k"),
         DType::IQ3_XXS => names!("iq3_xxs"),
         DType::IQ4_NL => names!("iq4_nl"),
@@ -362,6 +366,8 @@ mod tests {
     fn every_block_format_has_all_four_entries_and_others_none() {
         for dtype in [
             DType::Q8_0,
+            DType::Q4_K,
+            DType::Q5_K,
             DType::Q6_K,
             DType::IQ3_XXS,
             DType::IQ4_NL,
@@ -392,7 +398,7 @@ mod tests {
         assert!(entry(DType::F32, Stage::Gemm).is_none());
         assert!(entry(DType::F32, Stage::StepMatvec).is_some());
         assert!(entry(DType::F32, Stage::StepGateUp).is_none());
-        assert!(entry(DType::Q4_K, Stage::Matvec).is_none());
+        assert!(entry(DType::Q5_0, Stage::Matvec).is_none());
     }
 
     #[test]

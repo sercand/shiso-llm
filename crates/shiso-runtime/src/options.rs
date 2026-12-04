@@ -1770,13 +1770,9 @@ impl ServeOptions {
     /// Where the chat template is read from, when it is a file of its own.
     #[must_use]
     pub fn chat_template_path(&self) -> PathBuf {
-        self.chat_template.clone().unwrap_or_else(|| {
-            let config = self.config_path();
-            config
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("chat_template.jinja")
-        })
+        self.chat_template
+            .clone()
+            .unwrap_or_else(|| beside_config_or_compat(&self.config_path(), "chat_template.jinja"))
     }
 
     /// Where the sampling defaults are read from.
@@ -1795,11 +1791,7 @@ impl ServeOptions {
     /// a chat template is found.
     #[must_use]
     pub fn tokenizer_config_path(&self) -> PathBuf {
-        let config = self.config_path();
-        config
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("tokenizer_config.json")
+        beside_config_or_compat(&self.config_path(), "tokenizer_config.json")
     }
 
     /// Where the vocabulary is read from.
@@ -1809,13 +1801,9 @@ impl ServeOptions {
     /// and the config is the one the operator has already had to point at.
     #[must_use]
     pub fn tokenizer_path(&self) -> PathBuf {
-        self.tokenizer.clone().unwrap_or_else(|| {
-            let config = self.config_path();
-            config
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("tokenizer.json")
-        })
+        self.tokenizer
+            .clone()
+            .unwrap_or_else(|| beside_config_or_compat(&self.config_path(), "tokenizer.json"))
     }
 
     /// The image limits these flags describe.
@@ -1910,6 +1898,23 @@ impl ServeOptions {
         }
         policy
     }
+}
+
+/// Resolves a tokenizer or chat-template companion file beside `config`,
+/// falling back to `tokenizer-compat/<name>` when the top-level file is absent
+/// (as published by checkpoints whose HuggingFace tokenizer lives in a
+/// compatibility subdirectory).
+fn beside_config_or_compat(config: &Path, name: &str) -> PathBuf {
+    let dir = config.parent().unwrap_or_else(|| Path::new("."));
+    let direct = dir.join(name);
+    if direct.exists() {
+        return direct;
+    }
+    let compat = dir.join("tokenizer-compat").join(name);
+    if compat.exists() {
+        return compat;
+    }
+    direct
 }
 
 /// `--kv-cache-dtype`.

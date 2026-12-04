@@ -217,8 +217,8 @@ mod tests {
     fn a_format_no_entry_reads_is_refused_rather_than_approximated() {
         let plan = rows(&shape(), DType::Q6_K, bound(), 8).expect("a GGUF block table");
         assert_eq!(plan.names(), vec!["q4e_g_embed_q6_k_kernel"]);
-        let err = rows(&shape(), DType::Q4_K, bound(), 8)
-            .expect_err("no gather entry reads a k-quant table");
+        let err = rows(&shape(), DType::Q5_0, bound(), 8)
+            .expect_err("no gather entry reads a Q5_0 table");
         assert!(matches!(err, CoreError::Unsupported { .. }), "{err:?}");
     }
 

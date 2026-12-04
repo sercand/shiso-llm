@@ -53,6 +53,8 @@ pub(crate) const IO_ENV: &str = "SHISO_PLE_IO";
 pub enum PleRowType {
     /// Thirty-two four-bit weights per block, sharing one half-precision scale.
     BlockNl4,
+    /// Thirty-two signed eight-bit weights per block, sharing one half-precision scale.
+    BlockQ8,
     /// A six-bit tail-biting trellis over the whole row, one half-precision row
     /// scale, and a per-head bias added after decoding.
     TrellisK6,

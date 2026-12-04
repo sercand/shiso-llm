@@ -2639,7 +2639,7 @@ mod tests {
 
     #[test]
     fn a_block_quantized_weight_names_the_companion_this_build_does_not_carry() {
-        for dtype in [DType::Q4_K, DType::Q5_0] {
+        for dtype in [DType::Q4_0, DType::Q5_0] {
             let err = plan(dtype, 2_560, 2_560, 1, GPU)
                 .expect_err("no activation quantizer is vendored here");
             assert!(
@@ -2653,6 +2653,8 @@ mod tests {
     fn a_gguf_block_weight_and_a_wide_float_one_take_the_block_entries() {
         for dtype in [
             DType::Q8_0,
+            DType::Q4_K,
+            DType::Q5_K,
             DType::Q6_K,
             DType::IQ2_S,
             DType::IQ4_NL,

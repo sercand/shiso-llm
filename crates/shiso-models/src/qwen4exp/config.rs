@@ -46,7 +46,7 @@ pub const ARCH: &str = "qwen4exp";
 /// carries `qwen4_exp`, which is what the transformers class is registered
 /// under. Neither is a mistake to be corrected in the other's favour, and a
 /// reader that knew only the first refused the real checkpoint's own document.
-const ARCHES: [&str; 2] = [ARCH, "qwen4_exp"];
+const ARCHES: [&str; 4] = [ARCH, "qwen4_exp", "qwen4_moe", "qwen4_moe_text"];
 
 /// Layer slots.
 pub const N_LAYERS: u32 = 48;
@@ -223,6 +223,7 @@ pub struct Qwen4ExpConfig {
     eos_token: TokenId,
     full_attention_interval: u32,
     ngram: NgramHash,
+    has_embedded_draft: bool,
 }
 
 /// Whether slot `il` holds attention.
@@ -314,7 +315,15 @@ impl Qwen4ExpConfig {
             eos_token,
             full_attention_interval,
             ngram,
+            has_embedded_draft: false,
         })
+    }
+
+    /// Whether the container carries an embedded next-token-prediction draft
+    /// layer (`nextn_predict_layers > 0`).
+    #[must_use]
+    pub const fn has_embedded_draft(&self) -> bool {
+        self.has_embedded_draft
     }
 
     /// The streamed n-gram table's own numbers.
@@ -379,98 +388,158 @@ impl Qwen4ExpConfig {
                 model_type: config.model_type().to_owned(),
             });
         }
-        let file = GgufFile::open_shared(checkpoint).map_err(|source| CoreError::Backend {
-            backend: "qwen4exp",
-            op: "read the checkpoint's metadata",
-            source: Box::new(source),
+        let file = GgufFile::open_shared_optional_splits(checkpoint).map_err(|source| {
+            CoreError::Backend {
+                backend: "qwen4exp",
+                op: "read the checkpoint's metadata",
+                source: Box::new(source),
+            }
         })?;
         Self::from_metadata(file.metadata())
     }
 
     /// Reads and checks the geometry out of a container's metadata.
     ///
-    /// Every dimension below is compared with the constant the kernels were
-    /// written for. Nothing is adopted from the file: a value that disagrees is
-    /// a refusal naming the key, because a stack built from a shape the kernels
-    /// were not compiled for produces confident nonsense rather than an error.
-    ///
     /// # Errors
     ///
     /// [`CoreError::UnknownArch`] when the metadata describes another
     /// architecture, [`CoreError::ConfigMissing`] when a required key is absent,
-    /// and [`CoreError::ShapeMismatch`] naming the first dimension that
-    /// disagrees.
+    /// and [`CoreError::ShapeMismatch`] when dimensions are inconsistent.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one metadata key per shape field, validated together before building SparseShape"
+    )]
     pub fn from_metadata(meta: &GgufMetadata) -> CoreResult<Self> {
         if meta.architecture() != Some(ARCH) {
             return Err(CoreError::UnknownArch {
                 model_type: meta.architecture().unwrap_or_default().to_owned(),
             });
         }
-        expect(meta, "block_count", N_LAYERS)?;
-        expect(meta, "embedding_length", HIDDEN)?;
-        expect(meta, "attention.head_count", Q_HEADS)?;
-        expect(meta, "attention.head_count_kv", KV_HEADS)?;
-        expect(meta, "attention.key_length", HEAD_DIM)?;
-        expect(meta, "attention.value_length", HEAD_DIM)?;
-        expect(meta, "rope.dimension_count", N_ROT)?;
-        expect(meta, "expert_count", EXPERTS)?;
-        expect(meta, "expert_used_count", EXPERTS_USED)?;
-        expect(meta, "expert_feed_forward_length", EXPERT_INTERMEDIATE)?;
-        expect(
-            meta,
-            "expert_shared_feed_forward_length",
-            EXPERT_INTERMEDIATE,
-        )?;
-        // The recurrent block is described in the container's state-space
-        // vocabulary: the group count is the query and key head count, the time
-        // step rank is the value head count, the state size is the head width
-        // they share, and the inner size is the width they multiply out to.
-        expect(meta, "ssm.group_count", GDN_QK_HEADS)?;
-        expect(meta, "ssm.time_step_rank", GDN_V_HEADS)?;
-        expect(meta, "ssm.state_size", GDN_HEAD_DIM)?;
-        expect(meta, "ssm.conv_kernel", GDN_CONV)?;
-        expect(meta, "ssm.inner_size", GDN_V_HEADS * GDN_HEAD_DIM)?;
-        expect(meta, "full_attention_interval", FULL_ATTENTION_INTERVAL)?;
-        expect(meta, "hyper_connection.count", STREAMS)?;
-        expect(meta, "hyper_connection.low_rank", STREAM_RANK)?;
-        expect(meta, "attention.indexer.head_count", INDEXER_HEADS)?;
-        expect(meta, "attention.indexer.key_length", INDEXER_HEAD_DIM)?;
-        expect(meta, "attention.indexer.top_k", INDEXER_TOP_K)?;
-        expect(meta, "ple.ngram_size", PLE_NGRAM)?;
-        expect(meta, "ple.heads_per_ngram", PLE_HEADS_PER_NGRAM)?;
-        expect(meta, "ple.conv_kernel", PLE_CONV)?;
-        expect(meta, "ple.eos_token_id", PLE_EOS_TOKEN)?;
-        // The hash heads times one row's width is the residual: the n-gram
-        // block's decoded rows ARE a residual-width activation, laid out head
-        // after head, so a file whose row width disagrees would decode into the
-        // wrong columns of it.
-        expect(meta, "embedding_length_per_layer_input", PLE_HEAD_DIM)?;
+        let block_count = req_u32(meta, "block_count")?;
+        let nextn = meta.arch_u32("nextn_predict_layers").unwrap_or(0);
+        let n_layers =
+            block_count
+                .checked_sub(nextn)
+                .filter(|&n| n > 0)
+                .ok_or(CoreError::ShapeMismatch {
+                    field: "block_count",
+                    expected: u64::from(nextn) + 1,
+                    got: u64::from(block_count),
+                })?;
+        let hidden = req_u32(meta, "embedding_length")?;
+        let q_heads = req_u32(meta, "attention.head_count")?;
+        let kv_heads = req_u32(meta, "attention.head_count_kv")?;
+        let head_dim = req_u32(meta, "attention.key_length")?;
+        expect(meta, "attention.value_length", head_dim)?;
+        let n_rot = req_u32(meta, "rope.dimension_count")?;
+        let experts = req_u32(meta, "expert_count")?;
+        let experts_used = req_u32(meta, "expert_used_count")?;
+        let expert_intermediate = req_u32(meta, "expert_feed_forward_length")?;
+        if let Some(shared_inter) = meta.arch_u32("expert_shared_feed_forward_length")
+            && shared_inter != expert_intermediate
+        {
+            return Err(CoreError::ShapeMismatch {
+                field: "expert_shared_feed_forward_length",
+                expected: u64::from(expert_intermediate),
+                got: u64::from(shared_inter),
+            });
+        }
+        let gdn_qk_heads = req_u32(meta, "ssm.group_count")?;
+        let gdn_v_heads = req_u32(meta, "ssm.time_step_rank")?;
+        let gdn_head_dim = req_u32(meta, "ssm.state_size")?;
+        let gdn_conv = req_u32(meta, "ssm.conv_kernel")?;
+        expect(meta, "ssm.inner_size", gdn_v_heads * gdn_head_dim)?;
+        let streams = req_u32(meta, "hyper_connection.count")?;
+        let stream_rank = req_u32(meta, "hyper_connection.low_rank")?;
+        let indexer_heads = req_u32(meta, "attention.indexer.head_count")?;
+        let indexer_head_dim = req_u32(meta, "attention.indexer.key_length")?;
+        let indexer_top_k = req_u32(meta, "attention.indexer.top_k")?;
+        let ple_ngram = req_u32(meta, "ple.ngram_size")?;
+        let ple_heads_per_ngram = req_u32(meta, "ple.heads_per_ngram")?;
+        let ple_conv = req_u32(meta, "ple.conv_kernel")?;
+        let ple_eos_token = req_u32(meta, "ple.eos_token_id")?;
+        let ple_head_dim = req_u32(meta, "embedding_length_per_layer_input")?;
+        let ple_layer = meta
+            .get_array("qwen4exp.ple.layers")
+            .and_then(|arr| arr.get(0).ok().and_then(|v| unsigned(&v)))
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(PLE_LAYER);
 
-        // There is no vocabulary-size key in this architecture; the tokenizer
-        // array is the only source, and its length is the number.
         let tokens = meta
             .get_array("tokenizer.ggml.tokens")
             .ok_or_else(|| missing("tokenizer.ggml.tokens"))?;
         let vocab = u32::try_from(tokens.len()).unwrap_or(u32::MAX);
-        if vocab != VOCAB {
+        if vocab == 0 {
             return Err(CoreError::ShapeMismatch {
                 field: "tokenizer.ggml.tokens",
-                expected: u64::from(VOCAB),
-                got: u64::from(vocab),
+                expected: 1,
+                got: 0,
             });
         }
 
         let eos = meta
             .get_u32("tokenizer.ggml.eos_token_id")
             .ok_or_else(|| missing("tokenizer.ggml.eos_token_id"))?;
-        let schedule = layer_schedule(meta)?;
+        let (schedule, indexer_compress) = layer_schedule(meta, n_layers)?;
+        let mrope = meta
+            .get_array("qwen4exp.rope.dimension_sections")
+            .and_then(|arr| {
+                let t = arr.get(0).ok().and_then(|v| unsigned(&v))?;
+                let h = arr.get(1).ok().and_then(|v| unsigned(&v))?;
+                let w = arr.get(2).ok().and_then(|v| unsigned(&v))?;
+                Some(MropeSections::new(
+                    u32::try_from(t).ok()?,
+                    u32::try_from(h).ok()?,
+                    u32::try_from(w).ok()?,
+                ))
+            })
+            .unwrap_or_else(|| MropeSections::new(MROPE_TIME, MROPE_HEIGHT, MROPE_WIDTH));
+        let rms_eps = meta
+            .arch_f32("attention.layer_norm_rms_epsilon")
+            .unwrap_or(RMS_EPS);
+        let rope_theta = meta.arch_f32("rope.freq_base").unwrap_or(ROPE_THETA);
+
+        let built = SparseShape {
+            layers: layer_kinds(n_layers, schedule),
+            hidden,
+            vocab,
+            streams,
+            stream_rank,
+            gqa: GqaShape::new(q_heads, kv_heads, head_dim, n_rot),
+            gdn: GdnShape::new(gdn_v_heads, gdn_qk_heads, gdn_head_dim, gdn_conv),
+            moe: MoeShape::new(experts, experts_used, EXPERTS_SHARED, expert_intermediate),
+            indexer: IndexerShape::new(
+                indexer_heads,
+                indexer_head_dim,
+                indexer_top_k,
+                indexer_compress,
+            ),
+            ple: Some(PleShape::new(
+                LayerIdx::new(ple_layer),
+                ple_ngram,
+                ple_heads_per_ngram,
+                ple_head_dim,
+                ple_conv,
+            )),
+            mrope,
+            rms_eps,
+            rope_theta,
+        };
+        built.validate()?;
         Ok(Self {
-            shape: shape(),
+            shape: built,
             eos_token: TokenId::new(eos),
             full_attention_interval: schedule,
-            ngram: ngram_hash(meta)?,
+            ngram: ngram_hash(meta, ple_ngram, ple_heads_per_ngram, ple_eos_token)?,
+            has_embedded_draft: nextn > 0,
         })
     }
+}
+
+/// Reads one required architecture-prefixed `u32` key.
+fn req_u32(meta: &GgufMetadata, suffix: &'static str) -> CoreResult<u32> {
+    meta.arch_u32(suffix)
+        .ok_or_else(|| missing(&format!("{ARCH}.{suffix}")))
 }
 
 /// Reads one architecture-prefixed key and checks it against the table.
@@ -515,13 +584,18 @@ fn unsigned(value: &MetaValue) -> Option<u64> {
 /// to tile the table without a gap or the identifier computed for a head is out
 /// of range. Both checks are the reader's, in [`NgramHash::params`], and both
 /// are refusals rather than clamps - a clamped row decodes to finite numbers.
-fn ngram_hash(meta: &GgufMetadata) -> CoreResult<NgramHash> {
-    let heads = (PLE_NGRAM - 1) * PLE_HEADS_PER_NGRAM;
+fn ngram_hash(
+    meta: &GgufMetadata,
+    ple_ngram: u32,
+    ple_heads_per_ngram: u32,
+    ple_eos_token: u32,
+) -> CoreResult<NgramHash> {
+    let heads = (ple_ngram.saturating_sub(1)) * ple_heads_per_ngram;
     Ok(NgramHash {
-        multipliers: u64_array(meta, "qwen4exp.ple.layer_multipliers", PLE_NGRAM)?,
+        multipliers: u64_array(meta, "qwen4exp.ple.layer_multipliers", ple_ngram)?,
         head_offsets: u64_array(meta, "qwen4exp.ple.head_offsets", heads)?,
         head_vocab: u64_array(meta, "qwen4exp.ple.head_vocab_sizes", heads)?,
-        eos_token: TokenId::new(PLE_EOS_TOKEN),
+        eos_token: TokenId::new(ple_eos_token),
     })
 }
 
@@ -570,24 +644,25 @@ fn missing(key: &str) -> CoreError {
 /// recurrent slot's weights into an attention slot - which fails at load only
 /// because the two slots have different tensor names, and would be silent if
 /// they did not.
-fn layer_schedule(meta: &GgufMetadata) -> CoreResult<u32> {
+fn layer_schedule(meta: &GgufMetadata, n_layers: u32) -> CoreResult<(u32, u32)> {
     let interval = meta
         .arch_u32("full_attention_interval")
         .ok_or_else(|| missing(&format!("{ARCH}.full_attention_interval")))?;
     let Some(ratios) = meta.get_array("qwen4exp.attention.compress_ratios") else {
         // Not every writer emits the table; the interval alone is enough, and a
         // file without it is not thereby suspect.
-        return Ok(interval);
+        return Ok((interval, INDEXER_COMPRESS));
     };
     let len = u32::try_from(ratios.len()).unwrap_or(u32::MAX);
-    if len < N_LAYERS {
+    if len < n_layers {
         return Err(CoreError::ShapeMismatch {
             field: "attention.compress_ratios",
-            expected: u64::from(N_LAYERS),
+            expected: u64::from(n_layers),
             got: u64::from(len),
         });
     }
-    for il in 0..N_LAYERS {
+    let mut compress = None;
+    for il in 0..n_layers {
         let value = ratios
             .get(il as usize)
             .ok()
@@ -612,15 +687,22 @@ fn layer_schedule(meta: &GgufMetadata) -> CoreResult<u32> {
                 ),
             });
         }
-        if attends && value != u64::from(INDEXER_COMPRESS) {
-            return Err(CoreError::ShapeMismatch {
-                field: "attention.compress_ratios",
-                expected: u64::from(INDEXER_COMPRESS),
-                got: value,
-            });
+        if attends {
+            let ratio = u32::try_from(value).unwrap_or(u32::MAX);
+            if let Some(prev) = compress {
+                if ratio != prev {
+                    return Err(CoreError::ShapeMismatch {
+                        field: "attention.compress_ratios",
+                        expected: u64::from(prev),
+                        got: value,
+                    });
+                }
+            } else {
+                compress = Some(ratio);
+            }
         }
     }
-    Ok(interval)
+    Ok((interval, compress.unwrap_or(INDEXER_COMPRESS)))
 }
 
 #[cfg(test)]

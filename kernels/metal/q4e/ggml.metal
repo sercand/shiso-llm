@@ -24,6 +24,8 @@ using namespace metal;
 // GGML type ids of the formats decoded here.
 constant constexpr uint Q4E_G_F32 = 0;
 constant constexpr uint Q4E_G_Q8_0 = 8;
+constant constexpr uint Q4E_G_Q4_K = 12;
+constant constexpr uint Q4E_G_Q5_K = 13;
 constant constexpr uint Q4E_G_Q6_K = 14;
 constant constexpr uint Q4E_G_IQ3_XXS = 18;
 constant constexpr uint Q4E_G_IQ4_NL = 20;
@@ -44,6 +46,8 @@ static inline ulong q4e_g_row_bytes(uint n) {
         case Q4E_G_Q8_0: return ulong(n / 32u) * 34ul;
         case Q4E_G_IQ4_NL: return ulong(n / 32u) * 18ul;
         case Q4E_G_Q2_0: return ulong(n / 64u) * 18ul;
+        case Q4E_G_Q4_K: return ulong(n / 256u) * 144ul;
+        case Q4E_G_Q5_K: return ulong(n / 256u) * 176ul;
         case Q4E_G_Q6_K: return ulong(n / 256u) * 210ul;
         case Q4E_G_IQ2_S: return ulong(n / 256u) * 82ul;
         case Q4E_G_IQ3_XXS: return ulong(n / 256u) * 98ul;
@@ -95,6 +99,43 @@ static inline void q4e_g_deq32(device const uchar *row, uint s, thread float4 *q
             const uint e = base + uint(j);
             const uint q = (uint(b[2 + e / 4u]) >> ((e % 4u) * 2u)) & 3u;
             qv[j / 4][j % 4] = d * (float(q) - 1.0f);
+        }
+    } else if (T == Q4E_G_Q4_K) {
+        device const uchar *b = row + ulong(s / 8u) * 144ul;
+        const uint is = s % 8u;
+        const float d = q4e_g_half(b);
+        const float dmin = q4e_g_half(b + 2u);
+        device const uchar *sc_bytes = b + 4u;
+        const uint sc = is < 4u ? uint(sc_bytes[is] & 63u)
+                                : uint((sc_bytes[is + 4u] & 0xFu) | ((sc_bytes[is - 4u] >> 6u) << 4u));
+        const uint mn = is < 4u ? uint(sc_bytes[is + 4u] & 63u)
+                                : uint((sc_bytes[is + 4u] >> 4u) | ((sc_bytes[is] >> 6u) << 4u));
+        const float ds = d * float(sc);
+        const float dm = dmin * float(mn);
+        device const uchar *qs = b + 16u + (is / 2u) * 32u;
+        const uint shift = (is & 1u) * 4u;
+        for (short l = 0; l < 32; ++l) {
+            const uint q = (uint(qs[l]) >> shift) & 0xFu;
+            qv[l / 4][l % 4] = ds * float(q) - dm;
+        }
+    } else if (T == Q4E_G_Q5_K) {
+        device const uchar *b = row + ulong(s / 8u) * 176ul;
+        const uint is = s % 8u;
+        const float d = q4e_g_half(b);
+        const float dmin = q4e_g_half(b + 2u);
+        device const uchar *sc_bytes = b + 4u;
+        const uint sc = is < 4u ? uint(sc_bytes[is] & 63u)
+                                : uint((sc_bytes[is + 4u] & 0xFu) | ((sc_bytes[is - 4u] >> 6u) << 4u));
+        const uint mn = is < 4u ? uint(sc_bytes[is + 4u] & 63u)
+                                : uint((sc_bytes[is + 4u] >> 4u) | ((sc_bytes[is] >> 6u) << 4u));
+        const float ds = d * float(sc);
+        const float dm = dmin * float(mn);
+        device const uchar *qh = b + 16u;
+        device const uchar *qs = b + 48u + (is / 2u) * 32u;
+        const uint shift = (is & 1u) * 4u;
+        for (short l = 0; l < 32; ++l) {
+            const uint q = ((uint(qs[l]) >> shift) & 0xFu) | (((uint(qh[l]) >> is) & 1u) << 4u);
+            qv[l / 4][l % 4] = ds * float(q) - dm;
         }
     } else if (T == Q4E_G_Q6_K) {
         // A 256-weight block is two halves of 128; a 32-weight run `k` of a
@@ -341,6 +382,8 @@ kernel void q4e_g_embed_kernel(
 
 Q4E_G_INSTANTIATE(Q4E_G_F32, "f32")
 Q4E_G_INSTANTIATE(Q4E_G_Q8_0, "q8_0")
+Q4E_G_INSTANTIATE(Q4E_G_Q4_K, "q4_k")
+Q4E_G_INSTANTIATE(Q4E_G_Q5_K, "q5_k")
 Q4E_G_INSTANTIATE(Q4E_G_Q6_K, "q6_k")
 Q4E_G_INSTANTIATE(Q4E_G_IQ3_XXS, "iq3_xxs")
 Q4E_G_INSTANTIATE(Q4E_G_IQ4_NL, "iq4_nl")
@@ -465,6 +508,47 @@ static inline float q4e_gs_codes32(device const uchar *row, uint s, thread float
             }
         }
         return q4e_g_half(b);
+    } else if (T == Q4E_G_Q4_K) {
+        device const uchar *b = row + ulong(s / 8u) * 144ul;
+        const uint is = s % 8u;
+        const float d = q4e_g_half(b);
+        const float dmin = q4e_g_half(b + 2u);
+        device const uchar *sc_bytes = b + 4u;
+        const uint sc = is < 4u ? uint(sc_bytes[is] & 63u)
+                                : uint((sc_bytes[is + 4u] & 0xFu) | ((sc_bytes[is - 4u] >> 6u) << 4u));
+        const uint mn = is < 4u ? uint(sc_bytes[is + 4u] & 63u)
+                                : uint((sc_bytes[is + 4u] >> 4u) | ((sc_bytes[is] >> 6u) << 4u));
+        const float ds = d * float(sc);
+        const float dm = dmin * float(mn);
+        device const packed_uchar4 *qs = (device const packed_uchar4 *)(b + 16u + (is / 2u) * 32u);
+        const uchar shift = uchar((is & 1u) * 4u);
+        for (short k = 0; k < 8; ++k) {
+            const uchar4 q = (uchar4(qs[k]) >> shift) & uchar(0x0F);
+            qv[k] = float4(q) * ds - dm;
+        }
+        return 1.0f;
+    } else if (T == Q4E_G_Q5_K) {
+        device const uchar *b = row + ulong(s / 8u) * 176ul;
+        const uint is = s % 8u;
+        const float d = q4e_g_half(b);
+        const float dmin = q4e_g_half(b + 2u);
+        device const uchar *sc_bytes = b + 4u;
+        const uint sc = is < 4u ? uint(sc_bytes[is] & 63u)
+                                : uint((sc_bytes[is + 4u] & 0xFu) | ((sc_bytes[is - 4u] >> 6u) << 4u));
+        const uint mn = is < 4u ? uint(sc_bytes[is + 4u] & 63u)
+                                : uint((sc_bytes[is + 4u] >> 4u) | ((sc_bytes[is] >> 6u) << 4u));
+        const float ds = d * float(sc);
+        const float dm = dmin * float(mn);
+        device const packed_uchar4 *qh = (device const packed_uchar4 *)(b + 16u);
+        device const packed_uchar4 *qs = (device const packed_uchar4 *)(b + 48u + (is / 2u) * 32u);
+        const uchar shift = uchar((is & 1u) * 4u);
+        const uchar hshift = uchar(is);
+        for (short k = 0; k < 8; ++k) {
+            const uchar4 lo = (uchar4(qs[k]) >> shift) & uchar(0x0F);
+            const uchar4 hi = ((uchar4(qh[k]) >> hshift) & uchar(1)) << uchar(4);
+            qv[k] = float4(lo | hi) * ds - dm;
+        }
+        return 1.0f;
     } else if (T == Q4E_G_Q6_K) {
         device const uchar *b = row + ulong(s / 8u) * 210ul;
         const uint ss = s % 8u;
@@ -990,6 +1074,8 @@ kernel void q4e_g_step_down_kernel(
 
 Q4E_GS_MATVEC(Q4E_G_F32, "f32")
 Q4E_GS_INSTANTIATE(Q4E_G_Q8_0, "q8_0")
+Q4E_GS_INSTANTIATE(Q4E_G_Q4_K, "q4_k")
+Q4E_GS_INSTANTIATE(Q4E_G_Q5_K, "q5_k")
 Q4E_GS_INSTANTIATE(Q4E_G_Q6_K, "q6_k")
 Q4E_GS_INSTANTIATE(Q4E_G_IQ3_XXS, "iq3_xxs")
 Q4E_GS_INSTANTIATE(Q4E_G_IQ4_NL, "iq4_nl")

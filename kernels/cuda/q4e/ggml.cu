@@ -25,6 +25,8 @@
 /* GGML type ids of the formats decoded here. */
 #define Q4E_G_F32 0
 #define Q4E_G_Q8_0 8
+#define Q4E_G_Q4_K 12
+#define Q4E_G_Q5_K 13
 #define Q4E_G_Q6_K 14
 #define Q4E_G_IQ3_XXS 18
 #define Q4E_G_IQ4_NL 20
@@ -45,6 +47,8 @@ __device__ __forceinline__ uint64_t q4e_g_row_bytes(uint32_t n) {
         case Q4E_G_Q8_0: return (uint64_t) (n / 32u) * 34ull;
         case Q4E_G_IQ4_NL: return (uint64_t) (n / 32u) * 18ull;
         case Q4E_G_Q2_0: return (uint64_t) (n / 64u) * 18ull;
+        case Q4E_G_Q4_K: return (uint64_t) (n / 256u) * 144ull;
+        case Q4E_G_Q5_K: return (uint64_t) (n / 256u) * 176ull;
         case Q4E_G_Q6_K: return (uint64_t) (n / 256u) * 210ull;
         case Q4E_G_IQ2_S: return (uint64_t) (n / 256u) * 82ull;
         case Q4E_G_IQ3_XXS: return (uint64_t) (n / 256u) * 98ull;
@@ -55,6 +59,51 @@ __device__ __forceinline__ uint64_t q4e_g_row_bytes(uint32_t n) {
 
 __device__ __forceinline__ float q4e_g_half(const uint8_t *p) {
     return __half2float(*(const __half *) p);
+}
+
+/* Affine 16-weight run `t` (`16 t .. 16 t + 15`) of Q4_K or Q5_K as floats. */
+template <int T>
+__device__ __forceinline__ void q4e_g_deq16_affine(const uint8_t *row, uint32_t t, float *out) {
+    const uint32_t c = t % 16u;
+    const uint32_t is = c / 2u;
+    const uint32_t hh = (c & 1u) * 16u;
+    const uint32_t shift = (is & 1u) * 4u;
+    if (T == Q4E_G_Q4_K) {
+        const uint8_t *b = row + (uint64_t) (t / 16u) * 144ull;
+        const float d = q4e_g_half(b);
+        const float dmin = q4e_g_half(b + 2u);
+        const uint8_t *sc_bytes = b + 4u;
+        const uint32_t sc = is < 4u ? (uint32_t) (sc_bytes[is] & 63u)
+                                    : (uint32_t) ((sc_bytes[is + 4u] & 0xFu) | ((sc_bytes[is - 4u] >> 6u) << 4u));
+        const uint32_t mn = is < 4u ? (uint32_t) (sc_bytes[is + 4u] & 63u)
+                                    : (uint32_t) ((sc_bytes[is + 4u] >> 4u) | ((sc_bytes[is] >> 6u) << 4u));
+        const float ds = d * (float) sc;
+        const float dm = dmin * (float) mn;
+        const uint8_t *qs = b + 16u + (is / 2u) * 32u + hh;
+#pragma unroll
+        for (int l = 0; l < 16; ++l) {
+            const uint32_t q = ((uint32_t) qs[l] >> shift) & 0xFu;
+            out[l] = ds * (float) q - dm;
+        }
+    } else if (T == Q4E_G_Q5_K) {
+        const uint8_t *b = row + (uint64_t) (t / 16u) * 176ull;
+        const float d = q4e_g_half(b);
+        const float dmin = q4e_g_half(b + 2u);
+        const uint8_t *sc_bytes = b + 4u;
+        const uint32_t sc = is < 4u ? (uint32_t) (sc_bytes[is] & 63u)
+                                    : (uint32_t) ((sc_bytes[is + 4u] & 0xFu) | ((sc_bytes[is - 4u] >> 6u) << 4u));
+        const uint32_t mn = is < 4u ? (uint32_t) (sc_bytes[is + 4u] & 63u)
+                                    : (uint32_t) ((sc_bytes[is + 4u] >> 4u) | ((sc_bytes[is] >> 6u) << 4u));
+        const float ds = d * (float) sc;
+        const float dm = dmin * (float) mn;
+        const uint8_t *qh = b + 16u + hh;
+        const uint8_t *qs = b + 48u + (is / 2u) * 32u + hh;
+#pragma unroll
+        for (int l = 0; l < 16; ++l) {
+            const uint32_t q = (((uint32_t) qs[l] >> shift) & 0xFu) | ((((uint32_t) qh[l] >> is) & 1u) << 4u);
+            out[l] = ds * (float) q - dm;
+        }
+    }
 }
 
 /* Sub-block `s` (weights `32 s .. 32 s + 31`) of a row starting at `row`.
@@ -97,6 +146,9 @@ __device__ __forceinline__ void q4e_g_deq32(const uint8_t *row, uint32_t s, floa
             const uint32_t c = ((uint32_t) q[j / 4] >> ((j % 4) * 2)) & 3u;
             out[j] = d * ((float) c - 1.0f);
         }
+    } else if (T == Q4E_G_Q4_K || T == Q4E_G_Q5_K) {
+        q4e_g_deq16_affine<T>(row, 2u * s, out);
+        q4e_g_deq16_affine<T>(row, 2u * s + 1u, out + 16);
     } else if (T == Q4E_G_Q6_K) {
         /* A 256-weight block is two halves of 128; a 32-weight run `k` of a
          * half takes its low nibbles from `ql` (the high nibble for k >= 2),
@@ -319,6 +371,8 @@ __device__ __forceinline__ void q4e_g_embed(float *out, const int *tokens, const
 
 Q4E_G_INSTANTIATE(Q4E_G_F32, f32)
 Q4E_G_INSTANTIATE(Q4E_G_Q8_0, q8_0)
+Q4E_G_INSTANTIATE(Q4E_G_Q4_K, q4_k)
+Q4E_G_INSTANTIATE(Q4E_G_Q5_K, q5_k)
 Q4E_G_INSTANTIATE(Q4E_G_Q6_K, q6_k)
 Q4E_G_INSTANTIATE(Q4E_G_IQ3_XXS, iq3_xxs)
 Q4E_G_INSTANTIATE(Q4E_G_IQ4_NL, iq4_nl)
@@ -510,6 +564,9 @@ __device__ __forceinline__ void q4e_gg_fetch(const uint8_t *row, uint32_t t, q4e
         const uint8_t *b = row + (uint64_t) (t / 4u) * 18ull;
         r.w[5] = *(const uint16_t *) b;
         r.odd = q4e_gg_fetch4(b + 2 + (t % 4u) * 4u, r.w);
+    } else if (T == Q4E_G_Q4_K || T == Q4E_G_Q5_K) {
+        q4e_g_deq16_affine<T>(row, 2u * s, out);
+        q4e_g_deq16_affine<T>(row, 2u * s + 1u, out + 16);
     } else if (T == Q4E_G_Q6_K) {
         const uint8_t *b = row + (uint64_t) (t / 16u) * 210ull;
         const uint32_t c = t % 16u;
@@ -574,6 +631,9 @@ __device__ __forceinline__ float q4e_gg_decode(const q4e_gg_raw &r, uint32_t t, 
                              | ((v << 18) & 0x3000000u);
             q[i] = __vsub4(c, 0x01010101u);
         }
+    } else if (T == Q4E_G_Q4_K || T == Q4E_G_Q5_K) {
+        q4e_g_deq16_affine<T>(row, 2u * s, out);
+        q4e_g_deq16_affine<T>(row, 2u * s + 1u, out + 16);
     } else if (T == Q4E_G_Q6_K) {
         const uint32_t c = t % 16u;
         const uint32_t k = (c / 2u) % 4u;
@@ -637,6 +697,16 @@ __device__ __forceinline__ float q4e_gg_codes16(const uint8_t *row, uint32_t t, 
  * the scale they are multiplied by. */
 template <int T>
 __device__ __forceinline__ float q4e_gg_deq16(const uint8_t *row, uint32_t t, uint32_t *h) {
+    if (T == Q4E_G_Q4_K || T == Q4E_G_Q5_K) {
+        float v[16];
+        q4e_g_deq16_affine<T>(row, t, v);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const __half2 pair = __floats2half2_rn(v[2 * i], v[2 * i + 1]);
+            h[i] = *(const uint32_t *) &pair;
+        }
+        return 1.0f;
+    }
     uint32_t q[4];
     const float scale = q4e_gg_codes16<T>(row, t, q);
 #pragma unroll
@@ -1026,6 +1096,8 @@ __device__ __forceinline__ void q4e_gg_down(
     }
 
 Q4E_GG_INSTANTIATE(Q4E_G_Q8_0, q8_0)
+Q4E_GG_INSTANTIATE(Q4E_G_Q4_K, q4_k)
+Q4E_GG_INSTANTIATE(Q4E_G_Q5_K, q5_k)
 Q4E_GG_INSTANTIATE(Q4E_G_Q6_K, q6_k)
 Q4E_GG_INSTANTIATE(Q4E_G_IQ3_XXS, iq3_xxs)
 Q4E_GG_INSTANTIATE(Q4E_G_IQ4_NL, iq4_nl)
@@ -1101,6 +1173,9 @@ __device__ __forceinline__ float q4e_gs_run(const uint8_t *row, uint32_t t, floa
             v[4 * i + 2] = f.z;
             v[4 * i + 3] = f.w;
         }
+        return 1.0f;
+    } else if (T == Q4E_G_Q4_K || T == Q4E_G_Q5_K) {
+        q4e_g_deq16_affine<T>(row, t, v);
         return 1.0f;
     } else {
         uint32_t q[4];
@@ -1374,6 +1449,8 @@ q4e_g_step_matvec4_f32_kernel(float *out, const uint8_t *w, const float *x, uint
     q4e_gs_matvec<Q4E_G_F32, 4u>(out, w, x, in_dim, out_dim, rows, lpr);
 }
 Q4E_GS_INSTANTIATE(Q4E_G_Q8_0, q8_0)
+Q4E_GS_INSTANTIATE(Q4E_G_Q4_K, q4_k)
+Q4E_GS_INSTANTIATE(Q4E_G_Q5_K, q5_k)
 Q4E_GS_INSTANTIATE(Q4E_G_Q6_K, q6_k)
 Q4E_GS_INSTANTIATE(Q4E_G_IQ3_XXS, iq3_xxs)
 Q4E_GS_INSTANTIATE(Q4E_G_IQ4_NL, iq4_nl)

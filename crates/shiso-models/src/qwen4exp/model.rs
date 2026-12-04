@@ -107,6 +107,7 @@ const SUPPORTED: &[DType] = &[
     DType::Q5_0,
     DType::Q5_1,
     DType::Q4_K,
+    DType::Q5_K,
     DType::Q6_K,
     DType::IQ2_S,
     DType::IQ3_XXS,
@@ -235,7 +236,11 @@ impl Qwen4ExpModel {
         Self::load_gguf(
             backend,
             path,
-            Sidecars { draft, counts },
+            Sidecars {
+                draft,
+                counts,
+                ngram: None,
+            },
             config,
             opts,
             GgufPlacement::default(),
@@ -261,11 +266,27 @@ impl Qwen4ExpModel {
         placement: GgufPlacement,
     ) -> CoreResult<Self> {
         let mut opts = opts;
-        let file = GgufFile::open_shared(path).map_err(open_failure)?;
+        let file = if sidecars.ngram.is_some() {
+            GgufFile::open_shared_optional_splits(path).map_err(open_failure)?
+        } else {
+            GgufFile::open_shared(path).map_err(open_failure)?
+        };
         let binding = bind_qwen4exp(&file, config)?;
         let ngram = {
             let _tag = ledger::scope(MemTag::WeightsEmbedding);
-            open_ngram(backend, &file, &binding, config, opts)?
+            if let Some(ngram_path) = sidecars.ngram {
+                let ngram_file = GgufFile::open_shared(ngram_path).map_err(open_failure)?;
+                let table =
+                    ngram_file
+                        .get(NGRAM_TABLE)
+                        .ok_or_else(|| CoreError::ConfigMissing {
+                            key: NGRAM_TABLE.to_owned(),
+                        })?;
+                let bias = ngram_file.get(NGRAM_BIAS);
+                open_ngram_from(backend, &ngram_file, &table, bias.as_ref(), config, opts)?
+            } else {
+                open_ngram(backend, &file, &binding, config, opts)?
+            }
         };
         let expert_gate = binding
             .layers
@@ -275,7 +296,14 @@ impl Qwen4ExpModel {
         let (layers, experts) = (shape.n_layers(), shape.moe.experts);
         let source = Arc::new(GgufExperts::open(&file, layers, experts)?);
         let slots = gguf_slots(backend.as_ref(), &file, &source, experts, placement)?;
-        let mut weights = import(backend, &file, &binding, opts.pack_halves, slots.is_some())?;
+        let mut weights = import(
+            backend,
+            &file,
+            &binding,
+            shape,
+            opts.pack_halves,
+            slots.is_some(),
+        )?;
         // A block drafter drafts in a head's place, as on the trellis arm: the
         // sidecar is told apart by what it is, not by a second flag.
         let mut block = None;
@@ -303,11 +331,27 @@ impl Qwen4ExpModel {
                 backend,
                 &head,
                 &bound,
+                shape,
                 rank,
                 opts.pack_halves,
             )?);
             drop(bound);
             drop(head);
+            if let Some(list) = sidecars.counts {
+                narrow_draft_head(backend, &mut weights, list, config.shape().vocab)?;
+            }
+        } else if opts.spec.get() > 0 && config.has_embedded_draft() {
+            let _tag = ledger::scope(MemTag::DraftWeights);
+            let bound = bind_draft(&file, config)?;
+            let rank = config.shape().count(shiso_engine::shape::LayerKind::Attn);
+            weights.draft = Some(import_draft(
+                backend,
+                &file,
+                &bound,
+                shape,
+                rank,
+                opts.pack_halves,
+            )?);
             if let Some(list) = sidecars.counts {
                 narrow_draft_head(backend, &mut weights, list, config.shape().vocab)?;
             }
@@ -331,6 +375,7 @@ impl Qwen4ExpModel {
                 placement.reserve,
                 slots,
                 source.slot_bytes(),
+                experts,
             );
             let used = shape.moe.used;
             let stream = gguf_experts::open_stream(
@@ -397,7 +442,14 @@ impl Qwen4ExpModel {
             SparseStack::new(backend, config.shape().clone(), weights, opts, Some(ngram))?;
         if let mlx::ExpertResidency::Streamed { slots } = residency {
             let slots = if sized {
-                beside_stack(backend.as_ref(), free, reserve, slots, mlx::slot_bytes())
+                beside_stack(
+                    backend.as_ref(),
+                    free,
+                    reserve,
+                    slots,
+                    mlx::slot_bytes(),
+                    config.shape().moe.experts,
+                )
             } else {
                 slots
             };
@@ -589,7 +641,14 @@ impl Qwen4ExpModel {
             stream
         } else {
             let slots = if sized {
-                beside_stack(backend.as_ref(), free, reserve, slots, slot_bytes)
+                beside_stack(
+                    backend.as_ref(),
+                    free,
+                    reserve,
+                    slots,
+                    slot_bytes,
+                    config.shape().moe.experts,
+                )
             } else {
                 slots
             };
@@ -742,6 +801,9 @@ pub struct Sidecars<'a> {
     pub draft: Option<&'a Path>,
     /// The `id count` list a narrowed draft vocabulary is chosen from.
     pub counts: Option<&'a Path>,
+    /// An external GGUF file holding `per_layer_token_embd.weight` in place of
+    /// the checkpoint's own n-gram table shard.
+    pub ngram: Option<&'a Path>,
 }
 
 /// Where a GGUF load puts the routed expert banks.
@@ -785,6 +847,9 @@ fn gguf_slots(
         None => false,
     };
     let total = backend.memory_info().map_or(u64::MAX, |info| info.total);
+    let budget = backend
+        .host_available()
+        .map_or(total, |host| total.min(host));
     let banks = source.bank_bytes(experts);
     let stored: u64 = file
         .tensors()
@@ -794,7 +859,7 @@ fn gguf_slots(
         .sum();
     let rest = stored.saturating_sub(banks);
     let fixed = rest.saturating_add(placement.reserve);
-    if !sized && fixed.saturating_add(banks) <= total {
+    if !sized && fixed.saturating_add(banks) <= budget {
         return Ok(None);
     }
     let room = total.saturating_sub(fixed);
@@ -863,6 +928,7 @@ fn beside_stack(
     reserve: u64,
     slots: u32,
     slot_bytes: u64,
+    experts: u32,
 ) -> u32 {
     let after = backend.memory_info().map(|info| info.free);
     let (Some(device), Some(after)) = (before.device, after) else {
@@ -871,7 +937,7 @@ fn beside_stack(
     let slot_bytes = slot_bytes.max(1);
     let taken = device.saturating_sub(after);
     let give_back = u32::try_from(taken.div_ceil(slot_bytes)).unwrap_or(u32::MAX);
-    let floor = crate::qwen4exp::config::EXPERTS.min(slots);
+    let floor = experts.min(slots);
     let mut fitted = slots.saturating_sub(give_back);
     if fitted < slots {
         tracing::info!(
@@ -958,25 +1024,51 @@ fn open_ngram(
     config: &Qwen4ExpConfig,
     opts: SparseOptions,
 ) -> CoreResult<NgramTable> {
-    let ple = config.shape().ple.ok_or(CoreError::ShapeMismatch {
-        field: "n-gram slot",
-        expected: 1,
-        got: 0,
-    })?;
     let table = binding
         .ngram_table
         .as_ref()
         .ok_or_else(|| CoreError::ConfigMissing {
             key: NGRAM_TABLE.to_owned(),
         })?;
+    open_ngram_from(
+        backend,
+        file,
+        table,
+        binding.ngram_bias.as_ref(),
+        config,
+        opts,
+    )
+}
+
+/// Opens a streamed n-gram table from `file` given its table tensor and
+/// optional bias tensor.
+fn open_ngram_from(
+    backend: &Arc<dyn Backend>,
+    file: &GgufFile,
+    table: &TensorView<'_>,
+    ngram_bias: Option<&TensorView<'_>>,
+    config: &Qwen4ExpConfig,
+    opts: SparseOptions,
+) -> CoreResult<NgramTable> {
+    let ple = config.shape().ple.ok_or(CoreError::ShapeMismatch {
+        field: "n-gram slot",
+        expected: 1,
+        got: 0,
+    })?;
     // The container states the codec in the tensor's own type, which is why
-    // this is a lookup rather than a build-time choice: both codecs ship.
-    let row_type = if table.dtype == DType::Exl3Ngram6 {
-        PleRowType::TrellisK6
-    } else {
-        PleRowType::BlockNl4
+    // this is a lookup rather than a build-time choice.
+    let row_type = match table.dtype {
+        DType::Exl3Ngram6 => PleRowType::TrellisK6,
+        DType::Q8_0 => PleRowType::BlockQ8,
+        DType::IQ4_NL => PleRowType::BlockNl4,
+        _ => {
+            return Err(CoreError::Unsupported {
+                what: "an n-gram table stored in a format this family's loader does not decode",
+                backend: "qwen4exp",
+            });
+        }
     };
-    let bias = match (row_type, binding.ngram_bias.as_ref()) {
+    let bias = match (row_type, ngram_bias) {
         (PleRowType::TrellisK6, None) => {
             return Err(CoreError::ConfigMissing {
                 key: NGRAM_BIAS.to_owned(),
@@ -987,6 +1079,7 @@ fn open_ngram(
         // would read, and the tier below refuses it rather than carrying it.
         (
             PleRowType::BlockNl4
+            | PleRowType::BlockQ8
             | PleRowType::MlxAffine4
             | PleRowType::Fp8E4M3 { .. }
             | PleRowType::Nvfp4 { .. },
@@ -1062,6 +1155,7 @@ fn import_draft(
     backend: &Arc<dyn Backend>,
     file: &GgufFile,
     binding: &DraftBinding<'_>,
+    shape: &shiso_engine::sparse::shape::SparseShape,
     rank: u32,
     pack: bool,
 ) -> CoreResult<DraftHead> {
@@ -1084,14 +1178,14 @@ fn import_draft(
         fc_embed,
         fc_hidden,
         layer: SparseLayer {
-            attn_mix: import_mix(backend, file, &binding.layer.attn_mix, pack)?,
-            ffn_mix: import_mix(backend, file, &binding.layer.ffn_mix, pack)?,
+            attn_mix: import_mix(backend, file, &binding.layer.attn_mix, shape, pack)?,
+            ffn_mix: import_mix(backend, file, &binding.layer.ffn_mix, shape, pack)?,
             block: SparseBlock::Attn(import_attn(backend, file, roles)?),
             experts: import_experts(backend, file, &binding.layer.experts, pack, false)?,
             ngram: None,
             ordinal: rank,
         },
-        output_mix: import_mix(backend, file, &binding.output_mix, pack)?,
+        output_mix: import_mix(backend, file, &binding.output_mix, shape, pack)?,
         head: None,
     })
 }
@@ -1143,6 +1237,7 @@ fn import(
     backend: &Arc<dyn Backend>,
     file: &GgufFile,
     binding: &ModelBinding<'_>,
+    shape: &shiso_engine::sparse::shape::SparseShape,
     pack: bool,
     streamed: bool,
 ) -> CoreResult<SparseWeights> {
@@ -1156,7 +1251,7 @@ fn import(
                 gdn_rank += 1;
                 let _tag = ledger::scope(MemTag::WeightsRecurrent);
                 (
-                    SparseBlock::Recurrent(import_recurrent(backend, file, roles, pack)?),
+                    SparseBlock::Recurrent(import_recurrent(backend, file, roles, shape, pack)?),
                     rank,
                 )
             }
@@ -1168,8 +1263,8 @@ fn import(
             }
         };
         let mix = ledger::scope(MemTag::WeightsStreamMix);
-        let attn_mix = import_mix(backend, file, &layer.attn_mix, pack)?;
-        let ffn_mix = import_mix(backend, file, &layer.ffn_mix, pack)?;
+        let attn_mix = import_mix(backend, file, &layer.attn_mix, shape, pack)?;
+        let ffn_mix = import_mix(backend, file, &layer.ffn_mix, shape, pack)?;
         drop(mix);
         let experts = {
             let _tag = ledger::scope(MemTag::WeightsExperts);
@@ -1203,7 +1298,7 @@ fn import(
         .map(|view| weight(backend, file, view))
         .transpose()?;
     // The mix that folds the streams back into one row is part of the head.
-    let output_mix = import_mix(backend, file, &binding.output_mix, pack)?;
+    let output_mix = import_mix(backend, file, &binding.output_mix, shape, pack)?;
     Ok(SparseWeights {
         token_embd,
         lm_head,
@@ -1222,17 +1317,27 @@ fn import_mix(
     backend: &Arc<dyn Backend>,
     file: &GgufFile,
     roles: &MixRoles<'_>,
+    shape: &shiso_engine::sparse::shape::SparseShape,
     pack: bool,
 ) -> CoreResult<StreamMix> {
+    let (down, inject) = if roles.inject_fused {
+        let (d, inj) = split_rows(backend, file, &roles.down, shape.stream_rank, shape.streams)?;
+        (d, Some(inj))
+    } else {
+        (
+            projection(backend, file, &roles.down, pack)?,
+            roles
+                .inject
+                .as_ref()
+                .map(|view| projection(backend, file, view, pack))
+                .transpose()?,
+        )
+    };
     Ok(StreamMix {
         norm: vector(backend, file, &roles.norm)?,
-        down: projection(backend, file, &roles.down, pack)?,
+        down,
         up: projection(backend, file, &roles.up, pack)?,
-        inject: roles
-            .inject
-            .as_ref()
-            .map(|view| projection(backend, file, view, pack))
-            .transpose()?,
+        inject,
     })
 }
 
@@ -1317,19 +1422,119 @@ fn import_recurrent(
     backend: &Arc<dyn Backend>,
     file: &GgufFile,
     roles: &RecurrentRoles<'_>,
+    shape: &shiso_engine::sparse::shape::SparseShape,
     pack: bool,
 ) -> CoreResult<Recurrent> {
+    let (qkv, gate) = match &roles.gate {
+        Some(gate) => (
+            weight(backend, file, &roles.qkv)?,
+            weight(backend, file, gate)?,
+        ),
+        None => split_rows(
+            backend,
+            file,
+            &roles.qkv,
+            shape.gdn_in_dim(),
+            shape.gdn_v_dim(),
+        )?,
+    };
+    let (beta, alpha) = match &roles.alpha {
+        Some(alpha) => (
+            projection(backend, file, &roles.beta, pack)?,
+            projection(backend, file, alpha, pack)?,
+        ),
+        None => split_rows(
+            backend,
+            file,
+            &roles.beta,
+            shape.gdn.v_heads,
+            shape.gdn.v_heads,
+        )?,
+    };
     Ok(Recurrent {
-        qkv: weight(backend, file, &roles.qkv)?,
-        gate: weight(backend, file, &roles.gate)?,
-        alpha: projection(backend, file, &roles.alpha, pack)?,
-        beta: projection(backend, file, &roles.beta, pack)?,
+        qkv,
+        gate,
+        alpha,
+        beta,
         out: weight(backend, file, &roles.out)?,
         conv1d: vector(backend, file, &roles.conv1d)?,
         a: vector(backend, file, &roles.a)?,
         dt_bias: vector(backend, file, &roles.dt_bias)?,
         norm: vector(backend, file, &roles.norm)?,
     })
+}
+
+/// Splits a row-stacked `[in_dim, first_rows + second_rows]` weight tensor
+/// into two zero-copy [`Weight`] views over the same file mapping.
+fn split_rows(
+    backend: &Arc<dyn Backend>,
+    file: &GgufFile,
+    view: &TensorView<'_>,
+    first_rows: u32,
+    second_rows: u32,
+) -> CoreResult<(Weight, Weight)> {
+    if !SUPPORTED.contains(&view.dtype) {
+        return Err(CoreError::Unsupported {
+            what: "a weight stored in a format this family's loader does not accept",
+            backend: "qwen4exp",
+        });
+    }
+    let dims = view.shape.dims();
+    let in_dim = extent(dims.first().copied().unwrap_or(0))?;
+    let out_dim = extent(dims.get(1).copied().unwrap_or(1))?;
+    let want_out = first_rows.saturating_add(second_rows);
+    if out_dim != want_out {
+        return Err(CoreError::ShapeMismatch {
+            field: "fused weight output rows",
+            expected: u64::from(want_out),
+            got: u64::from(out_dim),
+        });
+    }
+    let first_bytes = Weight::payload_bytes(view.dtype, in_dim, first_rows)
+        .and_then(|b| usize::try_from(b).ok())
+        .ok_or(CoreError::ShapeMismatch {
+            field: "fused weight first slice",
+            expected: u64::from(first_rows),
+            got: u64::from(out_dim),
+        })?;
+    let second_bytes = Weight::payload_bytes(view.dtype, in_dim, second_rows)
+        .and_then(|b| usize::try_from(b).ok())
+        .ok_or(CoreError::ShapeMismatch {
+            field: "fused weight second slice",
+            expected: u64::from(second_rows),
+            got: u64::from(out_dim),
+        })?;
+    let range = range_of(file, view)?;
+    if first_bytes.saturating_add(second_bytes) != range.len() {
+        return Err(CoreError::ShapeMismatch {
+            field: "fused weight byte length",
+            expected: (first_bytes + second_bytes) as u64,
+            got: range.len() as u64,
+        });
+    }
+    let desc = desc_of(file, view)?;
+    let mapping = file.mapping_of(desc);
+    let mid = range.start + first_bytes;
+    let first = Weight::import(
+        backend,
+        view.dtype,
+        in_dim,
+        first_rows,
+        1,
+        Arc::clone(&mapping),
+        range.start..mid,
+    )?;
+    let second = Weight::import(
+        backend,
+        view.dtype,
+        in_dim,
+        second_rows,
+        1,
+        mapping,
+        mid..range.end,
+    )?;
+    release(backend, file, view, range)?;
+    Ok((first, second))
 }
 
 /// Moves the n-gram block to the device.
@@ -1442,26 +1647,45 @@ fn release(
     Ok(())
 }
 
-/// Imports one weight vector, which every format stores as plain `f32`.
+/// Imports one weight vector as single precision, widening half or brain-float
+/// vectors (such as `ple_conv1d.weight` when stored as `F16`) on load.
 fn vector(
     backend: &Arc<dyn Backend>,
     file: &GgufFile,
     view: &TensorView<'_>,
 ) -> CoreResult<DeviceBuffer> {
-    if view.dtype != DType::F32 {
-        return Err(CoreError::Unsupported {
-            what: "a norm or bias vector stored as anything but single precision",
-            backend: "qwen4exp",
-        });
-    }
     let range = range_of(file, view)?;
-    let buffer = import_host(
-        backend,
-        file.mapping_of(desc_of(file, view)?),
-        range.clone(),
-    )?;
-    release(backend, file, view, range)?;
-    Ok(buffer)
+    match view.dtype {
+        DType::F32 => {
+            let buffer = import_host(
+                backend,
+                file.mapping_of(desc_of(file, view)?),
+                range.clone(),
+            )?;
+            release(backend, file, view, range)?;
+            Ok(buffer)
+        }
+        DType::F16 | DType::BF16 => {
+            let mut widened = Vec::with_capacity(view.data.len() * 2);
+            for pair in view.data.as_chunks::<2>().0 {
+                let bits = u16::from_le_bytes(*pair);
+                let val = if view.dtype == DType::F16 {
+                    shiso_ple::codec::half_to_float(bits)
+                } else {
+                    f32::from_bits(u32::from(bits) << 16)
+                };
+                widened.extend_from_slice(&val.to_le_bytes());
+            }
+            let buffer = shiso_core::buffer::alloc(backend, widened.len() as u64)?;
+            backend.copy_h2d(buffer.view(), &widened)?;
+            release(backend, file, view, range)?;
+            Ok(buffer)
+        }
+        _ => Err(CoreError::Unsupported {
+            what: "a norm or bias vector stored as anything but single or half precision",
+            backend: "qwen4exp",
+        }),
+    }
 }
 
 /// The file range one bound tensor occupies.
