@@ -32,16 +32,21 @@ use crate::qwen4exp::config::{Qwen4ExpConfig, is_attention};
 pub struct MixRoles<'a> {
     /// Per-stream norm weight.
     pub norm: TensorView<'a>,
-    /// The contraction down to the low-rank vector.
+    /// The contraction down to the low-rank vector, or the fused
+    /// `[down | inject]` matrix when `inject_fused` is true.
     pub down: TensorView<'a>,
     /// The expansion back to the full stream width.
     pub up: TensorView<'a>,
-    /// The per-stream logits the matching combine injects.
+    /// The per-stream logits the matching combine injects, when stored as its
+    /// own tensor.
     ///
     /// Absent on the mix that collapses the streams for the vocabulary
-    /// projection: that one has no residual to inject back into, and an option
-    /// says so where a fourth required tensor would have to be invented.
+    /// projection, and absent when `inject_fused` is true (the injection rows
+    /// trail `down` in one contiguous matrix).
     pub inject: Option<TensorView<'a>>,
+    /// Whether `down` holds the contraction rows followed by the per-stream
+    /// injection rows (`blk.{il}.hc_{side}_down_inject.weight`).
+    pub inject_fused: bool,
 }
 
 /// The eight tensors one routed feed-forward reads.
@@ -94,17 +99,21 @@ pub struct AttnRoles<'a> {
 /// The nine tensors one recurrent slot reads.
 #[derive(Debug)]
 pub struct RecurrentRoles<'a> {
-    /// The fused query, key and value projection.
+    /// The fused query, key and value projection, or `[qkv | gate]` when
+    /// `gate` is `None`.
     pub qkv: TensorView<'a>,
-    /// The output gate's projection.
-    pub gate: TensorView<'a>,
+    /// The output gate's projection, or `None` when fused into `qkv`
+    /// (`blk.{il}.attn_qkv_gate.weight`).
+    pub gate: Option<TensorView<'a>>,
     /// The causal convolution's kernel.
     pub conv1d: TensorView<'a>,
     /// Per-head decay base.
     pub a: TensorView<'a>,
-    /// The decay projection.
-    pub alpha: TensorView<'a>,
-    /// The write-strength projection.
+    /// The decay projection, or `None` when fused into `beta`
+    /// (`blk.{il}.ssm_beta_alpha.weight`).
+    pub alpha: Option<TensorView<'a>>,
+    /// The write-strength projection, or `[beta | alpha]` when `alpha` is
+    /// `None`.
     pub beta: TensorView<'a>,
     /// Per-head decay bias.
     pub dt_bias: TensorView<'a>,
@@ -241,11 +250,23 @@ fn require<'a>(file: &'a GgufFile, name: &str) -> CoreResult<TensorView<'a>> {
 /// differs between the two: everything else about them is identical, which is
 /// why one function covers both.
 fn mix<'f>(file: &'f GgufFile, il: u32, side: &str) -> CoreResult<MixRoles<'f>> {
+    let norm = require(file, &format!("blk.{il}.hc_{side}_norm.weight"))?;
+    let up = require(file, &format!("blk.{il}.hc_{side}_up.weight"))?;
+    if let Some(fused) = file.get(&format!("blk.{il}.hc_{side}_down_inject.weight")) {
+        return Ok(MixRoles {
+            norm,
+            down: fused,
+            up,
+            inject: None,
+            inject_fused: true,
+        });
+    }
     Ok(MixRoles {
-        norm: require(file, &format!("blk.{il}.hc_{side}_norm.weight"))?,
+        norm,
         down: require(file, &format!("blk.{il}.hc_{side}_down.weight"))?,
-        up: require(file, &format!("blk.{il}.hc_{side}_up.weight"))?,
+        up,
         inject: Some(require(file, &format!("blk.{il}.hc_{side}_inject.weight"))?),
+        inject_fused: false,
     })
 }
 
@@ -272,13 +293,29 @@ fn attn(file: &GgufFile, il: u32) -> CoreResult<AttnRoles<'_>> {
 /// carry that prefix even though the block is a gated delta rule rather than a
 /// state-space model.
 fn recurrent(file: &GgufFile, il: u32) -> CoreResult<RecurrentRoles<'_>> {
+    let (qkv, gate) = if let Some(fused) = file.get(&format!("blk.{il}.attn_qkv_gate.weight")) {
+        (fused, None)
+    } else {
+        (
+            require(file, &format!("blk.{il}.attn_qkv.weight"))?,
+            Some(require(file, &format!("blk.{il}.attn_gate.weight"))?),
+        )
+    };
+    let (beta, alpha) = if let Some(fused) = file.get(&format!("blk.{il}.ssm_beta_alpha.weight")) {
+        (fused, None)
+    } else {
+        (
+            require(file, &format!("blk.{il}.ssm_beta.weight"))?,
+            Some(require(file, &format!("blk.{il}.ssm_alpha.weight"))?),
+        )
+    };
     Ok(RecurrentRoles {
-        qkv: require(file, &format!("blk.{il}.attn_qkv.weight"))?,
-        gate: require(file, &format!("blk.{il}.attn_gate.weight"))?,
+        qkv,
+        gate,
         conv1d: require(file, &format!("blk.{il}.ssm_conv1d.weight"))?,
         a: require(file, &format!("blk.{il}.ssm_a"))?,
-        alpha: require(file, &format!("blk.{il}.ssm_alpha.weight"))?,
-        beta: require(file, &format!("blk.{il}.ssm_beta.weight"))?,
+        alpha,
+        beta,
         dt_bias: require(file, &format!("blk.{il}.ssm_dt.bias"))?,
         norm: require(file, &format!("blk.{il}.ssm_norm.weight"))?,
         out: require(file, &format!("blk.{il}.ssm_out.weight"))?,
@@ -366,6 +403,7 @@ pub fn bind_qwen4exp<'f>(
             down: require(file, "output_hc_down.weight")?,
             up: require(file, "output_hc_up.weight")?,
             inject: None,
+            inject_fused: false,
         },
         layers,
         ngram_table: file.get(NGRAM_TABLE),
@@ -441,6 +479,7 @@ pub(crate) fn bind_draft<'f>(
             down: require(file, "mtp.hc_down.weight")?,
             up: require(file, "mtp.hc_up.weight")?,
             inject: None,
+            inject_fused: false,
         },
     })
 }
@@ -492,6 +531,7 @@ fn bind_nextn<'f>(file: &'f GgufFile, config: &Qwen4ExpConfig) -> CoreResult<Dra
             down: nextn("hc_head_down")?,
             up: nextn("hc_head_up")?,
             inject: None,
+            inject_fused: false,
         },
     })
 }

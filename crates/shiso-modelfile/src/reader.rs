@@ -565,7 +565,7 @@ impl GgufFile {
     /// [`GgufError::SplitUnsupported`] for a multi-file split; any other variant
     /// for a malformed metadata table or tensor directory.
     pub fn open(path: impl AsRef<Path>) -> GgufResult<Self> {
-        Self::open_with(path.as_ref(), false)
+        Self::open_with(path.as_ref(), false, false)
     }
 
     /// Opens a model file with a *shared* read-only mapping, the form a device
@@ -581,7 +581,21 @@ impl GgufFile {
     ///
     /// Same as [`GgufFile::open`].
     pub fn open_shared(path: impl AsRef<Path>) -> GgufResult<Self> {
-        Self::open_with(path.as_ref(), true)
+        Self::open_with(path.as_ref(), true, false)
+    }
+
+    /// Like [`GgufFile::open_shared`], but skips later split shards that are
+    /// absent on disk when `path` is named `<stem>-00001-of-<count>.gguf`.
+    ///
+    /// Used when an external sidecar file (such as an alternate n-gram table)
+    /// replaces a trailing shard so the replaced shard need not be downloaded.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`GgufFile::open_shared`], except missing trailing shards are
+    /// skipped rather than refused.
+    pub fn open_shared_optional_splits(path: impl AsRef<Path>) -> GgufResult<Self> {
+        Self::open_with(path.as_ref(), true, true)
     }
 
     /// The file's `general.architecture`, read without parsing the rest.
@@ -604,8 +618,8 @@ impl GgufFile {
         crate::metadata::find_str(&mut cursor, header.n_kv, "general.architecture")
     }
 
-    /// Shared body of the two openers.
-    fn open_with(path: &Path, shared: bool) -> GgufResult<Self> {
+    /// Shared body of the openers.
+    fn open_with(path: &Path, shared: bool, optional_splits: bool) -> GgufResult<Self> {
         let mapping = Arc::new(Mapping::open(path, shared)?);
         let file_len = mapping.len();
 
@@ -626,8 +640,8 @@ impl GgufFile {
         if let Some(count) = metadata.get_u32("split.count")
             && count > SINGLE_FILE
         {
-            let siblings =
-                split_siblings(path, count).ok_or(GgufError::SplitUnsupported { count })?;
+            let siblings = split_siblings(path, count, optional_splits)
+                .ok_or(GgufError::SplitUnsupported { count })?;
             for (n, sibling) in siblings.iter().enumerate() {
                 let part = Arc::new(Mapping::open(sibling, shared)?);
                 let mut cursor = Cursor::new(part.bytes());
@@ -802,17 +816,22 @@ impl GgufFile {
 }
 
 /// The later shards of the split whose first shard is `path`, when `path` is
-/// named `<stem>-00001-of-<count>.gguf` and every sibling exists beside it.
-fn split_siblings(path: &Path, count: u32) -> Option<Vec<PathBuf>> {
+/// named `<stem>-00001-of-<count>.gguf`. When `optional_splits` is false,
+/// every sibling must exist beside it; when true, absent siblings are skipped.
+fn split_siblings(path: &Path, count: u32, optional_splits: bool) -> Option<Vec<PathBuf>> {
     let name = path.file_name()?.to_str()?;
     let first = format!("-00001-of-{count:05}.gguf");
     let stem = name.strip_suffix(&first)?;
-    (2..=count)
-        .map(|n| {
-            let sibling = path.with_file_name(format!("{stem}-{n:05}-of-{count:05}.gguf"));
-            sibling.is_file().then_some(sibling)
-        })
-        .collect()
+    let mut found = Vec::with_capacity(count.saturating_sub(1) as usize);
+    for n in 2..=count {
+        let sibling = path.with_file_name(format!("{stem}-{n:05}-of-{count:05}.gguf"));
+        if sibling.is_file() {
+            found.push(sibling);
+        } else if !optional_splits {
+            return None;
+        }
+    }
+    Some(found)
 }
 
 /// Builds the name to directory-index map behind [`GgufFile::find`].

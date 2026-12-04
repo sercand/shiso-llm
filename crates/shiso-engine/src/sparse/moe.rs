@@ -1921,16 +1921,26 @@ fn ggml_tier(desc: &ExpertDesc, hidden: u32, inter: u32, groups: u32, device: De
         ggml::step_expert_lanes(inter, matmul::step_tier(device)),
     );
     match (prompt, step) {
-        ((Some(g), Some(d)), _) => GgmlTier {
-            gate_up: Some(g),
-            down: Some(d),
-            launches: [
-                ggml::gemm_gate_up_launch(inter, groups),
-                ggml::gemm_down_launch(hidden, groups),
-            ],
-            lanes: None,
-            half: true,
-        },
+        ((Some(g), Some(d)), _) => {
+            let tensor = matches!(device.prompt_matmul, matmul::PromptMatmul::Tensor);
+            GgmlTier {
+                gate_up: Some(g),
+                down: Some(d),
+                launches: if tensor {
+                    [
+                        ggml::gemm_gate_up_launch(inter, groups),
+                        ggml::gemm_down_launch(hidden, groups),
+                    ]
+                } else {
+                    [
+                        ggml::metal_gemm_gate_up_launch(inter, groups),
+                        ggml::metal_gemm_down_launch(hidden, groups),
+                    ]
+                },
+                lanes: None,
+                half: tensor,
+            }
+        }
         (_, (Some(g), Some(d))) => GgmlTier {
             gate_up: Some(g),
             down: Some(d),

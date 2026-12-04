@@ -720,7 +720,7 @@ pub fn load_model(
             // one does not, and a silent fallback would be a server that
             // decodes one token a step while an operator believes it is
             // speculating.
-            if args.spec_k > 0 && args.draft_model.is_none() {
+            if args.spec_k > 0 && args.draft_model.is_none() && !family.has_embedded_draft() {
                 return Err(FactoryError::Load(CoreError::ConfigMissing {
                     key: format!(
                         "--draft-model: --spec-k {} was asked for and this family's config \
@@ -1415,8 +1415,7 @@ fn sparse_prefill_rows(widest: usize) -> Result<u32, FactoryError> {
 #[must_use]
 pub fn takes_ngram(config: &HfConfig, path: &Path) -> bool {
     Qwen4ExpConfig::describes(config)
-        && path.is_dir()
-        && shiso_models::qwen4exp::exl3::is_exl3_dir(path)
+        && (!path.is_dir() || shiso_models::qwen4exp::exl3::is_exl3_dir(path))
 }
 
 /// The sparse family's single-container load: the checkpoint (or the first
@@ -1435,6 +1434,7 @@ fn load_qwen4exp_gguf(
         shiso_models::qwen4exp::Sidecars {
             draft: args.draft_model.as_deref(),
             counts: draft_vocab_of(args),
+            ngram: args.ngram.as_deref(),
         },
         family,
         sparse_options(args, opts, backend)?,

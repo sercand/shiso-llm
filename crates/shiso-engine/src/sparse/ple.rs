@@ -70,6 +70,9 @@ const NGRAM_BLOCK_ELEMS: u32 = 32;
 /// Bytes one such block occupies: a half-precision scale and sixteen packed
 /// pairs.
 const NGRAM_BLOCK_BYTES: u32 = 18;
+/// Bytes one `Q8_0` block occupies: a half-precision scale and thirty-two signed
+/// eight-bit weights.
+const NGRAM_Q8_BLOCK_BYTES: u32 = 34;
 /// Weights one `e4m3` group scale of an NVFP4 n-gram row covers.
 const NGRAM_NVFP4_GROUP: u32 = 16;
 
@@ -110,6 +113,9 @@ pub fn row_bytes(row: DType, head_dim: u32) -> Option<u32> {
     // group, gathered from three arrays into one row by the reader.
     if row == DType::MlxAffine4Gs32 {
         return Some(head_dim / 2 + head_dim / NGRAM_BLOCK_ELEMS * 4);
+    }
+    if row == DType::Q8_0 {
+        return Some(head_dim / NGRAM_BLOCK_ELEMS * NGRAM_Q8_BLOCK_BYTES);
     }
     Some(head_dim / NGRAM_BLOCK_ELEMS * NGRAM_BLOCK_BYTES)
 }
@@ -182,6 +188,7 @@ impl NgramTable {
         let want = match row {
             DType::Exl3Ngram6 => PleRowType::TrellisK6,
             DType::MlxAffine4Gs32 => PleRowType::MlxAffine4,
+            DType::Q8_0 => PleRowType::BlockQ8,
             _ => PleRowType::BlockNl4,
         };
         if want != stored {
@@ -553,6 +560,7 @@ pub const fn decode_entry(row: DType, head_dim: u32) -> Option<Entry> {
             }
         }
         DType::MlxAffine4Gs32 => Some(Entry::plain(MOD_PLE, "q4e_ple_dequant_affine_kernel")),
+        DType::Q8_0 => Some(Entry::plain(MOD_PLE, "q4e_ple_dequant_q8_0_kernel")),
         DType::Fp8E4M3 => Some(Entry::plain(MOD_MODELOPT, "q4e_ple_dequant_fp8_kernel")),
         DType::Nvfp4Gs16 => Some(Entry::plain(MOD_MODELOPT, "q4e_ple_dequant_nvfp4_kernel")),
         _ => Some(Entry::plain(MOD_PLE, "q4e_ple_dequant_kernel")),

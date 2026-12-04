@@ -807,17 +807,22 @@ fn ggml(
         });
     }
     if let Some(entry) = ggml_prompt(dtype, ggml::Stage::Gemm, device) {
+        let launch = match device.prompt_matmul {
+            PromptMatmul::Matrix => ggml::metal_gemm_rows_launch(out_dim, rows),
+            _ => ggml::gemm_rows_launch(out_dim, rows),
+        };
         return Ok(Projection::Ggml {
             entry,
-            launch: ggml::gemm_rows_launch(out_dim, rows),
+            launch,
             lanes: None,
         });
     }
-    if let Some(entry) = ggml_step(dtype, ggml::step_stage(rows).0, device) {
-        let lanes = ggml::step_lanes(in_dim, step_tier(device));
+    let tier = step_tier(device);
+    if let Some(entry) = ggml_step(dtype, ggml::step_stage_for(rows, tier).0, device) {
+        let lanes = ggml::step_lanes_for(in_dim, out_dim, tier);
         return Ok(Projection::Ggml {
             entry,
-            launch: ggml::step_launch(out_dim, rows, lanes),
+            launch: ggml::step_launch_for(out_dim, rows, lanes, tier),
             lanes: Some(lanes),
         });
     }
@@ -869,7 +874,12 @@ pub const fn step_tier(device: Device) -> ggml::StepTier {
 /// beside it.
 #[must_use]
 pub fn ggml_prompt(dtype: DType, stage: ggml::Stage, device: Device) -> Option<Entry> {
-    if device.row_invariant() && matches!(device.prompt_matmul, PromptMatmul::Tensor) {
+    if device.row_invariant()
+        && matches!(
+            device.prompt_matmul,
+            PromptMatmul::Tensor | PromptMatmul::Matrix
+        )
+    {
         ggml::entry(dtype, stage)
     } else {
         None
@@ -2639,7 +2649,7 @@ mod tests {
 
     #[test]
     fn a_block_quantized_weight_names_the_companion_this_build_does_not_carry() {
-        for dtype in [DType::Q4_K, DType::Q5_0] {
+        for dtype in [DType::Q4_0, DType::Q5_0] {
             let err = plan(dtype, 2_560, 2_560, 1, GPU)
                 .expect_err("no activation quantizer is vendored here");
             assert!(
@@ -2653,6 +2663,8 @@ mod tests {
     fn a_gguf_block_weight_and_a_wide_float_one_take_the_block_entries() {
         for dtype in [
             DType::Q8_0,
+            DType::Q4_K,
+            DType::Q5_K,
             DType::Q6_K,
             DType::IQ2_S,
             DType::IQ4_NL,

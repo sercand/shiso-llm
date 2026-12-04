@@ -246,6 +246,8 @@ one template body. The argument order is the Metal twin's:
 
 - `q4e_g_matvec_f32_kernel`
 - `q4e_g_matvec_q8_0_kernel`
+- `q4e_g_matvec_q4_k_kernel`
+- `q4e_g_matvec_q5_k_kernel`
 - `q4e_g_matvec_q6_k_kernel`
 - `q4e_g_matvec_iq3_xxs_kernel`
 - `q4e_g_matvec_iq4_nl_kernel`
@@ -254,6 +256,8 @@ one template body. The argument order is the Metal twin's:
 - `q4e_g_matvec_q2_0_kernel`
 - `q4e_g_experts_gate_up_f32_kernel`
 - `q4e_g_experts_gate_up_q8_0_kernel`
+- `q4e_g_experts_gate_up_q4_k_kernel`
+- `q4e_g_experts_gate_up_q5_k_kernel`
 - `q4e_g_experts_gate_up_q6_k_kernel`
 - `q4e_g_experts_gate_up_iq3_xxs_kernel`
 - `q4e_g_experts_gate_up_iq4_nl_kernel`
@@ -262,6 +266,8 @@ one template body. The argument order is the Metal twin's:
 - `q4e_g_experts_gate_up_q2_0_kernel`
 - `q4e_g_experts_down_f32_kernel`
 - `q4e_g_experts_down_q8_0_kernel`
+- `q4e_g_experts_down_q4_k_kernel`
+- `q4e_g_experts_down_q5_k_kernel`
 - `q4e_g_experts_down_q6_k_kernel`
 - `q4e_g_experts_down_iq3_xxs_kernel`
 - `q4e_g_experts_down_iq4_nl_kernel`
@@ -270,6 +276,8 @@ one template body. The argument order is the Metal twin's:
 - `q4e_g_experts_down_q2_0_kernel`
 - `q4e_g_embed_f32_kernel`
 - `q4e_g_embed_q8_0_kernel`
+- `q4e_g_embed_q4_k_kernel`
+- `q4e_g_embed_q5_k_kernel`
 - `q4e_g_embed_q6_k_kernel`
 - `q4e_g_embed_iq3_xxs_kernel`
 - `q4e_g_embed_iq4_nl_kernel`
@@ -300,6 +308,8 @@ entry takes its step twin's arguments; a step entry takes them and `lpr` last.
   verify pass, `lpr` lanes a row; gate/up units alternate the two matrices.
 
 - `q4e_g_gemm_q8_0_kernel`
+- `q4e_g_gemm_q4_k_kernel`
+- `q4e_g_gemm_q5_k_kernel`
 - `q4e_g_gemm_q6_k_kernel`
 - `q4e_g_gemm_iq3_xxs_kernel`
 - `q4e_g_gemm_iq4_nl_kernel`
@@ -307,6 +317,8 @@ entry takes its step twin's arguments; a step entry takes them and `lpr` last.
 - `q4e_g_gemm_iq4_xs_kernel`
 - `q4e_g_gemm_q2_0_kernel`
 - `q4e_g_experts_gemm_gate_up_q8_0_kernel`
+- `q4e_g_experts_gemm_gate_up_q4_k_kernel`
+- `q4e_g_experts_gemm_gate_up_q5_k_kernel`
 - `q4e_g_experts_gemm_gate_up_q6_k_kernel`
 - `q4e_g_experts_gemm_gate_up_iq3_xxs_kernel`
 - `q4e_g_experts_gemm_gate_up_iq4_nl_kernel`
@@ -314,6 +326,8 @@ entry takes its step twin's arguments; a step entry takes them and `lpr` last.
 - `q4e_g_experts_gemm_gate_up_iq4_xs_kernel`
 - `q4e_g_experts_gemm_gate_up_q2_0_kernel`
 - `q4e_g_experts_gemm_down_q8_0_kernel`
+- `q4e_g_experts_gemm_down_q4_k_kernel`
+- `q4e_g_experts_gemm_down_q5_k_kernel`
 - `q4e_g_experts_gemm_down_q6_k_kernel`
 - `q4e_g_experts_gemm_down_iq3_xxs_kernel`
 - `q4e_g_experts_gemm_down_iq4_nl_kernel`
@@ -322,6 +336,8 @@ entry takes its step twin's arguments; a step entry takes them and `lpr` last.
 - `q4e_g_experts_gemm_down_q2_0_kernel`
 - `q4e_g_step_matvec_f32_kernel`
 - `q4e_g_step_matvec_q8_0_kernel`
+- `q4e_g_step_matvec_q4_k_kernel`
+- `q4e_g_step_matvec_q5_k_kernel`
 - `q4e_g_step_matvec_q6_k_kernel`
 - `q4e_g_step_matvec_iq3_xxs_kernel`
 - `q4e_g_step_matvec_iq4_nl_kernel`
@@ -330,6 +346,8 @@ entry takes its step twin's arguments; a step entry takes them and `lpr` last.
 - `q4e_g_step_matvec_q2_0_kernel`
 - `q4e_g_step_matvec4_f32_kernel`
 - `q4e_g_step_matvec4_q8_0_kernel`
+- `q4e_g_step_matvec4_q4_k_kernel`
+- `q4e_g_step_matvec4_q5_k_kernel`
 - `q4e_g_step_matvec4_q6_k_kernel`
 - `q4e_g_step_matvec4_iq3_xxs_kernel`
 - `q4e_g_step_matvec4_iq4_nl_kernel`
@@ -337,6 +355,8 @@ entry takes its step twin's arguments; a step entry takes them and `lpr` last.
 - `q4e_g_step_matvec4_iq4_xs_kernel`
 - `q4e_g_step_matvec4_q2_0_kernel`
 - `q4e_g_step_gate_up_q8_0_kernel`
+- `q4e_g_step_gate_up_q4_k_kernel`
+- `q4e_g_step_gate_up_q5_k_kernel`
 - `q4e_g_step_gate_up_q6_k_kernel`
 - `q4e_g_step_gate_up_iq3_xxs_kernel`
 - `q4e_g_step_gate_up_iq4_nl_kernel`
@@ -344,6 +364,8 @@ entry takes its step twin's arguments; a step entry takes them and `lpr` last.
 - `q4e_g_step_gate_up_iq4_xs_kernel`
 - `q4e_g_step_gate_up_q2_0_kernel`
 - `q4e_g_step_down_q8_0_kernel`
+- `q4e_g_step_down_q4_k_kernel`
+- `q4e_g_step_down_q5_k_kernel`
 - `q4e_g_step_down_q6_k_kernel`
 - `q4e_g_step_down_iq3_xxs_kernel`
 - `q4e_g_step_down_iq4_nl_kernel`
@@ -389,6 +411,7 @@ entry takes its step twin's arguments; a step entry takes them and `lpr` last.
 ### `q4e_ple`
 
 - `q4e_ple_dequant_kernel`
+- `q4e_ple_dequant_q8_0_kernel`
 - `q4e_ple_dequant_exl3_kernel`
 - `q4e_ple_gated_value_kernel`
 - `q4e_ple_conv_kernel`
@@ -766,6 +789,7 @@ slower - when it cannot.
 | Kernel | Grid | Block | Dynamic shared memory |
 |---|---|---|---|
 | `q4e_ple_dequant_kernel` | `n_tok * n_heads` | `32` | `0` |
+| `q4e_ple_dequant_q8_0_kernel` | `n_tok * n_heads` | `32` | `0` |
 | `q4e_ple_dequant_exl3_kernel` | `n_tok * n_heads` | `160` | `0` |
 | `q4e_ple_gated_value_kernel` | `(n_tok, n_hc, 1)` | `256` | `0` |
 | `q4e_ple_conv_kernel` | `ceil(channels / 256)` | `256` | `0` |

@@ -48,6 +48,10 @@ pub const BLOCK_ELEMS: u32 = 32;
 /// scale, then thirty-two four-bit weights.
 pub const BLOCK_BYTES: u32 = 18;
 
+/// Bytes one `Q8_0` block occupies: a half-precision scale, then thirty-two
+/// signed eight-bit weights.
+pub const Q8_BLOCK_BYTES: u32 = 34;
+
 /// Bits one weight of the trellis codec occupies.
 pub const TRELLIS_BITS: u32 = 6;
 
@@ -76,6 +80,7 @@ pub const fn row_bytes(params: &PleParams) -> u32 {
     match params.row_type() {
         PleRowType::TrellisK6 => 2 + params.head_dim() * TRELLIS_BITS / 8,
         PleRowType::BlockNl4 => params.head_dim() / BLOCK_ELEMS * BLOCK_BYTES,
+        PleRowType::BlockQ8 => params.head_dim() / BLOCK_ELEMS * Q8_BLOCK_BYTES,
         // Codes at four bits, then one scale and one bias per group, both
         // brain floats.
         PleRowType::MlxAffine4 => params.head_dim() / 2 + params.head_dim() / BLOCK_ELEMS * 4,
@@ -204,6 +209,7 @@ pub fn dequant_row(params: &PleParams, src: &[u8], head: u32, dst: &mut [f32]) -
     match params.row_type() {
         PleRowType::TrellisK6 => decode_trellis(params, src, head, dst),
         PleRowType::BlockNl4 => decode_block(src, width, dst),
+        PleRowType::BlockQ8 => decode_q8(src, width, dst),
         PleRowType::MlxAffine4 => decode_affine(src, width, dst),
         PleRowType::Fp8E4M3 { scale_bits } => {
             let scale = f32::from_bits(scale_bits);
@@ -322,6 +328,20 @@ fn decode_block(src: &[u8], width: usize, dst: &mut [f32]) {
             let q = blk[2 + j];
             out[j] = scale * f32::from(NL_LEVELS[(q & 0x0F) as usize]);
             out[j + 16] = scale * f32::from(NL_LEVELS[(q >> 4) as usize]);
+        }
+    }
+}
+
+/// The `Q8_0` codec: a half-precision scale per thirty-two weights, followed by
+/// thirty-two signed eight-bit weights.
+fn decode_q8(src: &[u8], width: usize, dst: &mut [f32]) {
+    let blocks = width / BLOCK_ELEMS as usize;
+    for b in 0..blocks {
+        let blk = &src[b * Q8_BLOCK_BYTES as usize..];
+        let scale = half_to_float(u16::from_le_bytes([blk[0], blk[1]]));
+        let out = &mut dst[b * BLOCK_ELEMS as usize..];
+        for j in 0..BLOCK_ELEMS as usize {
+            out[j] = scale * f32::from(blk[2 + j].cast_signed());
         }
     }
 }
