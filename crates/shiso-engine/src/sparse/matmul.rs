@@ -807,17 +807,22 @@ fn ggml(
         });
     }
     if let Some(entry) = ggml_prompt(dtype, ggml::Stage::Gemm, device) {
+        let launch = match device.prompt_matmul {
+            PromptMatmul::Matrix => ggml::metal_gemm_rows_launch(out_dim, rows),
+            _ => ggml::gemm_rows_launch(out_dim, rows),
+        };
         return Ok(Projection::Ggml {
             entry,
-            launch: ggml::gemm_rows_launch(out_dim, rows),
+            launch,
             lanes: None,
         });
     }
-    if let Some(entry) = ggml_step(dtype, ggml::step_stage(rows).0, device) {
-        let lanes = ggml::step_lanes(in_dim, step_tier(device));
+    let tier = step_tier(device);
+    if let Some(entry) = ggml_step(dtype, ggml::step_stage_for(rows, tier).0, device) {
+        let lanes = ggml::step_lanes_for(in_dim, out_dim, tier);
         return Ok(Projection::Ggml {
             entry,
-            launch: ggml::step_launch(out_dim, rows, lanes),
+            launch: ggml::step_launch_for(out_dim, rows, lanes, tier),
             lanes: Some(lanes),
         });
     }
@@ -869,7 +874,12 @@ pub const fn step_tier(device: Device) -> ggml::StepTier {
 /// beside it.
 #[must_use]
 pub fn ggml_prompt(dtype: DType, stage: ggml::Stage, device: Device) -> Option<Entry> {
-    if device.row_invariant() && matches!(device.prompt_matmul, PromptMatmul::Tensor) {
+    if device.row_invariant()
+        && matches!(
+            device.prompt_matmul,
+            PromptMatmul::Tensor | PromptMatmul::Matrix
+        )
+    {
         ggml::entry(dtype, stage)
     } else {
         None

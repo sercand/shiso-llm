@@ -368,15 +368,23 @@ impl Qwen4ExpModel {
         if let Some(parts) = block {
             stack.bind_block_drafter(parts)?;
         }
+        let auto_slots = matches!(
+            placement.residency,
+            None | Some(mlx::ExpertResidency::Streamed { slots: 0 })
+        );
         if let Some(slots) = slots {
-            let slots = beside_stack(
-                backend.as_ref(),
-                free,
-                placement.reserve,
-                slots,
-                source.slot_bytes(),
-                experts,
-            );
+            let slots = if auto_slots {
+                beside_stack(
+                    backend.as_ref(),
+                    free,
+                    placement.reserve,
+                    slots,
+                    source.slot_bytes(),
+                    experts,
+                )
+            } else {
+                slots
+            };
             let used = shape.moe.used;
             let stream = gguf_experts::open_stream(
                 backend,

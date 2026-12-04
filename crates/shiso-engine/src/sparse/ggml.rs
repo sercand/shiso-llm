@@ -210,6 +210,45 @@ pub const fn gemm_down_launch(out_dim: u32, groups: u32) -> Launch {
     )
 }
 
+/// Output rows a Metal simdgroup-matrix dense/down prompt tile covers (`Q4E_MG_BN`).
+pub const METAL_GEMM_BN: u32 = 64;
+/// Activation rows a Metal simdgroup-matrix prompt tile covers (`Q4E_MG_BM`).
+pub const METAL_GEMM_BM: u32 = 32;
+
+/// Dense prompt launch for Metal's `simdgroup_float8x8` tile (`32 x 64`).
+#[must_use]
+pub const fn metal_gemm_rows_launch(out_dim: u32, rows: u32) -> Launch {
+    Launch::new(
+        Extent3::new(
+            out_dim.div_ceil(METAL_GEMM_BN),
+            rows.div_ceil(METAL_GEMM_BM),
+            1,
+        ),
+        128,
+        0,
+    )
+}
+
+/// Routed gate/up prompt launch for Metal's `simdgroup_float8x8` tile (`32` rows of each).
+#[must_use]
+pub const fn metal_gemm_gate_up_launch(out_dim: u32, groups: u32) -> Launch {
+    Launch::new(
+        Extent3::new(out_dim.div_ceil(METAL_GEMM_BN / 2), groups, 1),
+        128,
+        0,
+    )
+}
+
+/// Routed down prompt launch for Metal's `simdgroup_float8x8` tile (`64` output rows).
+#[must_use]
+pub const fn metal_gemm_down_launch(out_dim: u32, groups: u32) -> Launch {
+    Launch::new(
+        Extent3::new(out_dim.div_ceil(METAL_GEMM_BN), groups, 1),
+        128,
+        0,
+    )
+}
+
 /// Warps a step block runs (`Q4E_GS_WARPS`).
 pub const STEP_WARPS: u32 = 4;
 /// Activation rows a step pass carries (`Q4E_GS_COLS`).
@@ -317,6 +356,57 @@ pub const fn step_stage(rows: u32) -> (Stage, u32) {
     } else {
         (Stage::StepMatvec, 1)
     }
+}
+
+/// Lanes a dense step projection gives one output row for a specific shape.
+///
+/// On [`StepTier::Packed`] (Metal), narrow outputs (`out_dim <= 64`) over wide
+/// contractions take multiple simdgroups per row so the GPU is not starved to
+/// one threadgroup, and contractions of at least 256 weights take at least 8
+/// lanes so 8 lanes collaborate on each 32-weight sub-block with coalesced
+/// loads. The choice depends only on `(in_dim, out_dim)`, never on `rows`, so
+/// verify rows remain bit-identical to single-token decode.
+#[must_use]
+pub const fn step_lanes_for(in_dim: u32, out_dim: u32, tier: StepTier) -> u32 {
+    if matches!(tier, StepTier::Packed) {
+        if out_dim <= 64 && in_dim >= 4096 {
+            32 * STEP_WARPS
+        } else if out_dim <= 64 && in_dim >= 2048 {
+            32 * (STEP_WARPS / 2)
+        } else {
+            let base = packed_lanes(in_dim);
+            if in_dim >= 256 && base < 8 { 8 } else { base }
+        }
+    } else {
+        step_lanes(in_dim, tier)
+    }
+}
+
+/// Output rows a unit of a dense step entry covers at `rows` activation rows
+/// for `tier`, and the stage that covers them.
+///
+/// [`StepTier::Packed`] (Metal) always takes [`Stage::StepMatvec`] (`R = 1`):
+/// `StepMatvec4` reduces parallelism 4x and increases register pressure on
+/// Apple Silicon across all tested shapes.
+#[must_use]
+pub const fn step_stage_for(rows: u32, tier: StepTier) -> (Stage, u32) {
+    if matches!(tier, StepTier::Packed) {
+        (Stage::StepMatvec, 1)
+    } else {
+        step_stage(rows)
+    }
+}
+
+/// The dense step launch over `rows` activation rows at `lpr` lanes a row for
+/// `tier`.
+#[must_use]
+pub const fn step_launch_for(out_dim: u32, rows: u32, lpr: u32, tier: StepTier) -> Launch {
+    let per_block = STEP_WARPS * 32 / lpr * step_stage_for(rows, tier).1;
+    Launch::new(
+        Extent3::new(out_dim.div_ceil(per_block), rows.div_ceil(STEP_COLS), 1),
+        32 * STEP_WARPS,
+        0,
+    )
 }
 
 /// The dense step launch over `rows` activation rows at `lpr` lanes a row.
