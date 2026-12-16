@@ -28,6 +28,8 @@ pub mod config;
 pub(crate) mod error;
 /// fal.ai image request and response conversion.
 pub(crate) mod fal;
+/// The pictures, mask and markup of an image request, for converting targets.
+pub(crate) mod image_inputs;
 /// Rate and usage limits.
 pub(crate) mod limits;
 /// Request logging and analytics sink.
@@ -40,6 +42,8 @@ pub(crate) mod multipart;
 pub mod providers;
 /// Request proxy handler and upstream dispatch.
 pub(crate) mod proxy;
+/// Runware image request and response conversion.
+pub(crate) mod runware;
 /// Fair queuing and gang scheduling.
 pub(crate) mod sched;
 /// Shared application state.

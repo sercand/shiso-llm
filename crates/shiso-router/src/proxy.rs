@@ -21,11 +21,13 @@ use crate::catalog::{ImageApi, OnShedWithoutFallback};
 use crate::config::BackendKind;
 use crate::error::AppError;
 use crate::fal::{self, FalOp};
+use crate::image_inputs::ImageInputs;
 use crate::logging::{LogRow, LogSink};
 use crate::multipart;
 use crate::providers::{
     AuthContext, FailureClass, ProviderConfig, ProviderDriver, poll_backend_budget, session_uuid,
 };
+use crate::runware::{self, Progress};
 use crate::sched::SlotGuard;
 use crate::state::AppState;
 use crate::tee::{Dialect, LogContext, TeeDesc, TeeStream, UsageAccumulator};
@@ -628,24 +630,48 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
             .is_grouped()
             .then_some(backend.max_tokens_cap)
             .flatten();
-        // A fal target answers in its own shape; `fal_b64` records that the
-        // response must be converted back, and how.
-        let mut fal_b64: Option<bool> = None;
-        let mut fal_url: Option<Url> = None;
+        // A fal or Runware target answers in its own shape; `reshape`
+        // records that the response must be converted back, and how.
+        let mut reshape: Option<Reshape> = None;
+        let mut direct_url: Option<Url> = None;
         let driver = backend.provider_type.driver();
         let needs_decoration = driver.needs_body_decoration(&backend.provider_config, &path);
-        let (upstream_path, out_body) = if target.image_api == ImageApi::Fal
+        let converts_images = matches!(target.image_api, ImageApi::Fal | ImageApi::Runware)
             && matches!(
                 path.as_str(),
                 "/v1/images" | "/v1/images/generations" | "/v1/images/edits"
-            ) {
-            if form_model.is_some() {
-                let e = AppError::BadRequest(
-                    "this model takes JSON image requests, not multipart; send images as image_url"
-                        .into(),
-                );
-                return Err(reject(&state, row, started, e, tracer.as_deref()));
-            }
+            );
+        if converts_images && form_model.is_some() {
+            let e = AppError::BadRequest(
+                "this model takes JSON image requests, not multipart; send images as image_url"
+                    .into(),
+            );
+            return Err(reject(&state, row, started, e, tracer.as_deref()));
+        }
+        let (upstream_path, out_body) = if converts_images && target.image_api == ImageApi::Runware
+        {
+            // Runware names the model in the task, by its own id; the
+            // target's `model` is where the operator writes it.
+            let model_id = rename.unwrap_or(probe.model.as_str());
+            let task = Uuid::new_v4();
+            let rw = match runware::convert_request(&path, &body, model_id, task) {
+                Ok(r) => r,
+                Err(e) => return Err(reject(&state, row, started, e, tracer.as_deref())),
+            };
+            // One endpoint serves every task: the base URL itself.
+            direct_url = Some(
+                target
+                    .url
+                    .clone()
+                    .unwrap_or_else(|| backend.base_url_for(kind).clone()),
+            );
+            reshape = Some(Reshape::Runware {
+                want_b64: rw.want_b64,
+                task,
+                poll_headers: HeaderMap::new(),
+            });
+            (path.as_str(), rw.body)
+        } else if converts_images {
             let fal = match fal::convert_request(&path, &body) {
                 Ok(f) => f,
                 Err(e) => return Err(reject(&state, row, started, e, tracer.as_deref())),
@@ -661,8 +687,10 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
                 ));
                 return Err(reject(&state, row, started, e, tracer.as_deref()));
             };
-            fal_b64 = Some(fal.want_b64);
-            fal_url = Some(endpoint);
+            reshape = Some(Reshape::Fal {
+                want_b64: fal.want_b64,
+            });
+            direct_url = Some(endpoint);
             (path.as_str(), fal.body)
         } else if path == "/v1/images" && target.image_api == ImageApi::Openai {
             match convert_openrouter_image_to_openai(&body, rename) {
@@ -690,7 +718,7 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
             (path.as_str(), b)
         };
 
-        let url = match fal_url.as_ref().or(target.url.as_ref()) {
+        let url = match direct_url.as_ref().or(target.url.as_ref()) {
             Some(u) => u.clone(),
             None => match join_url(backend.base_url_for(kind), upstream_path) {
                 Ok(u) => u,
@@ -705,15 +733,22 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
             session_key.as_deref(),
             resolved_uuid,
         );
-        if fal_b64.is_some() {
-            // fal authenticates with `Key <secret>`, not a bearer token; keep
-            // this override for legacy `generic` backends with `image_api = fal`.
-            out_headers.remove(header::AUTHORIZATION);
-            if let Some(key) = &backend.api_key {
-                let mut value = HeaderValue::try_from(format!("Key {key}")).expect("valid key");
-                value.set_sensitive(true);
-                out_headers.insert(header::AUTHORIZATION, value);
+        match &mut reshape {
+            Some(Reshape::Fal { .. }) => {
+                // fal authenticates with `Key <secret>`, not a bearer token;
+                // keep this override for legacy `generic` backends with
+                // `image_api = fal`.
+                out_headers.remove(header::AUTHORIZATION);
+                if let Some(key) = &backend.api_key {
+                    let mut value = HeaderValue::try_from(format!("Key {key}")).expect("valid key");
+                    value.set_sensitive(true);
+                    out_headers.insert(header::AUTHORIZATION, value);
+                }
             }
+            // A task that outlives Runware's synchronous window is polled
+            // with the same credentials.
+            Some(Reshape::Runware { poll_headers, .. }) => *poll_headers = out_headers.clone(),
+            None => {}
         }
         if let Some(t) = &tracer {
             t.upstream_request(
@@ -724,7 +759,11 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
                 out_body != body,
             );
         }
-        let request = state.http.post(url).headers(out_headers).body(out_body);
+        let request = state
+            .http
+            .post(url.clone())
+            .headers(out_headers)
+            .body(out_body);
 
         // Admission: the group's lease (for a grouped backend) and then a
         // free concurrency slot. The guard is dropped by every path out of
@@ -782,17 +821,17 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
                         .pin_session(model, sk, &backend.name, Instant::now());
                 }
 
-                // fal's success body is rewritten to the OpenAI image shape
-                // before the tee sees it, so image counting and billing read
-                // what the client receives.
-                let resp = match fal_b64 {
-                    Some(want_b64) => match fal_to_openai_response(resp, want_b64).await {
+                // A fal or Runware success body is rewritten to the OpenAI
+                // image shape before the tee sees it, so image counting and
+                // billing read what the client receives.
+                let resp = match &reshape {
+                    Some(how) => match reshape_response(&state.http, &url, how, resp).await {
                         Ok(r) => r,
                         Err((e, images)) => {
                             drop(slot);
-                            // fal produced and charged for these
-                            // pictures; bill them even though the
-                            // client gets an error.
+                            // The provider produced and charged for these
+                            // pictures; bill them even though the client
+                            // gets an error.
                             let mut row = row;
                             row.backend = Some(backend.name.clone());
                             row.image_count = images;
@@ -1416,6 +1455,147 @@ fn prepare_body(body: &Bytes, edits: &BodyEdits<'_>) -> Result<Bytes, AppError> 
     ))
 }
 
+/// How long a Runware task that outlived the synchronous window is polled
+/// before the client gets a 502. GPT Image at its highest quality has been
+/// documented at about a minute, and the window is two, so a task still
+/// running at ten has stalled.
+const RUNWARE_POLL_LIMIT: Duration = Duration::from_secs(600);
+
+/// The longest gap between two Runware polls. The first is a second, and
+/// each gap doubles up to this, as Runware's polling guide recommends.
+const RUNWARE_POLL_MAX_GAP: Duration = Duration::from_secs(8);
+
+/// How a converting target's success body is rebuilt for the client.
+enum Reshape {
+    /// fal's `{images}`.
+    Fal {
+        /// The client asked for base64.
+        want_b64: bool,
+    },
+    /// Runware's task rows, polled for while the task is still running.
+    Runware {
+        /// The client asked for base64.
+        want_b64: bool,
+        /// The task the request created.
+        task: Uuid,
+        /// The upstream request's headers, credentials included.
+        poll_headers: HeaderMap,
+    },
+}
+
+/// Rebuilds a successful fal or Runware response as the OpenAI image
+/// response. On failure the error carries the number of pictures the
+/// provider reported, so the log row still bills what it charged.
+async fn reshape_response(
+    http: &reqwest::Client,
+    url: &Url,
+    how: &Reshape,
+    resp: reqwest::Response,
+) -> Result<reqwest::Response, (AppError, Option<i64>)> {
+    match how {
+        Reshape::Fal { want_b64 } => fal_to_openai_response(resp, *want_b64).await,
+        Reshape::Runware {
+            want_b64,
+            task,
+            poll_headers,
+        } => {
+            let poll = RunwarePoll {
+                http,
+                url,
+                headers: poll_headers,
+                task: *task,
+            };
+            runware_to_openai_response(resp, *want_b64, &poll).await
+        }
+    }
+}
+
+/// Where and how to ask Runware for a task's results.
+struct RunwarePoll<'a> {
+    http: &'a reqwest::Client,
+    url: &'a Url,
+    headers: &'a HeaderMap,
+    task: Uuid,
+}
+
+/// Buffers a successful Runware response and rebuilds it as the OpenAI
+/// image response. A task still running after Runware's synchronous window
+/// comes back as `processing`; it is polled with `getResponse` until it
+/// finishes or [`RUNWARE_POLL_LIMIT`] passes.
+async fn runware_to_openai_response(
+    resp: reqwest::Response,
+    want_b64: bool,
+    poll: &RunwarePoll<'_>,
+) -> Result<reqwest::Response, (AppError, Option<i64>)> {
+    let read_err = |e: reqwest::Error| {
+        (
+            AppError::BadGateway(format!("reading Runware response: {e}")),
+            None,
+        )
+    };
+    let mut body = resp.bytes().await.map_err(read_err)?;
+    let deadline = Instant::now() + RUNWARE_POLL_LIMIT;
+    let mut gap = Duration::from_secs(1);
+    loop {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        match runware::read_response(&body, poll.task, want_b64, now) {
+            Ok(Progress::Done(converted)) => {
+                let rebuilt = axum::http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(converted)
+                    .map_err(|e| {
+                        (
+                            AppError::Internal(format!("rebuilding Runware response: {e}")),
+                            None,
+                        )
+                    })?;
+                return Ok(reqwest::Response::from(rebuilt));
+            }
+            Ok(Progress::Processing) => {}
+            Err(e) => return Err((e, runware::image_count(&body))),
+        }
+        if Instant::now() + gap > deadline {
+            return Err((
+                AppError::BadGateway(format!(
+                    "Runware task {} still processing after {}s",
+                    poll.task,
+                    RUNWARE_POLL_LIMIT.as_secs()
+                )),
+                None,
+            ));
+        }
+        tracing::debug!(task = %poll.task, gap_ms = gap.as_millis(), "Runware task still processing");
+        tokio::time::sleep(gap).await;
+        gap = (gap * 2).min(RUNWARE_POLL_MAX_GAP);
+        let resp = poll
+            .http
+            .post(poll.url.clone())
+            .headers(poll.headers.clone())
+            .body(runware::poll_body(poll.task))
+            .send()
+            .await
+            .map_err(|e| {
+                (
+                    AppError::BadGateway(format!("polling Runware task {}: {e}", poll.task)),
+                    None,
+                )
+            })?;
+        let status = resp.status();
+        body = resp.bytes().await.map_err(read_err)?;
+        if !status.is_success() {
+            let text = String::from_utf8_lossy(&body[..body.len().min(512)]).into_owned();
+            return Err((
+                AppError::BadGateway(format!(
+                    "polling Runware task {}: HTTP {status}: {text}",
+                    poll.task
+                )),
+                None,
+            ));
+        }
+    }
+}
+
 /// Buffers a successful fal response and rebuilds it as the OpenAI image
 /// response the client asked for. On failure the error carries the number
 /// of pictures fal reported, so the log row still bills what fal charged.
@@ -1451,7 +1631,8 @@ async fn fal_to_openai_response(
 
 /// Translates an OpenRouter `POST /v1/images` JSON body into OpenAI's
 /// `POST /v1/images/generations` (when `input_references` is absent or empty)
-/// or `POST /v1/images/edits` (when `input_references` is non-empty).
+/// or `POST /v1/images/edits` (when `input_references` is non-empty, with
+/// any `mask` or `markup` in OpenAI's `{image_url}` shape).
 fn convert_openrouter_image_to_openai(
     body: &Bytes,
     rename: Option<&str>,
@@ -1469,30 +1650,27 @@ fn convert_openrouter_image_to_openai(
         );
     }
 
-    let upstream_path = match obj.remove("input_references") {
-        Some(serde_json::Value::Array(refs)) if !refs.is_empty() => {
-            let mut images = Vec::with_capacity(refs.len());
-            for (idx, item) in refs.into_iter().enumerate() {
-                let url = extract_content_part_image_url(&item).ok_or_else(|| {
-                    AppError::BadRequest(format!("input_references[{idx}] must have image_url.url"))
-                })?;
-                images.push(serde_json::json!({ "image_url": url }));
+    let inputs = ImageInputs::read("/v1/images", obj, "OpenAI")?;
+    for key in ["input_references", "mask", "markup"] {
+        obj.remove(key);
+    }
+    let upstream_path = if inputs.images.is_empty() {
+        "/v1/images/generations"
+    } else {
+        let images = inputs
+            .images
+            .into_iter()
+            .map(|url| serde_json::json!({ "image_url": url }))
+            .collect();
+        obj.insert("images".to_string(), serde_json::Value::Array(images));
+        // OpenAI's edit takes both in the bare `{image_url}` shape of its
+        // `images` items.
+        for (key, url) in [("mask", inputs.mask), ("markup", inputs.markup)] {
+            if let Some(url) = url {
+                obj.insert(key.to_string(), serde_json::json!({ "image_url": url }));
             }
-            obj.insert("images".to_string(), serde_json::Value::Array(images));
-            if let Some(markup) = obj.remove("markup")
-                && let Some(url) = extract_content_part_image_url(&markup)
-            {
-                obj.insert(
-                    "markup".to_string(),
-                    serde_json::json!({ "image_url": url }),
-                );
-            }
-            "/v1/images/edits"
         }
-        _ => {
-            obj.remove("markup");
-            "/v1/images/generations"
-        }
+        "/v1/images/edits"
     };
 
     // Map OpenRouter aspect_ratio to an OpenAI pixel size when size is unset.

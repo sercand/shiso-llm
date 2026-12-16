@@ -6054,6 +6054,406 @@ async fn fal_unconvertible_success_is_502_and_counted() {
     assert_eq!(rows[0]["backend"], "fal");
 }
 
+/// Answers a Runware task POST with `rows`, each stamped with the
+/// request's own `taskUUID` (which the router generates per request), so a
+/// mock can answer without knowing it in advance.
+struct RunwareEcho {
+    status: u16,
+    rows: serde_json::Value,
+}
+
+impl wiremock::Respond for RunwareEcho {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let sent: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        let task = sent[0]["taskUUID"].clone();
+        let rows: Vec<serde_json::Value> = self
+            .rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let mut r = r.clone();
+                r["taskUUID"] = task.clone();
+                r
+            })
+            .collect();
+        ResponseTemplate::new(self.status).set_body_json(serde_json::json!({ "data": rows }))
+    }
+}
+
+/// A router with one backend at `<mock>/v1` whose target speaks Runware,
+/// serving `rw-image` as the Runware model `openai:gpt-image@2.6-sunburst`.
+/// (A config file seeds only generic backends; the `runware` provider type
+/// is covered through the admin API below.)
+async fn runware_router(mock: &MockServer) -> (TestRouter, String) {
+    let config = backend_toml("rw", &format!("{}/v1", mock.uri()), "rk")
+        + "[[models]]\nname = \"rw-image\"\n\
+           [[models.targets]]\nbackend = \"rw\"\nimage_api = \"runware\"\n\
+           model = \"openai:gpt-image@2.6-sunburst\"\npricing = { per_image = 0.25 }\n";
+    let router = TestRouter::start(&config).await;
+    let (token, _) = router.create_token().await;
+    (router, token)
+}
+
+/// The one task the router sent to the mock, without its random UUID.
+async fn sent_runware_task(mock: &MockServer) -> serde_json::Value {
+    let reqs = mock.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    let mut task = body[0].clone();
+    let uuid = task.as_object_mut().unwrap().remove("taskUUID").unwrap();
+    uuid::Uuid::parse_str(uuid.as_str().unwrap()).expect("taskUUID must be a UUID");
+    task
+}
+
+/// OpenAI generations to a Runware target: bearer auth on the base URL, one
+/// `imageInference` task, base64 rows relayed as `b64_json`, billed per
+/// picture.
+#[tokio::test]
+async fn runware_generate_b64() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1"))
+        .and(header("authorization", "Bearer rk"))
+        .respond_with(RunwareEcho {
+            status: 200,
+            rows: serde_json::json!([
+                {"taskType":"imageInference","imageUUID":"a","imageBase64Data":"QUJD"},
+                {"taskType":"imageInference","imageUUID":"b","imageBase64Data":"REVG"}
+            ]),
+        })
+        .mount(&mock)
+        .await;
+    let (router, token) = runware_router(&mock).await;
+    let resp = post_json(
+        &router,
+        &token,
+        "/v1/images/generations",
+        r#"{"model":"rw-image","prompt":"a fox","n":2,"size":"1536x1024","quality":"high"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        v["data"],
+        serde_json::json!([{"b64_json":"QUJD"},{"b64_json":"REVG"}])
+    );
+    assert_eq!(
+        sent_runware_task(&mock).await,
+        serde_json::json!({
+            "taskType": "imageInference",
+            "model": "openai:gpt-image@2.6-sunburst",
+            "outputType": "base64Data",
+            "outputFormat": "PNG",
+            "positivePrompt": "a fox",
+            "numberResults": 2,
+            "width": 1536,
+            "height": 1024,
+            "settings": {"quality": "high"},
+        })
+    );
+    let rows = router.wait_for_logs(1).await;
+    assert_eq!(rows[0]["status"], 200);
+    assert_eq!(rows[0]["image_count"], 2, "{}", rows[0]);
+    assert_eq!(rows[0]["cost"], 0.5, "{}", rows[0]);
+}
+
+/// OpenRouter `/v1/images` with references and a mask is a Runware edit;
+/// `response_format: "url"` returns Runware's URLs.
+#[tokio::test]
+async fn runware_openrouter_edit_with_mask_in_url_mode() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1"))
+        .respond_with(RunwareEcho {
+            status: 200,
+            rows: serde_json::json!([{"imageUUID":"a","imageURL":"https://im.runware.ai/a.png"}]),
+        })
+        .mount(&mock)
+        .await;
+    let (router, token) = runware_router(&mock).await;
+    let resp = post_json(
+        &router,
+        &token,
+        "/v1/images",
+        r#"{"model":"rw-image","prompt":"p","response_format":"url",
+            "input_references":[{"type":"image_url","image_url":{"url":"https://x/a.png"}}],
+            "mask":{"type":"image_url","image_url":{"url":"data:image/png;base64,AA"}}}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        v["data"],
+        serde_json::json!([{"url":"https://im.runware.ai/a.png"}])
+    );
+    let task = sent_runware_task(&mock).await;
+    assert_eq!(task["outputType"], "URL");
+    assert_eq!(
+        task["inputs"],
+        serde_json::json!({"referenceImages":["https://x/a.png"],
+                           "maskImage":"data:image/png;base64,AA"})
+    );
+}
+
+/// OpenAI edits with markup reach Runware as `inputs.markupImage`.
+#[tokio::test]
+async fn runware_openai_edit_with_markup() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1"))
+        .respond_with(RunwareEcho {
+            status: 200,
+            rows: serde_json::json!([{"imageUUID":"a","imageBase64Data":"AA"}]),
+        })
+        .mount(&mock)
+        .await;
+    let (router, token) = runware_router(&mock).await;
+    let resp = post_json(
+        &router,
+        &token,
+        "/v1/images/edits",
+        r#"{"model":"rw-image","prompt":"p","images":[{"image_url":"https://x/a.png"}],
+            "markup":{"image_url":"https://x/k.png"}}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        sent_runware_task(&mock).await["inputs"],
+        serde_json::json!({"referenceImages":["https://x/a.png"],"markupImage":"https://x/k.png"})
+    );
+}
+
+/// A task still running past Runware's synchronous window comes back as
+/// `processing`; the router polls `getResponse` until it finishes.
+#[tokio::test]
+async fn runware_polls_a_processing_task() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1"))
+        .and(wiremock::matchers::body_string_contains("getResponse"))
+        .and(header("authorization", "Bearer rk"))
+        .respond_with(RunwareEcho {
+            status: 200,
+            rows: serde_json::json!([{"status":"success","imageUUID":"a","imageBase64Data":"QUJD"}]),
+        })
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1"))
+        .respond_with(RunwareEcho {
+            status: 200,
+            rows: serde_json::json!([{"status":"processing"}]),
+        })
+        .mount(&mock)
+        .await;
+    let (router, token) = runware_router(&mock).await;
+    let resp = post_json(
+        &router,
+        &token,
+        "/v1/images/generations",
+        r#"{"model":"rw-image","prompt":"slow"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["data"], serde_json::json!([{"b64_json":"QUJD"}]));
+    let reqs = mock.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 2);
+    let first: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    let poll: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
+    assert_eq!(
+        poll,
+        serde_json::json!([{"taskType":"getResponse","taskUUID":first[0]["taskUUID"]}])
+    );
+}
+
+/// Runware's own request errors reach the client unchanged.
+#[tokio::test]
+async fn runware_error_is_relayed() {
+    let mock = MockServer::start().await;
+    let err = br#"{"errors":[{"code":"unsupportedParameter","message":"no","parameter":"seed"}]}"#
+        .to_vec();
+    Mock::given(method("POST"))
+        .and(path("/v1"))
+        .respond_with(ResponseTemplate::new(400).set_body_raw(err.clone(), "application/json"))
+        .mount(&mock)
+        .await;
+    let (router, token) = runware_router(&mock).await;
+    let resp = post_json(
+        &router,
+        &token,
+        "/v1/images",
+        r#"{"model":"rw-image","prompt":"p","seed":1}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(resp.bytes().await.unwrap().to_vec(), err);
+}
+
+/// Requests the conversion refuses never reach Runware: multipart, a mask
+/// with no image, and a mask with markup.
+#[tokio::test]
+async fn runware_refusals_do_not_reach_upstream() {
+    let mock = MockServer::start().await;
+    let (router, token) = runware_router(&mock).await;
+    for body in [
+        r#"{"model":"rw-image","prompt":"p","mask":{"image_url":"https://x/m.png"}}"#,
+        r#"{"model":"rw-image","prompt":"p","images":[{"image_url":"a"}],
+            "mask":{"image_url":"m"},"markup":{"image_url":"k"}}"#,
+    ] {
+        let path = if body.contains("images") {
+            "/v1/images/edits"
+        } else {
+            "/v1/images/generations"
+        };
+        let resp = post_json(&router, &token, path, body).await;
+        assert_eq!(resp.status(), 400, "{body}");
+    }
+    let form = "--XX\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nrw-image\r\n\
+                --XX\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\np\r\n--XX--\r\n";
+    let resp = router
+        .client
+        .post(router.url("/v1/images/edits"))
+        .bearer_auth(&token)
+        .header("content-type", "multipart/form-data; boundary=XX")
+        .body(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert!(mock.received_requests().await.unwrap().is_empty());
+}
+
+/// A task Runware failed inside a 200 is the client's error when Runware
+/// refused the content, and the pictures it did finish are still billed.
+#[tokio::test]
+async fn runware_task_error_in_a_success_body() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1"))
+        .respond_with(RunwareEcho {
+            status: 200,
+            rows: serde_json::json!([{"status":"error","code":"rejectedContent","message":"flagged"}]),
+        })
+        .mount(&mock)
+        .await;
+    let (router, token) = runware_router(&mock).await;
+    let resp = post_json(
+        &router,
+        &token,
+        "/v1/images/generations",
+        r#"{"model":"rw-image","prompt":"p"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 400);
+    let text = resp.text().await.unwrap();
+    assert!(text.contains("flagged"), "{text}");
+}
+
+/// A backend created with `provider_type = "runware"` converts without the
+/// target naming an image API, and POSTs to the base URL itself.
+#[tokio::test]
+async fn runware_provider_target_auto_converts() {
+    let mock = MockServer::start().await;
+    let router = TestRouter::start("").await;
+    let resp = router
+        .client
+        .post(router.url("/admin/backends"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "runware",
+            "provider_type": "runware",
+            "base_url": format!("{}/v1", mock.uri()),
+            "api_key": "rw-secret"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let resp = router
+        .client
+        .post(router.url("/admin/models"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({
+            "name": "nano-banana-3",
+            "model_type": "image-generation",
+            "targets": [{"backend": "runware", "model": "google:gemini-nano-banana@3"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "{}", resp.text().await.unwrap());
+    Mock::given(method("POST"))
+        .and(path("/v1"))
+        .and(header("authorization", "Bearer rw-secret"))
+        .respond_with(RunwareEcho {
+            status: 200,
+            rows: serde_json::json!([{"imageUUID":"a","imageBase64Data":"QUJD"}]),
+        })
+        .mount(&mock)
+        .await;
+    let (token, _) = router.create_token().await;
+    let resp = post_json(
+        &router,
+        &token,
+        "/v1/images",
+        r#"{"model":"nano-banana-3","prompt":"p","aspect_ratio":"16:9"}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let task = sent_runware_task(&mock).await;
+    assert_eq!(task["model"], "google:gemini-nano-banana@3");
+    assert_eq!(
+        (task["width"].clone(), task["height"].clone()),
+        (1360.into(), 768.into())
+    );
+}
+
+/// The OpenRouter → OpenAI conversion carries a mask to OpenAI's edit in
+/// its bare `{image_url}` shape.
+#[tokio::test]
+async fn openrouter_mask_reaches_openai_edits() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/images/edits"))
+        .and(wiremock::matchers::body_json(serde_json::json!({
+            "model": "gpt-image-2",
+            "prompt": "p",
+            "images": [{"image_url": "https://x/a.png"}],
+            "mask": {"image_url": "https://x/m.png"},
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "created": 1, "data": [{"b64_json": "AA"}]
+        })))
+        .mount(&mock)
+        .await;
+    let config = backend_toml("oa", &mock.uri(), "ok")
+        + "[[models]]\nname = \"img\"\n[[models.targets]]\nbackend = \"oa\"\n\
+           model = \"gpt-image-2\"\nimage_api = \"openai\"\n";
+    let router = TestRouter::start(&config).await;
+    let (token, _) = router.create_token().await;
+    let resp = post_json(
+        &router,
+        &token,
+        "/v1/images",
+        r#"{"model":"img","prompt":"p",
+            "input_references":[{"type":"image_url","image_url":{"url":"https://x/a.png"}}],
+            "mask":{"type":"image_url","image_url":{"url":"https://x/m.png"}}}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    // Markup without a reference image is refused, not silently dropped.
+    let resp = post_json(
+        &router,
+        &token,
+        "/v1/images",
+        r#"{"model":"img","prompt":"p","markup":{"type":"image_url","image_url":{"url":"k"}}}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 400);
+}
+
 fn test_state_with_backends(
     backends: Vec<shiso_router::catalog::BackendDef>,
 ) -> (AppState, tempfile::TempDir) {
@@ -6884,7 +7284,7 @@ async fn admin_providers_and_immutable_provider_type() {
     let mock = MockServer::start().await;
     let router = TestRouter::start("").await;
 
-    // 1. GET /admin/providers returns all 6 descriptors.
+    // 1. GET /admin/providers returns all 7 descriptors.
     let prov_resp = router
         .client
         .get(router.url("/admin/providers"))
@@ -6894,7 +7294,7 @@ async fn admin_providers_and_immutable_provider_type() {
         .unwrap();
     assert_eq!(prov_resp.status(), 200);
     let providers: Vec<serde_json::Value> = prov_resp.json().await.unwrap();
-    assert_eq!(providers.len(), 6);
+    assert_eq!(providers.len(), 7);
     let ids: Vec<&str> = providers
         .iter()
         .map(|p| p["id"].as_str().unwrap())
@@ -6905,6 +7305,7 @@ async fn admin_providers_and_immutable_provider_type() {
             "openrouter",
             "mistral",
             "fal",
+            "runware",
             "anthropic",
             "openai",
             "generic"

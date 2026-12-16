@@ -58,6 +58,10 @@ export const state = {
     img_quality: "",
     img_n: "",
     img_format: "",
+    // An optional mask or markup over the first reference image:
+    // { kind: "mask" | "markup", file }.
+    img_overlay: null,
+    img_overlay_kind: "mask",
     questions: [],
     images: [],
   },

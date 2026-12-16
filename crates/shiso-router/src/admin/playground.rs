@@ -157,6 +157,14 @@ pub(crate) struct PlaygroundRequest {
     /// `standard`, `hd`), for `/v1/images`.
     #[serde(default)]
     pub quality: Option<String>,
+    /// A mask over the first reference image (white marks the area to
+    /// repaint), for `/v1/images` edits.
+    #[serde(default)]
+    pub mask: Option<Image>,
+    /// A transparent overlay on the first reference image marking what to
+    /// change, for `/v1/images` edits.
+    #[serde(default)]
+    pub markup: Option<Image>,
 }
 
 /// An uploaded picture, as the browser read it.
@@ -406,6 +414,29 @@ fn validate(req: &PlaygroundRequest) -> Result<(), AppError> {
     } else if req.messages.is_empty() {
         return Err(AppError::BadRequest("send at least one message".into()));
     }
+    let overlays = [
+        ("mask", req.mask.is_some()),
+        ("markup", req.markup.is_some()),
+    ];
+    for (field, set) in overlays {
+        if set && req.path != IMAGES {
+            return Err(AppError::BadRequest(format!(
+                "{field} is only sent on {IMAGES}"
+            )));
+        }
+        // Both apply to the first reference image; without one the
+        // request would be a generation with a stray overlay.
+        if set && req.images.is_empty() {
+            return Err(AppError::BadRequest(format!(
+                "{field} needs a reference image to apply to"
+            )));
+        }
+    }
+    if req.mask.is_some() && req.markup.is_some() {
+        return Err(AppError::BadRequest(
+            "attach either a mask or a markup image, not both".into(),
+        ));
+    }
     if req.path == IMAGES {
         if req.n == Some(0) {
             return Err(AppError::BadRequest("n must be at least 1".into()));
@@ -503,20 +534,24 @@ fn build_body(req: &PlaygroundRequest) -> Result<Value, AppError> {
             // converts to generation (none) or edit (one or more) per target.
             let prompt = newest_user(req, "images")?;
             obj.insert("prompt".into(), json!(prompt.content));
+            // Every picture goes as an OpenRouter content part, the shape
+            // the proxy reads `input_references`, `mask` and `markup` in.
+            let part = |image: &Image| -> Result<Value, AppError> {
+                Ok(json!({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": format!("data:{};base64,{}", image_media_type(image)?, image.data),
+                    },
+                }))
+            };
             if !req.images.is_empty() {
-                let refs: Vec<Value> = req
-                    .images
-                    .iter()
-                    .map(|image| {
-                        Ok(json!({
-                            "type": "image_url",
-                            "image_url": {
-                                "url": format!("data:{};base64,{}", image_media_type(image)?, image.data),
-                            },
-                        }))
-                    })
-                    .collect::<Result<_, AppError>>()?;
+                let refs: Vec<Value> = req.images.iter().map(part).collect::<Result<_, _>>()?;
                 obj.insert("input_references".into(), Value::Array(refs));
+            }
+            for (key, image) in [("mask", &req.mask), ("markup", &req.markup)] {
+                if let Some(image) = image {
+                    obj.insert(key.into(), part(image)?);
+                }
             }
             if let Some(n) = req.n {
                 obj.insert("n".into(), json!(n));
@@ -1283,6 +1318,8 @@ mod tests {
             n: None,
             size: None,
             quality: None,
+            mask: None,
+            markup: None,
         }
     }
 
@@ -1938,6 +1975,56 @@ mod tests {
                 }],
             })
         );
+    }
+
+    #[test]
+    fn image_edit_body_sends_mask_and_markup_as_content_parts() {
+        let png = |name: &str| Image {
+            filename: name.into(),
+            content_type: Some("image/png".into()),
+            data: "AA==".into(),
+        };
+        let part = json!({
+            "type": "image_url",
+            "image_url": { "url": "data:image/png;base64,AA==" },
+        });
+        for key in ["mask", "markup"] {
+            let mut r = req(IMAGES);
+            r.images = vec![png("ref.png")];
+            if key == "mask" {
+                r.mask = Some(png("m.png"));
+            } else {
+                r.markup = Some(png("k.png"));
+            }
+            validate(&r).unwrap();
+            let b = build_body(&r).unwrap();
+            assert_eq!(b[key], part, "{key}");
+            assert_eq!(b["input_references"], json!([part]));
+        }
+    }
+
+    #[test]
+    fn mask_and_markup_validation() {
+        let png = || Image {
+            filename: "x.png".into(),
+            content_type: Some("image/png".into()),
+            data: "AA==".into(),
+        };
+        // No reference image to apply to.
+        let mut r = req(IMAGES);
+        r.mask = Some(png());
+        assert!(validate(&r).is_err());
+        // Both at once.
+        let mut r = req(IMAGES);
+        r.images = vec![png()];
+        r.mask = Some(png());
+        r.markup = Some(png());
+        assert!(validate(&r).is_err());
+        // Not an image endpoint.
+        let mut r = req("/v1/chat/completions");
+        r.images = vec![png()];
+        r.markup = Some(png());
+        assert!(validate(&r).is_err());
     }
 
     #[test]

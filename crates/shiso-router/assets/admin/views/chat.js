@@ -58,6 +58,8 @@ function previewLine() {
   let endpoint = (t && t.url) ? t.url : `${base}${c.path}`;
   if (c.path === IMAGES && t && (t.image_api === "fal" || b.provider_type === "fal")) {
     endpoint = c.images.length ? (t.edit_url || "no fal edit_url") : (t.url || "no fal url");
+  } else if (c.path === IMAGES && t && (t.image_api === "runware" || b.provider_type === "runware")) {
+    endpoint = t.url || b.base_url;
   } else if (c.path === IMAGES && t && t.image_api === "openai") {
     endpoint = t.url || `${base}${c.images.length ? "/v1/images/edits" : "/v1/images/generations"}`;
   }
@@ -284,11 +286,21 @@ async function sendImages() {
   const text = box ? box.value.trim() : "";
   if (!text || c.busy) return;
   let images = null;
+  let overlay = null;
   if (c.images.length) {
     try {
       images = await Promise.all(c.images.map(async f => ({
         filename: f.name, content_type: f.type || null, data: await fileBase64(f),
       })));
+      // A mask or markup applies to the first reference image, so it is
+      // only sent with one.
+      if (c.img_overlay) {
+        const f = c.img_overlay.file;
+        overlay = {
+          kind: c.img_overlay.kind,
+          image: { filename: f.name, content_type: f.type || null, data: await fileBase64(f) },
+        };
+      }
     } catch (e) { return toast(`Could not read image: ${e.message}`, { error: true }); }
   }
   c.messages.push({ role: "user", image_gen: true, content: text });
@@ -302,6 +314,7 @@ async function sendImages() {
     quality: c.img_quality || null,
     response_format: c.img_format || null,
     ...(images ? { images } : {}),
+    ...(overlay ? { [overlay.kind]: overlay.image } : {}),
   }, { image_gen: true });
 }
 
@@ -352,6 +365,14 @@ function paintComposer() {
         <input id="chat-images" type="file" accept="image/*" multiple class="s-small">
         ${c.images.map((f, i) => `<span class="s-pill">${esc(f.name)} <button type="button" class="s-btn s-btn--ghost s-btn--sm" style="height:18px;padding:0 4px" data-rm-img="${i}">×</button></span>`).join("")}
       </div>
+      ${c.images.length ? `<div class="s-row">
+        <select id="ci-overlay-kind" class="s-select" style="width:auto" title="A mask (white = repaint) or a markup overlay (transparent PNG) over the first image">
+          <option value="mask" ${(c.img_overlay_kind || "mask") === "mask" ? "selected" : ""}>Mask</option>
+          <option value="markup" ${c.img_overlay_kind === "markup" ? "selected" : ""}>Markup</option>
+        </select>
+        <input id="ci-overlay" type="file" accept="image/png" class="s-small">
+        ${c.img_overlay ? `<span class="s-pill">${esc(c.img_overlay.kind)}: ${esc(c.img_overlay.file.name)} <button type="button" class="s-btn s-btn--ghost s-btn--sm" style="height:18px;padding:0 4px" id="ci-overlay-rm">×</button></span>` : `<span class="s-hint">optional, PNG, same size as the first image</span>`}
+      </div>` : ""}
       <textarea id="chat-input" class="s-textarea" rows="2" placeholder="Image prompt… (Enter to ${c.images.length ? "edit" : "generate"})"></textarea>
       <div class="s-row">
         <span class="s-small s-muted s-mono" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1">${previewLine()}</span>
@@ -363,7 +384,23 @@ function paintComposer() {
     $("#ci-n")?.addEventListener("input", e => { c.img_n = e.target.value; });
     $("#ci-fmt")?.addEventListener("change", e => { c.img_format = e.target.value; });
     $("#chat-images")?.addEventListener("change", e => { c.images.push(...e.target.files); e.target.value = ""; paintComposer(); });
-    $$("[data-rm-img]").forEach(b => b.addEventListener("click", () => { c.images.splice(Number(b.dataset.rmImg), 1); paintComposer(); }));
+    $$("[data-rm-img]").forEach(b => b.addEventListener("click", () => {
+      c.images.splice(Number(b.dataset.rmImg), 1);
+      if (!c.images.length) c.img_overlay = null;
+      paintComposer();
+    }));
+    $("#ci-overlay-kind")?.addEventListener("change", e => {
+      c.img_overlay_kind = e.target.value;
+      if (c.img_overlay) c.img_overlay.kind = e.target.value;
+      paintComposer();
+    });
+    $("#ci-overlay")?.addEventListener("change", e => {
+      const file = e.target.files[0];
+      c.img_overlay = file ? { kind: c.img_overlay_kind || "mask", file } : null;
+      e.target.value = "";
+      paintComposer();
+    });
+    $("#ci-overlay-rm")?.addEventListener("click", () => { c.img_overlay = null; paintComposer(); });
     $("#chat-send")?.addEventListener("click", sendImages);
     $("#chat-input")?.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendImages(); } });
   } else {
