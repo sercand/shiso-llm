@@ -84,6 +84,10 @@ const RESPONSE_FORMATS: &[&str] = &[
 /// wire).
 const IMAGE_RESPONSE_FORMATS: &[&str] = &["b64_json", "url"];
 
+/// `background` values `/v1/images` accepts. Unset lets the provider pick its
+/// default (which matters for models that reject `background` on the wire).
+const IMAGE_BACKGROUNDS: &[&str] = &["auto", "opaque", "transparent"];
+
 /// Anthropic requires `max_tokens`; the others are happy without one.
 const DEFAULT_MAX_TOKENS: u32 = 1024;
 
@@ -157,6 +161,10 @@ pub(crate) struct PlaygroundRequest {
     /// `standard`, `hd`), for `/v1/images`.
     #[serde(default)]
     pub quality: Option<String>,
+    /// Output image background (`auto`, `opaque`, `transparent`), for
+    /// `/v1/images`. Unset lets the provider pick its default.
+    #[serde(default)]
+    pub background: Option<String>,
     /// A mask over the first reference image (white marks the area to
     /// repaint), for `/v1/images` edits.
     #[serde(default)]
@@ -441,6 +449,18 @@ fn validate(req: &PlaygroundRequest) -> Result<(), AppError> {
         if req.n == Some(0) {
             return Err(AppError::BadRequest("n must be at least 1".into()));
         }
+        if let Some(bg) = req
+            .background
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            && !IMAGE_BACKGROUNDS.contains(&bg)
+        {
+            return Err(AppError::BadRequest(format!(
+                "background must be one of {} (got {bg:?})",
+                IMAGE_BACKGROUNDS.join(", ")
+            )));
+        }
         if let Some(f) = req
             .response_format
             .as_deref()
@@ -566,6 +586,14 @@ fn build_body(req: &PlaygroundRequest) -> Result<Value, AppError> {
                 .filter(|q| !q.is_empty())
             {
                 obj.insert("quality".into(), json!(quality));
+            }
+            if let Some(bg) = req
+                .background
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+            {
+                obj.insert("background".into(), json!(bg));
             }
             if let Some(fmt) = req
                 .response_format
@@ -1318,6 +1346,7 @@ mod tests {
             n: None,
             size: None,
             quality: None,
+            background: None,
             mask: None,
             markup: None,
         }
@@ -1937,6 +1966,7 @@ mod tests {
         r.n = Some(2);
         r.size = Some(" 1024x1024 ".into());
         r.quality = Some("high".into());
+        r.background = Some(" transparent ".into());
         r.response_format = Some("url".into());
         r.temperature = Some(0.5);
         validate(&r).unwrap();
@@ -1949,6 +1979,7 @@ mod tests {
                 "n": 2,
                 "size": "1024x1024",
                 "quality": "high",
+                "background": "transparent",
                 "response_format": "url",
             })
         );
@@ -2032,6 +2063,7 @@ mod tests {
         let mut r = req(IMAGES);
         r.size = Some("  ".into());
         r.quality = Some("".into());
+        r.background = Some(" ".into());
         r.response_format = Some(" ".into());
         validate(&r).unwrap();
         let b = build_body(&r).unwrap();
@@ -2044,6 +2076,16 @@ mod tests {
         let mut r = req(IMAGES);
         r.n = Some(0);
         assert!(validate(&r).is_err());
+
+        let mut r = req(IMAGES);
+        r.background = Some("checkerboard".into());
+        assert!(validate(&r).is_err());
+
+        for bg in ["auto", "opaque", "transparent"] {
+            let mut r = req(IMAGES);
+            r.background = Some(bg.into());
+            validate(&r).unwrap();
+        }
 
         let mut r = req(IMAGES);
         r.response_format = Some("json".into());
