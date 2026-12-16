@@ -16,6 +16,7 @@ pub mod mistral_login;
 pub mod openai;
 pub mod openrouter;
 pub mod runtime;
+pub mod runware;
 
 pub use runtime::{
     AuthStatus, BackendRuntimeView, Eligibility, LoginState, LoginStatusView, ProviderRuntime,
@@ -56,6 +57,8 @@ pub enum ProviderType {
     Mistral,
     /// fal.ai media generation endpoints.
     Fal,
+    /// Runware image inference task API.
+    Runware,
     /// Anthropic Messages API.
     Anthropic,
     /// OpenAI API.
@@ -72,6 +75,7 @@ impl ProviderType {
             Self::Openrouter => "openrouter",
             Self::Mistral => "mistral",
             Self::Fal => "fal",
+            Self::Runware => "runware",
             Self::Anthropic => "anthropic",
             Self::Openai => "openai",
             Self::Generic => "generic",
@@ -84,6 +88,7 @@ impl ProviderType {
             "openrouter" => Some(Self::Openrouter),
             "mistral" => Some(Self::Mistral),
             "fal" => Some(Self::Fal),
+            "runware" => Some(Self::Runware),
             "anthropic" => Some(Self::Anthropic),
             "openai" => Some(Self::Openai),
             "generic" => Some(Self::Generic),
@@ -97,6 +102,7 @@ impl ProviderType {
             Self::Openrouter,
             Self::Mistral,
             Self::Fal,
+            Self::Runware,
             Self::Anthropic,
             Self::Openai,
             Self::Generic,
@@ -109,6 +115,7 @@ impl ProviderType {
             Self::Openrouter => &openrouter::OpenRouterDriver,
             Self::Mistral => &mistral::MistralDriver,
             Self::Fal => &fal::FalDriver,
+            Self::Runware => &runware::RunwareDriver,
             Self::Anthropic => &anthropic::AnthropicDriver,
             Self::Openai => &openai::OpenAiDriver,
             Self::Generic => &generic::GenericDriver,
@@ -175,6 +182,8 @@ pub enum ProviderConfig {
     Mistral(MistralConfig),
     /// fal.ai backend with no extra provider settings.
     Fal,
+    /// Runware backend with no extra provider settings.
+    Runware,
     /// Anthropic backend with no extra provider settings.
     Anthropic,
     /// OpenAI backend with no extra provider settings.
@@ -189,6 +198,7 @@ impl ProviderConfig {
             ProviderType::Openrouter => Self::Openrouter(OpenRouterConfig::default()),
             ProviderType::Mistral => Self::Mistral(MistralConfig::default()),
             ProviderType::Fal => Self::Fal,
+            ProviderType::Runware => Self::Runware,
             ProviderType::Anthropic => Self::Anthropic,
             ProviderType::Openai => Self::Openai,
         }
@@ -218,6 +228,10 @@ impl ProviderConfig {
             ProviderType::Fal => {
                 ensure_empty_object(&normalized)?;
                 Ok(Self::Fal)
+            }
+            ProviderType::Runware => {
+                ensure_empty_object(&normalized)?;
+                Ok(Self::Runware)
             }
             ProviderType::Anthropic => {
                 ensure_empty_object(&normalized)?;
@@ -251,7 +265,9 @@ impl ProviderConfig {
     /// Serializes this provider configuration into a JSON value for storage or API responses.
     pub fn to_json(&self) -> serde_json::Value {
         match self {
-            Self::Generic | Self::Fal | Self::Anthropic | Self::Openai => serde_json::json!({}),
+            Self::Generic | Self::Fal | Self::Runware | Self::Anthropic | Self::Openai => {
+                serde_json::json!({})
+            }
             Self::Openrouter(cfg) => {
                 serde_json::to_value(cfg).expect("OpenRouterConfig serializes to JSON")
             }

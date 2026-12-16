@@ -7,12 +7,13 @@
 //! the fields every image API shares are renamed; everything else is passed
 //! through for fal to accept or reject. Input fal cannot honor (an OpenAI
 //! `file_id`, a size that is not `WxH`) is refused here rather than dropped.
+//! The pictures, mask and markup are read by [`crate::image_inputs`].
 
 use axum::body::Bytes;
 use serde_json::{Map, Value, json};
 
 use crate::error::AppError;
-use crate::proxy::extract_content_part_image_url;
+use crate::image_inputs::{ImageInputs, wants_b64};
 
 /// Which of a fal target's two endpoints a request goes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,65 +65,13 @@ pub(crate) fn convert_request(inbound_path: &str, body: &Bytes) -> Result<FalReq
         ));
     };
 
-    let image_urls = match inbound_path {
-        "/v1/images" => match src.get("input_references") {
-            Some(Value::Array(refs)) => refs
-                .iter()
-                .enumerate()
-                .map(|(i, r)| {
-                    extract_content_part_image_url(r).ok_or_else(|| {
-                        AppError::BadRequest(format!(
-                            "input_references[{i}] must have image_url.url"
-                        ))
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            None | Some(Value::Null) => Vec::new(),
-            Some(_) => {
-                return Err(AppError::BadRequest(
-                    "input_references must be an array".into(),
-                ));
-            }
-        },
-        "/v1/images/generations" => Vec::new(),
-        "/v1/images/edits" => {
-            let urls = match src.get("images") {
-                Some(Value::Array(imgs)) => imgs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, img)| openai_image_ref(img, &format!("images[{i}]")))
-                    .collect::<Result<Vec<_>, _>>()?,
-                _ => Vec::new(),
-            };
-            if urls.is_empty() {
-                return Err(AppError::BadRequest(
-                    "images must hold at least one {image_url}".into(),
-                ));
-            }
-            urls
-        }
-        other => {
-            return Err(AppError::BadRequest(format!(
-                "{other} cannot be sent to a fal target"
-            )));
-        }
-    };
-    let op = if image_urls.is_empty() {
+    let inputs = ImageInputs::read(inbound_path, &src, "fal")?;
+    let op = if inputs.images.is_empty() {
         FalOp::Generate
     } else {
         FalOp::Edit
     };
-
-    let want_b64 = match src.get("response_format") {
-        None | Some(Value::Null) => true,
-        Some(Value::String(s)) if s == "b64_json" => true,
-        Some(Value::String(s)) if s == "url" => false,
-        Some(other) => {
-            return Err(AppError::BadRequest(format!(
-                "response_format must be \"b64_json\" or \"url\", got {other}"
-            )));
-        }
-    };
+    let want_b64 = wants_b64(&src)?;
 
     let mut out = Map::new();
     for (k, v) in &src {
@@ -130,8 +79,8 @@ pub(crate) fn convert_request(inbound_path: &str, body: &Bytes) -> Result<FalReq
             out.insert(k.clone(), v.clone());
         }
     }
-    if !image_urls.is_empty() {
-        out.insert("image_urls".into(), json!(image_urls));
+    if !inputs.images.is_empty() {
+        out.insert("image_urls".into(), json!(inputs.images));
     }
     if let Some(n) = src.get("n").filter(|v| !v.is_null()) {
         out.insert("num_images".into(), n.clone());
@@ -139,13 +88,11 @@ pub(crate) fn convert_request(inbound_path: &str, body: &Bytes) -> Result<FalReq
     if let Some(size) = src.get("size").filter(|v| !v.is_null()) {
         out.insert("image_size".into(), fal_image_size(size)?);
     }
-    if let Some(mask) = src.get("mask").filter(|m| !m.is_null()) {
-        out.insert("mask_url".into(), json!(openai_image_ref(mask, "mask")?));
+    if let Some(mask) = inputs.mask {
+        out.insert("mask_url".into(), json!(mask));
     }
-    if let Some(markup) = src.get("markup").filter(|m| !m.is_null()) {
-        let url = extract_content_part_image_url(markup)
-            .ok_or_else(|| AppError::BadRequest("markup must have image_url.url".into()))?;
-        out.insert("markup_image_url".into(), json!(url));
+    if let Some(markup) = inputs.markup {
+        out.insert("markup_image_url".into(), json!(markup));
     }
     if want_b64 {
         out.insert("sync_mode".into(), Value::Bool(true));
@@ -156,18 +103,6 @@ pub(crate) fn convert_request(inbound_path: &str, body: &Bytes) -> Result<FalReq
         body: Bytes::from(serde_json::to_vec(&out).expect("serializing a Value cannot fail")),
         want_b64,
     })
-}
-
-/// An OpenAI image reference (`{image_url}` or `{file_id}`) as a URL. fal
-/// cannot resolve OpenAI file ids, so those are refused.
-fn openai_image_ref(value: &Value, field: &str) -> Result<String, AppError> {
-    if value.get("file_id").is_some_and(|f| !f.is_null()) {
-        return Err(AppError::BadRequest(format!(
-            "{field}: file_id is not supported by this model; send image_url"
-        )));
-    }
-    extract_content_part_image_url(value)
-        .ok_or_else(|| AppError::BadRequest(format!("{field} must have image_url")))
 }
 
 /// OpenAI's `size` (`"WxH"` or `"auto"`) as fal's `image_size`.
@@ -301,6 +236,31 @@ mod tests {
                    "image_size":{"width":1024,"height":768},"mask_url":"https://x/m.png"})
         );
         assert!(!b64);
+    }
+
+    #[test]
+    fn openrouter_markup_becomes_markup_image_url() {
+        let part = |u: &str| json!({"type":"image_url","image_url":{"url":u}});
+        let (_, body, _) = conv(
+            "/v1/images",
+            json!({"prompt":"p","input_references":[part("https://x/a.png")],
+                   "markup":part("https://x/k.png")}),
+        )
+        .unwrap();
+        assert_eq!(body["markup_image_url"], "https://x/k.png");
+        assert!(body.get("markup").is_none());
+    }
+
+    #[test]
+    fn mask_without_input_images_rejected() {
+        assert!(is_bad_request(conv(
+            "/v1/images/generations",
+            json!({"prompt":"p","mask":{"image_url":"https://x/m.png"}})
+        )));
+        assert!(is_bad_request(conv(
+            "/v1/images",
+            json!({"prompt":"p","markup":{"type":"image_url","image_url":{"url":"k"}}})
+        )));
     }
 
     #[test]

@@ -532,6 +532,10 @@ pub enum ImageApi {
     /// Convert OpenRouter and OpenAI image requests to fal's synchronous
     /// model endpoints, and fal's response back to the OpenAI image shape.
     Fal,
+    /// Convert OpenRouter and OpenAI image requests to a Runware
+    /// `imageInference` task for the target's `model` (a Runware model id),
+    /// and Runware's results back to the OpenAI image shape.
+    Runware,
 }
 
 impl ImageApi {
@@ -541,6 +545,7 @@ impl ImageApi {
             ImageApi::None => "none",
             ImageApi::Openai => "openai",
             ImageApi::Fal => "fal",
+            ImageApi::Runware => "runware",
         }
     }
 
@@ -550,8 +555,20 @@ impl ImageApi {
             "none" => Some(ImageApi::None),
             "openai" => Some(ImageApi::Openai),
             "fal" => Some(ImageApi::Fal),
+            "runware" => Some(ImageApi::Runware),
             _ => None,
         }
+    }
+}
+
+/// The image API a target on a `provider` backend speaks. A provider that
+/// serves only its own image API (fal, Runware) speaks it whatever the
+/// target was configured with; any other backend speaks `configured`.
+pub(crate) fn effective_image_api(provider: ProviderType, configured: ImageApi) -> ImageApi {
+    match provider {
+        ProviderType::Fal => ImageApi::Fal,
+        ProviderType::Runware => ImageApi::Runware,
+        _ => configured,
     }
 }
 
@@ -666,6 +683,7 @@ pub(crate) fn validate_backend(b: &BackendDef, known_groups: &[String]) -> Resul
         }
         ProviderType::Openrouter
         | ProviderType::Fal
+        | ProviderType::Runware
         | ProviderType::Anthropic
         | ProviderType::Openai => {
             if b.api_key.is_none() && b.api_key_env.is_none() {
@@ -789,11 +807,7 @@ pub(crate) fn validate_model(m: &ModelDef, known_backends: &[BackendDef]) -> Res
                 m.name, t.backend
             ));
         };
-        let effective_image_api = if backend.provider_type == ProviderType::Fal {
-            ImageApi::Fal
-        } else {
-            t.image_api
-        };
+        let effective_image_api = effective_image_api(backend.provider_type, t.image_api);
         if let Some(url) = &t.url {
             Url::parse(url).map_err(|e| {
                 format!(
@@ -2123,11 +2137,12 @@ mod tests {
         mistral_vibe.api_key_env = Some("MISTRAL_API_KEY".into());
         assert!(validate_backend(&mistral_vibe, no_groups).is_err());
 
-        // mistral api_key, openrouter, fal, anthropic, openai with no key -> Err
+        // mistral api_key, openrouter, fal, runware, anthropic, openai with no key -> Err
         for pt in [
             ProviderType::Mistral,
             ProviderType::Openrouter,
             ProviderType::Fal,
+            ProviderType::Runware,
             ProviderType::Anthropic,
             ProviderType::Openai,
         ] {
@@ -2182,6 +2197,49 @@ mod tests {
         .unwrap();
         let target = &routing.routes.get("flux").unwrap().targets[0];
         assert_eq!(target.image_api, ImageApi::Fal);
+    }
+
+    #[test]
+    fn runware_backend_sets_image_api_and_needs_no_url() {
+        use crate::providers::{ProviderConfig, ProviderType};
+        use crate::state::Routing;
+
+        let mut rw = backend("rw");
+        rw.provider_type = ProviderType::Runware;
+        rw.provider_config = ProviderConfig::Runware;
+        let known = vec![rw];
+
+        // One endpoint serves every model, so a target needs no url; the
+        // Runware model id goes in the target's `model`.
+        let mut m = model("nano", "rw");
+        m.targets[0].model = Some("google:gemini-nano-banana@3".into());
+        assert!(validate_model(&m, &known).is_ok());
+
+        // edit_url is fal's alone.
+        let mut with_edit = m.clone();
+        with_edit.targets[0].edit_url = Some("https://api.runware.ai/v1".into());
+        assert!(validate_model(&with_edit, &known).is_err());
+
+        let routing = Routing::build(Catalog {
+            groups: vec![],
+            backends: known,
+            models: vec![m],
+        })
+        .unwrap();
+        let target = &routing.routes.get("nano").unwrap().targets[0];
+        assert_eq!(target.image_api, ImageApi::Runware);
+    }
+
+    #[test]
+    fn image_api_round_trips_through_its_stored_value() {
+        for api in [
+            ImageApi::None,
+            ImageApi::Openai,
+            ImageApi::Fal,
+            ImageApi::Runware,
+        ] {
+            assert_eq!(ImageApi::parse(api.as_str()), Some(api));
+        }
     }
 
     #[test]

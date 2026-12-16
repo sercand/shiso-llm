@@ -8,13 +8,12 @@ use url::Url;
 use crate::active::ActiveRegistry;
 use crate::balancer::{Backend, ModelRoute, Pricing, RouteQos, Target};
 use crate::catalog::{
-    self, BackendDef, Catalog, DEFAULT_ANTHROPIC_VERSION, GroupDef, ImageApi, ModelDef,
-    SchedulingClass,
+    self, BackendDef, Catalog, DEFAULT_ANTHROPIC_VERSION, GroupDef, ModelDef, SchedulingClass,
 };
 use crate::config::Config;
 use crate::limits::UsageTracker;
 use crate::logging::LogSink;
-use crate::providers::{ProviderRuntime, ProviderType};
+use crate::providers::ProviderRuntime;
 use crate::sched::Scheduler;
 use crate::tokens::{Db, TokenCache};
 
@@ -123,11 +122,8 @@ impl Routing {
                     .with_context(|| {
                         format!("model {:?}: target {:?}: invalid url", m.name, t.backend)
                     })?;
-                let effective_image_api = if backend.provider_type == ProviderType::Fal {
-                    ImageApi::Fal
-                } else {
-                    t.image_api
-                };
+                let effective_image_api =
+                    catalog::effective_image_api(backend.provider_type, t.image_api);
                 targets.push(Target {
                     backend: Arc::clone(backend),
                     rename: t.model.clone(),
@@ -348,8 +344,9 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::catalog::TargetDef;
+    use crate::catalog::{ImageApi, TargetDef};
     use crate::config::BackendKind;
+    use crate::providers::ProviderType;
 
     fn backends() -> Vec<BackendDef> {
         vec![BackendDef {

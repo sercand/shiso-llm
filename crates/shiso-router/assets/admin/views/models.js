@@ -54,11 +54,11 @@ function modelRouteSummary(m) {
   if (m.upstream_timeout_ms != null) extras.push(`timeout ${m.upstream_timeout_ms}ms`);
   const imgTarget = m.targets.find(t => {
     const b = backendNamed(t.backend);
-    return (b && b.provider_type === "fal") || (t.image_api && t.image_api !== "none");
+    return nativeImageApi(b) || (t.image_api && t.image_api !== "none");
   });
   if (imgTarget) {
     const b = backendNamed(imgTarget.backend);
-    extras.push(`${(b && b.provider_type === "fal") ? "fal" : imgTarget.image_api}-img`);
+    extras.push(`${nativeImageApi(b) || imgTarget.image_api}-img`);
   }
 
   return `<div class="cell-title">${esc(primaryText || "No primary target")}</div>
@@ -379,9 +379,17 @@ function priceGridHtml(pricingObj, showImage, dataPrefix) {
   </div>`;
 }
 
+// The image API a provider backend always speaks, whatever the target says
+// (mirrors catalog::effective_image_api); null for any other backend.
+function nativeImageApi(b) {
+  const pt = b && b.provider_type;
+  return pt === "fal" || pt === "runware" ? pt : null;
+}
+
 function targetCardHtml(t, idx, showImage) {
   const b = backendNamed(t.backend);
   const isFal = !!(b && b.provider_type === "fal");
+  const isRunware = !!(b && b.provider_type === "runware");
   const showAdv = isFal || !!t.url || (t.image_api && t.image_api !== "none") || Object.values(t.pricing || {}).some(v => v != null && v !== "");
   const role = t.fallback_only ? "fallback" : ((t.priority || 0) > 0 ? "failover" : "primary");
 
@@ -422,16 +430,18 @@ function targetCardHtml(t, idx, showImage) {
     <details class="s-disclosure s-disclosure--inline" ${showAdv ? "open" : ""}>
       <summary>${isFal ? "fal endpoints &amp; pricing override" : (showImage ? "URL override, image API &amp; pricing" : "URL &amp; pricing override")} <span>▾</span></summary>
       <div class="s-stack">
+        ${(isRunware || t.image_api === "runware") ? `<span class="s-hint">Runware: put the Runware model id (e.g. <code>google:gemini-nano-banana@3</code>) in Upstream model; requests go to the backend base URL.</span>` : ""}
         <div class="s-field">
           <label class="s-label">${isFal ? "Generate URL (fal, required)" : "URL override (optional)"}</label>
-          <input class="s-input s-mono" type="url" data-tf="url" value="${esc(t.url)}" placeholder="https://fal.run/...">
+          <input class="s-input s-mono" type="url" data-tf="url" value="${esc(t.url)}" placeholder="${isRunware ? "https://api.runware.ai/v1" : "https://fal.run/..."}">
         </div>
-        ${!isFal && (showImage || (t.image_api && t.image_api !== "none")) ? `<div class="s-field">
+        ${!isFal && !isRunware && (showImage || (t.image_api && t.image_api !== "none")) ? `<div class="s-field">
           <label class="s-label">Image API</label>
           <select class="s-select" data-tf="image_api">
             <option value="none" ${(!t.image_api || t.image_api === "none") ? "selected" : ""}>As sent — no conversion</option>
             <option value="openai" ${t.image_api === "openai" ? "selected" : ""}>OpenAI — /v1/images → /generations or /edits</option>
             <option value="fal" ${t.image_api === "fal" ? "selected" : ""}>fal — URL override is generate endpoint</option>
+            <option value="runware" ${t.image_api === "runware" ? "selected" : ""}>Runware — one imageInference task; upstream model is the Runware id</option>
           </select>
         </div>` : ""}
         ${(isFal || t.image_api === "fal") ? `<div class="s-field">
@@ -672,7 +682,7 @@ async function saveModel() {
     const targets = draft.targets.map((t, i) => {
       const b = backendNamed(t.backend);
       const isFal = !!(b && b.provider_type === "fal");
-      const image_api = isFal ? "fal" : (t.image_api || "none");
+      const image_api = nativeImageApi(b) || t.image_api || "none";
       const url = (t.url || "").trim() || null;
       if (isFal && !url) throw new Error(`Target ${i + 1} (${t.backend}): Generate URL is required for fal backends`);
       const priority = Number(t.priority || 0);
