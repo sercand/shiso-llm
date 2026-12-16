@@ -13,4 +13,10 @@ pub trait BackgroundRemover: Send + Sync + std::fmt::Debug {
     ///
     /// A human-readable reason the remover could not run.
     fn alpha(&self, rgb: &image::RgbImage) -> Result<Vec<u8>, String>;
+
+    /// Whether the image route should unmix edge colours when encoding a
+    /// cut-out. Raw alpha consumers always get the model's original scores.
+    fn refine_cutout_edges(&self) -> bool {
+        false
+    }
 }
