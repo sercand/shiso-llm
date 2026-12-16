@@ -1353,7 +1353,7 @@ fn plane_f32(s: Shape) -> f32 {
 
 impl BackgroundRemover for BiRefNet {
     fn refine_cutout_edges(&self) -> bool {
-        self.input == InputSize::Native
+        true
     }
 
     #[expect(
