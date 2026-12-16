@@ -2417,6 +2417,7 @@ async fn admin_console_generates_and_edits_images_through_the_proxy() {
             "n": 1,
             "size": "1024x1024",
             "quality": "high",
+            "background": "transparent",
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "created": 1_700_000_000,
@@ -2433,6 +2434,7 @@ async fn admin_console_generates_and_edits_images_through_the_proxy() {
         .and(wiremock::matchers::body_json(serde_json::json!({
             "model": "gpt-image-1",
             "prompt": "make it snowy",
+            "background": "opaque",
             "images": [{ "image_url": "data:image/png;base64,iVBORw0KGgo=" }],
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
@@ -2507,6 +2509,7 @@ image_api = \"fal\"\n",
                 "n": 1,
                 "size": "1024x1024",
                 "quality": "high",
+                "background": "transparent",
             })),
         )
         .await;
@@ -2531,6 +2534,7 @@ image_api = \"fal\"\n",
                 "model": "img-openai",
                 "path": "/v1/images",
                 "messages": [{ "role": "user", "content": "make it snowy" }],
+                "background": "opaque",
                 "images": [{
                     "filename": "fox.png",
                     "content_type": "image/png",

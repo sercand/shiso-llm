@@ -507,7 +507,7 @@ __device__ __forceinline__ uint32_t q4e_gg_ksigns(uint32_t s7) {
 /* A run's stored bytes, fetched and not yet used: aligned words, so a
  * caller can issue the loads of a later run before it decodes this one. */
 struct q4e_gg_raw {
-    uint32_t w[12];
+    uint32_t w[13];
     uint32_t odd; /* bit i set: piece i starts two bytes into its first word */
 };
 
@@ -564,9 +564,27 @@ __device__ __forceinline__ void q4e_gg_fetch(const uint8_t *row, uint32_t t, q4e
         const uint8_t *b = row + (uint64_t) (t / 4u) * 18ull;
         r.w[5] = *(const uint16_t *) b;
         r.odd = q4e_gg_fetch4(b + 2 + (t % 4u) * 4u, r.w);
-    } else if (T == Q4E_G_Q4_K || T == Q4E_G_Q5_K) {
-        q4e_g_deq16_affine<T>(row, 2u * s, out);
-        q4e_g_deq16_affine<T>(row, 2u * s + 1u, out + 16);
+    } else if (T == Q4E_G_Q4_K) {
+        const uint8_t *b = row + (uint64_t) (t / 16u) * 144ull;
+        const uint32_t c = t % 16u;
+        const uint32_t is = c / 2u;
+        const uint32_t hh = c & 1u;
+        const uint32_t k = is & 3u;
+        r.odd = q4e_gg_fetch16(b + 16u + (is / 2u) * 32u + hh * 16u, r.w);
+        r.w[10] = *(const uint16_t *) (b + hh * 2u);
+        r.w[11] = b[4u + hh * 4u + k];
+        r.w[12] = is >= 4u ? (uint32_t) b[12u + k] : 0u;
+    } else if (T == Q4E_G_Q5_K) {
+        const uint8_t *b = row + (uint64_t) (t / 16u) * 176ull;
+        const uint32_t c = t % 16u;
+        const uint32_t is = c / 2u;
+        const uint32_t hh = c & 1u;
+        const uint32_t k = is & 3u;
+        r.odd = q4e_gg_fetch16(b + 48u + (is / 2u) * 32u + hh * 16u, r.w);
+        r.odd |= q4e_gg_fetch16(b + 16u + hh * 16u, r.w + 5) << 1;
+        r.w[10] = *(const uint16_t *) (b + hh * 2u);
+        r.w[11] = b[4u + hh * 4u + k];
+        r.w[12] = is >= 4u ? (uint32_t) b[12u + k] : 0u;
     } else if (T == Q4E_G_Q6_K) {
         const uint8_t *b = row + (uint64_t) (t / 16u) * 210ull;
         const uint32_t c = t % 16u;
@@ -632,8 +650,31 @@ __device__ __forceinline__ float q4e_gg_decode(const q4e_gg_raw &r, uint32_t t, 
             q[i] = __vsub4(c, 0x01010101u);
         }
     } else if (T == Q4E_G_Q4_K || T == Q4E_G_Q5_K) {
-        q4e_g_deq16_affine<T>(row, 2u * s, out);
-        q4e_g_deq16_affine<T>(row, 2u * s + 1u, out + 16);
+        /* Both 16-weight halves of a 32-weight K-step share one sub-block's
+         * (ds, dm): even runs return ds into ss[][0], odd runs return dm into
+         * ss[][1], and `q` carries the exact unsigned codes (0..15 / 0..31). */
+        const uint32_t c = t % 16u;
+        const uint32_t is = c / 2u;
+        const uint32_t hh = c & 1u;
+        const uint32_t shift = (is & 1u) * 4u;
+        const uint32_t s = is < 4u
+                ? (r.w[11] & 63u)
+                : ((hh ? (r.w[12] >> 4u) : (r.w[12] & 0xFu)) | ((r.w[11] >> 6u) << 4u));
+        scale = q4e_gg_h16(r.w[10]) * (float) s;
+        uint32_t qs[4];
+        q4e_gg_take16(r.w, r.odd & 1u, qs);
+        if (T == Q4E_G_Q4_K) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) q[i] = (qs[i] >> shift) & 0x0F0F0F0Fu;
+        } else {
+            uint32_t qh[4];
+            q4e_gg_take16(r.w + 5, r.odd >> 1, qh);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                q[i] = ((qs[i] >> shift) & 0x0F0F0F0Fu)
+                     | (((qh[i] >> is) & 0x01010101u) << 4u);
+            }
+        }
     } else if (T == Q4E_G_Q6_K) {
         const uint32_t c = t % 16u;
         const uint32_t k = (c / 2u) % 4u;
@@ -908,6 +949,7 @@ __device__ __forceinline__ void q4e_gg_tile(uint8_t *smem, const q4e_gg_half *h,
             }
         }
         if (n_on) {
+            constexpr bool AFFINE = (T == Q4E_G_Q4_K || T == Q4E_G_Q5_K);
 #pragma unroll
             for (uint32_t c = 0; c < 2u; ++c) {
                 uint32_t a[2][4];
@@ -917,10 +959,19 @@ __device__ __forceinline__ void q4e_gg_tile(uint8_t *smem, const q4e_gg_half *h,
                     q4e_gg_ldsm4(a[mi], &sa[buf][r][c * 16u + (lane >> 4) * 8u]);
                 }
                 float sc[2][2];
+                float mn[2][2];
 #pragma unroll
                 for (uint32_t mi = 0; mi < 2u; ++mi) {
-                    sc[mi][0] = ss[buf][wm * 32u + mi * 16u + gid][c];
-                    sc[mi][1] = ss[buf][wm * 32u + mi * 16u + gid + 8u][c];
+                    const uint32_t r0 = wm * 32u + mi * 16u + gid;
+                    if constexpr (AFFINE) {
+                        sc[mi][0] = ss[buf][r0][0];
+                        sc[mi][1] = ss[buf][r0 + 8u][0];
+                        mn[mi][0] = ss[buf][r0][1];
+                        mn[mi][1] = ss[buf][r0 + 8u][1];
+                    } else {
+                        sc[mi][0] = ss[buf][r0][c];
+                        sc[mi][1] = ss[buf][r0 + 8u][c];
+                    }
                 }
 #pragma unroll
                 for (uint32_t np = 0; np < NT / 2u; ++np) {
@@ -929,6 +980,15 @@ __device__ __forceinline__ void q4e_gg_tile(uint8_t *smem, const q4e_gg_half *h,
                         uint32_t b[4];
                         const uint32_t n = nb + (lane & 7u) + ((lane >> 4) << 3);
                         q4e_gg_ldsm4(b, &sb[xb][n][c * 16u + ((lane >> 3) & 1u) * 8u]);
+                        float sx[2][4];
+                        if constexpr (AFFINE) {
+                            const uint32_t ones[4] = {0x3C003C00u, 0x3C003C00u, 0x3C003C00u,
+                                                      0x3C003C00u};
+#pragma unroll
+                            for (uint32_t hh = 0; hh < 2u; ++hh) {
+                                q4e_gg_mma0(sx[hh], ones, b + 2u * hh);
+                            }
+                        }
 #pragma unroll
                         for (uint32_t mi = 0; mi < 2u; ++mi) {
 #pragma unroll
@@ -936,10 +996,17 @@ __device__ __forceinline__ void q4e_gg_tile(uint8_t *smem, const q4e_gg_half *h,
                                 float p[4];
                                 q4e_gg_mma0(p, a[mi], b + 2u * hh);
                                 float *o = acc[mi][2u * np + hh];
-                                o[0] = fmaf(sc[mi][0], p[0], o[0]);
-                                o[1] = fmaf(sc[mi][0], p[1], o[1]);
-                                o[2] = fmaf(sc[mi][1], p[2], o[2]);
-                                o[3] = fmaf(sc[mi][1], p[3], o[3]);
+                                if constexpr (AFFINE) {
+                                    o[0] += fmaf(sc[mi][0], p[0], -mn[mi][0] * sx[hh][0]);
+                                    o[1] += fmaf(sc[mi][0], p[1], -mn[mi][0] * sx[hh][1]);
+                                    o[2] += fmaf(sc[mi][1], p[2], -mn[mi][1] * sx[hh][0]);
+                                    o[3] += fmaf(sc[mi][1], p[3], -mn[mi][1] * sx[hh][1]);
+                                } else {
+                                    o[0] = fmaf(sc[mi][0], p[0], o[0]);
+                                    o[1] = fmaf(sc[mi][0], p[1], o[1]);
+                                    o[2] = fmaf(sc[mi][1], p[2], o[2]);
+                                    o[3] = fmaf(sc[mi][1], p[3], o[3]);
+                                }
                             }
                         }
                     }
@@ -1221,38 +1288,38 @@ __device__ __forceinline__ void q4e_gs_rows(const uint8_t *w, uint64_t row_bytes
                                             uint32_t out_dim, uint32_t runs, uint32_t j,
                                             uint32_t lpr, const float *x, const uint64_t *xoff,
                                             uint32_t n_cols, float (*acc)[Q4E_GS_COLS]) {
-    if (R == 1u) {
+    if constexpr (R == 1u) {
         if (o0 < out_dim) q4e_gs_row<T>(w + (uint64_t) o0 * row_bytes, runs, j, lpr, x, xoff, n_cols, acc[0]);
-        return;
-    }
-    const uint8_t *row[R];
+    } else {
+        const uint8_t *row[R];
 #pragma unroll
-    for (uint32_t r = 0; r < R; ++r) row[r] = w + (uint64_t) min(o0 + r, out_dim - 1u) * row_bytes;
-    for (uint32_t t = j; t < runs; t += lpr) {
-        float v[R][16];
-        float scale[R];
+        for (uint32_t r = 0; r < R; ++r) row[r] = w + (uint64_t) min(o0 + r, out_dim - 1u) * row_bytes;
+        for (uint32_t t = j; t < runs; t += lpr) {
+            float v[R][16];
+            float scale[R];
 #pragma unroll
-        for (uint32_t r = 0; r < R; ++r) scale[r] = q4e_gs_run<T>(row[r], t, v[r]);
+            for (uint32_t r = 0; r < R; ++r) scale[r] = q4e_gs_run<T>(row[r], t, v[r]);
 #pragma unroll
-        for (uint32_t c = 0; c < Q4E_GS_COLS; ++c) {
-            if (c < n_cols) {
-                const float4 *x4 = (const float4 *) (x + xoff[c] + t * 16u);
-                float s[R];
+            for (uint32_t c = 0; c < Q4E_GS_COLS; ++c) {
+                if (c < n_cols) {
+                    const float4 *x4 = (const float4 *) (x + xoff[c] + t * 16u);
+                    float s[R];
 #pragma unroll
-                for (uint32_t r = 0; r < R; ++r) s[r] = 0.0f;
+                    for (uint32_t r = 0; r < R; ++r) s[r] = 0.0f;
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const float4 a = x4[i];
+                    for (int i = 0; i < 4; ++i) {
+                        const float4 a = x4[i];
 #pragma unroll
-                    for (uint32_t r = 0; r < R; ++r) {
-                        s[r] = fmaf(v[r][4 * i], a.x, s[r]);
-                        s[r] = fmaf(v[r][4 * i + 1], a.y, s[r]);
-                        s[r] = fmaf(v[r][4 * i + 2], a.z, s[r]);
-                        s[r] = fmaf(v[r][4 * i + 3], a.w, s[r]);
+                        for (uint32_t r = 0; r < R; ++r) {
+                            s[r] = fmaf(v[r][4 * i], a.x, s[r]);
+                            s[r] = fmaf(v[r][4 * i + 1], a.y, s[r]);
+                            s[r] = fmaf(v[r][4 * i + 2], a.z, s[r]);
+                            s[r] = fmaf(v[r][4 * i + 3], a.w, s[r]);
+                        }
                     }
-                }
 #pragma unroll
-                for (uint32_t r = 0; r < R; ++r) acc[r][c] = fmaf(scale[r], s[r], acc[r][c]);
+                    for (uint32_t r = 0; r < R; ++r) acc[r][c] = fmaf(scale[r], s[r], acc[r][c]);
+                }
             }
         }
     }

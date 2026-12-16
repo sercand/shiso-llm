@@ -56,7 +56,7 @@ export const state = {
     keywords: "",
     img_size: "",
     img_quality: "",
-    img_n: "",
+    img_background: "",
     img_format: "",
     // An optional mask or markup over the first reference image:
     // { kind: "mask" | "markup", file }.

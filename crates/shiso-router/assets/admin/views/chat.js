@@ -27,6 +27,9 @@ const IMAGE_QUALITIES = [
   ["", "provider default"], ["auto", "auto"], ["low", "low"],
   ["medium", "medium"], ["high", "high"], ["standard", "standard"], ["hd", "hd"],
 ];
+const IMAGE_BACKGROUNDS = [
+  ["", "default"], ["opaque", "opaque"], ["transparent", "transparent"],
+];
 const IMAGE_SIZES = ["1024x1024", "1536x1024", "1024x1536", "1792x1024", "1024x1792", "512x512", "auto"];
 const Q_TYPES = [["yes_no", "Yes / No"], ["choice", "Choice"], ["score", "Score"]];
 
@@ -309,9 +312,9 @@ async function sendImages() {
   paintTranscript();
   await runPlayground({
     messages: [{ role: "user", content: text }],
-    n: num(c.img_n),
     size: c.img_size.trim() || null,
     quality: c.img_quality || null,
+    background: c.img_background || null,
     response_format: c.img_format || null,
     ...(images ? { images } : {}),
     ...(overlay ? { [overlay.kind]: overlay.image } : {}),
@@ -355,11 +358,23 @@ function paintComposer() {
   } else if (c.path === IMAGES) {
     host.innerHTML = `
       <div class="form-4">
-        <input id="ci-size" class="s-input" list="ci-sizes" value="${esc(c.img_size)}" placeholder="Size (default)">
-        <datalist id="ci-sizes">${IMAGE_SIZES.map(s => `<option value="${s}">`).join("")}</datalist>
-        <select id="ci-qual" class="s-select">${IMAGE_QUALITIES.map(([v, l]) => `<option value="${esc(v)}" ${c.img_quality === v ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>
-        <input id="ci-n" class="s-input s-num" type="number" min="1" max="10" value="${esc(c.img_n)}" placeholder="Count (n)">
-        <select id="ci-fmt" class="s-select">${IMAGE_FORMATS.map(([v, l]) => `<option value="${esc(v)}" ${c.img_format === v ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>
+        <div class="s-field">
+          <label class="s-label" for="ci-size">Size</label>
+          <input id="ci-size" class="s-input" list="ci-sizes" value="${esc(c.img_size)}" placeholder="default">
+          <datalist id="ci-sizes">${IMAGE_SIZES.map(s => `<option value="${s}">`).join("")}</datalist>
+        </div>
+        <div class="s-field">
+          <label class="s-label" for="ci-qual">Quality</label>
+          <select id="ci-qual" class="s-select">${IMAGE_QUALITIES.map(([v, l]) => `<option value="${esc(v)}" ${c.img_quality === v ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>
+        </div>
+        <div class="s-field">
+          <label class="s-label" for="ci-bg">Background</label>
+          <select id="ci-bg" class="s-select">${IMAGE_BACKGROUNDS.map(([v, l]) => `<option value="${esc(v)}" ${c.img_background === v ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>
+        </div>
+        <div class="s-field">
+          <label class="s-label" for="ci-fmt">Format</label>
+          <select id="ci-fmt" class="s-select">${IMAGE_FORMATS.map(([v, l]) => `<option value="${esc(v)}" ${c.img_format === v ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>
+        </div>
       </div>
       <div class="s-row">
         <input id="chat-images" type="file" accept="image/*" multiple class="s-small">
@@ -381,7 +396,7 @@ function paintComposer() {
     `;
     $("#ci-size")?.addEventListener("input", e => { c.img_size = e.target.value; });
     $("#ci-qual")?.addEventListener("change", e => { c.img_quality = e.target.value; });
-    $("#ci-n")?.addEventListener("input", e => { c.img_n = e.target.value; });
+    $("#ci-bg")?.addEventListener("change", e => { c.img_background = e.target.value; });
     $("#ci-fmt")?.addEventListener("change", e => { c.img_format = e.target.value; });
     $("#chat-images")?.addEventListener("change", e => { c.images.push(...e.target.files); e.target.value = ""; paintComposer(); });
     $$("[data-rm-img]").forEach(b => b.addEventListener("click", () => {
