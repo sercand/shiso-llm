@@ -29,6 +29,8 @@
 //! answer is always a PNG at the picture's own size. Previews pass through unmatted: matting each one would
 //! multiply the remover's cost by the step count.
 
+mod refine;
+
 use std::sync::Arc;
 
 use shiso_vision::generator::{
@@ -74,7 +76,8 @@ fn reader(encoded: &[u8]) -> Result<image::ImageReader<std::io::Cursor<&[u8]>>, 
 }
 
 /// The remover's cut-out of the encoded picture `encoded`: a PNG at the
-/// picture's own size, its colour kept and its alpha the remover's.
+/// picture's own size. A remover can opt into recovering foreground colour
+/// and coverage at the boundary from the source and its segmentation.
 ///
 /// # Errors
 ///
@@ -139,6 +142,14 @@ fn matte_rgb(
             "the remover answered {} alpha values for {width}x{height} pixels",
             alpha.len()
         )));
+    }
+    if remover.refine_cutout_edges() {
+        return Ok(refine::cutout(
+            picture.as_raw(),
+            &alpha,
+            width as usize,
+            height as usize,
+        ));
     }
     Ok(picture
         .pixels()

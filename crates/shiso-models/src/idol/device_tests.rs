@@ -745,6 +745,7 @@ fn the_native_remover_matches_the_upstream_dynamic_reference() {
         crate::idol::birefnet::PatchOrder::ChannelMajor,
     )
     .expect("the remover loads");
+    assert!(net.refine_cutout_edges());
     let rgb = image::open(&png).expect("the fixture picture").to_rgb8();
     let (w, h) = (rgb.width() as usize, rgb.height() as usize);
     let field = |key: &str| meta[key].as_u64().expect("a meta field") as usize;
@@ -818,6 +819,7 @@ fn the_fixed_square_remover_matches_the_upstream_rmbg2_reference() {
         &backend,
     )
     .expect("the remover loads");
+    assert!(remover.refine_cutout_edges());
     let rgb = image::open(&png).expect("the fixture picture").to_rgb8();
     assert_ne!(
         rgb.width(),

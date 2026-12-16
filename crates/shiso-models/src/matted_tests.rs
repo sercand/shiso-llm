@@ -38,10 +38,10 @@ fn near_opaque() -> Vec<u8> {
         .collect()
 }
 
-fn png(rgba: &[u8]) -> Vec<u8> {
+fn png(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     let mut out = Vec::new();
     image::codecs::png::PngEncoder::new(&mut out)
-        .write_image(rgba, SIDE, SIDE, image::ExtendedColorType::Rgba8)
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
         .expect("encode");
     out
 }
@@ -82,10 +82,10 @@ impl ImageGenerator for FakeGen {
     ) -> Result<GeneratedImage, ImageGenError> {
         self.asked.lock().expect("lock").push(job.output_format);
         Ok(GeneratedImage {
-            bytes: png(&self.rgba),
+            bytes: png(&self.rgba, job.width, job.height),
             media_type: "image/png",
-            width: SIDE,
-            height: SIDE,
+            width: job.width,
+            height: job.height,
             prompt_tokens: 3,
             image_input_tokens: 0,
             completion_tokens: 16,
@@ -420,4 +420,48 @@ fn the_cutout_dimensions_are_read_from_the_header() {
         super::matted::cutout_dimensions(&webp).expect("read"),
         (40, 30)
     );
+}
+
+#[test]
+fn an_opted_in_cutout_recovers_straight_colour_on_both_image_paths() {
+    #[derive(Debug)]
+    struct Segmentation;
+
+    impl BackgroundRemover for Segmentation {
+        fn refine_cutout_edges(&self) -> bool {
+            true
+        }
+
+        fn alpha(&self, rgb: &image::RgbImage) -> Result<Vec<u8>, String> {
+            Ok(rgb
+                .enumerate_pixels()
+                .map(|(x, _, _)| if x < 16 { 0 } else { 255 })
+                .collect())
+        }
+    }
+
+    let source = image::RgbaImage::from_fn(32, 32, |x, _| {
+        image::Rgba(match x {
+            0..=15 => [0, 0, 240, 255],
+            16 => [120, 0, 120, 255],
+            _ => [240, 0, 0, 255],
+        })
+    });
+    let bytes = png(source.as_raw(), 32, 32);
+    let upload = super::matted::cut_out(&Segmentation, &bytes).expect("cut-out");
+    let generator = MattedGenerator::new(
+        FakeGen::new(source.into_raw()),
+        Some(Arc::new(Segmentation)),
+    );
+    let mut request = job(Background::Transparent, ImageOutputFormat::Png);
+    request.width = 32;
+    request.height = 32;
+    let generated = generator
+        .generate(&request, None)
+        .expect("generated cut-out");
+    let picture = decode(&upload);
+    assert_eq!(picture, decode(&generated));
+    assert_eq!(picture.dimensions(), (32, 32));
+    assert_eq!(picture.get_pixel(16, 12).0, [240, 0, 0, 128]);
+    assert_eq!(picture.get_pixel(31, 12).0, [240, 0, 0, 255]);
 }
