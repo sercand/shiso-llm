@@ -219,6 +219,9 @@ pub(crate) fn target_size_for(
             min_tokens,
             max_tokens,
         } => token_range_target(orig_h, orig_w, grid_unit, min_tokens, max_tokens),
+        ResizeRule::MaxEdgeCeil { max_image_size } => {
+            max_edge_ceil_target(orig_h, orig_w, grid_unit, max_image_size)
+        }
     };
     shrink_under_cap(target_h, target_w, orig_h, orig_w, grid_unit, max_pixels)
 }
@@ -357,6 +360,28 @@ fn token_range_target(
         target_w = ceil_u32(w * beta / f).saturating_mul(unit);
     }
     (target_h, target_w)
+}
+
+/// Downscale when `max(h, w) > max_image_size`, then ceil each side to a
+/// multiple of `grid_unit`: `tokens = (side - 1) / grid_unit + 1`.
+fn max_edge_ceil_target(
+    orig_h: u32,
+    orig_w: u32,
+    grid_unit: u32,
+    max_image_size: u32,
+) -> (u32, u32) {
+    let unit = grid_unit.max(1);
+    let max_edge = f64::from(max_image_size.max(1));
+    let mut h = orig_h.max(1);
+    let mut w = orig_w.max(1);
+    let ratio = (f64::from(h) / max_edge).max(f64::from(w) / max_edge);
+    if ratio > 1.0 {
+        h = floor_u32((f64::from(h) / ratio).round_ties_even()).max(1);
+        w = floor_u32((f64::from(w) / ratio).round_ties_even()).max(1);
+    }
+    let h_tokens = (h - 1) / unit + 1;
+    let w_tokens = (w - 1) / unit + 1;
+    (h_tokens.saturating_mul(unit), w_tokens.saturating_mul(unit))
 }
 
 /// Rounds a non-negative scale result UP to a `u32`, saturating at both ends.

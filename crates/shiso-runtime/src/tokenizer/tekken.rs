@@ -56,7 +56,7 @@ pub const TEKKEN_V15_CHAT_TEMPLATE: &str = concat!(
     "{%- elif m.role == 'user' -%}",
     "[INST]",
     "{%- if m.content is string -%}{{ m.content }}",
-    "{%- else -%}{%- for p in m.content -%}{%- if p.type == 'text' -%}{{ p.text }}{%- endif -%}{%- endfor -%}{%- endif -%}",
+    "{%- else -%}{%- for p in m.content -%}{%- if p.type == 'text' -%}{{ p.text }}{%- elif p.type == 'image' -%}[IMG]{%- endif -%}{%- endfor -%}{%- endif -%}",
     "[/INST]",
     "{%- elif m.role == 'assistant' -%}",
     "{%- if m.reasoning_content is defined and m.reasoning_content -%}",
@@ -74,7 +74,7 @@ pub const TEKKEN_V15_CHAT_TEMPLATE: &str = concat!(
     "{%- elif m.role == 'tool' -%}",
     "[TOOL_RESULTS]",
     "{%- if m.content is string -%}{{ m.content }}",
-    "{%- else -%}{%- for p in m.content -%}{%- if p.type == 'text' -%}{{ p.text }}{%- endif -%}{%- endfor -%}{%- endif -%}",
+    "{%- else -%}{%- for p in m.content -%}{%- if p.type == 'text' -%}{{ p.text }}{%- elif p.type == 'image' -%}[IMG]{%- endif -%}{%- endfor -%}{%- endif -%}",
     "[/TOOL_RESULTS]",
     "{%- endif -%}",
     "{%- endfor -%}",
@@ -92,8 +92,6 @@ struct TekkenConfig {
     pattern: String,
     default_vocab_size: usize,
     default_num_special_tokens: usize,
-    #[serde(default)]
-    version: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,6 +136,10 @@ pub fn load_tekken_file(
 /// # Errors
 ///
 /// [`TokenizerError::Load`] on malformed JSON, base64, or tokenizer build failure.
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-pass Tekken JSON to BPE vocabulary + merge table reconstruction"
+)]
 pub fn parse_tekken_str(
     raw: &str,
     path: &Path,
@@ -242,7 +244,6 @@ pub fn parse_tekken_str(
         }
     }
 
-    let _version = &doc.config.version;
     let hf_doc = serde_json::json!({
         "version": "1.0",
         "truncation": serde_json::Value::Null,
@@ -424,13 +425,24 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires SHISO_TEST_MODEL_NEMOCHONK pointing at a local checkpoint"]
+    #[expect(
+        clippy::print_stderr,
+        clippy::too_many_lines,
+        reason = "checkpoint test reports skip reason on stderr and verifies multiple multi-turn prompts"
+    )]
     fn real_nemochonk_tekken_matches_reference_ids_when_present() {
-        let home = std::env::var("HOME").unwrap_or_default();
-        let path = Path::new(&home).join(
-            ".cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/\
-             snapshots/8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07/tekken.json",
-        );
+        let Ok(dir) = std::env::var("SHISO_TEST_MODEL_NEMOCHONK") else {
+            eprintln!(
+                "skipping real_nemochonk_tekken_matches_reference_ids_when_present: SHISO_TEST_MODEL_NEMOCHONK unset"
+            );
+            return;
+        };
+        let path = Path::new(&dir).join("tekken.json");
         if !path.is_file() {
+            eprintln!(
+                "skipping real_nemochonk_tekken_matches_reference_ids_when_present: tekken.json missing in {dir}"
+            );
             return;
         }
         let (tok, bos) = load_tekken_file(&path).expect("load real tekken.json");
@@ -442,12 +454,12 @@ mod tests {
 
         // Simple user prompt (default high effort): verified against the reference Tekken v15 serializer.
         let req = Request::new("nemochonk", vec![Message::user("Hello!")]);
-        let rendered = renderer.render(&req).expect("render");
+        let out = renderer.render(&req).expect("render");
         assert_eq!(
-            rendered.text,
+            out.text,
             "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hello![/INST]"
         );
-        let ids: Vec<u32> = rendered.tokens.iter().map(|t| t.get()).collect();
+        let ids: Vec<u32> = out.tokens.iter().map(|t| t.get()).collect();
         assert_eq!(
             ids,
             vec![
@@ -464,7 +476,7 @@ mod tests {
             lit_ids,
             vec![
                 1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 83906,
-                1638, 213975, 1093, 1413, 1638, 10339, 46300, 1093, 4
+                1638, 213_975, 1093, 1413, 1638, 10339, 46300, 1093, 4
             ]
         );
 

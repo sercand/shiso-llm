@@ -119,6 +119,58 @@ pub struct WideResidualConfig {
     pub max_forget: f32,
 }
 
+/// Embedded Multi-Token Prediction (MTP) drafter configuration (`mtp`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MtpConfig {
+    /// Number of sequential MTP decoder layers (`1`).
+    pub n_layers: u32,
+    /// Maximum speculative draft depth (`3`).
+    pub depth: u32,
+    /// Whether MTP layers use Shortcut Latent MoE (`true`) or dense FFN (`false`).
+    pub is_moe: bool,
+    /// Whether routed experts take the pre-attention shortcut residual (`true`).
+    pub shortcut_moe: bool,
+    /// Whether `mtp_norm_e` / `mtp_norm_h` Megatron-style input norms are applied (`true`).
+    pub megatron_norm: bool,
+    /// DSA indexer & KV cache config for the MTP attention layers.
+    pub dsa: DsaConfig,
+}
+
+/// Native vision encoder configuration (`vision_encoder`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisionConfig {
+    /// Vision transformer hidden width (`2048`).
+    pub hidden_size: u32,
+    /// Vision FFN intermediate width (`6144`).
+    pub intermediate_size: u32,
+    /// Vision transformer layer count (`30`).
+    pub num_hidden_layers: u32,
+    /// Vision attention head count (`16`).
+    pub num_attention_heads: u32,
+    /// Input color channels (`3`).
+    pub num_channels: u32,
+    /// Maximum input image edge in pixels (`1540`).
+    pub max_image_size: u32,
+    /// Patch edge in pixels (`14`).
+    pub patch_size: u32,
+    /// Spatial merge factor per side (`2`).
+    pub spatial_merge_size: u32,
+    /// 2D RoPE base frequency (`10000.0`).
+    pub rope_theta: f32,
+    /// Whether `pre_mm_projector_norm` RMSNorm runs before patch merging (`true`).
+    pub add_pre_mm_projector_layer_norm: bool,
+    /// Whether vision-language adapter linear layers have bias (`false`).
+    pub adapter_bias: bool,
+    /// Whether vision-language adapter uses tanh-approximate GELU (`true`).
+    pub projector_gelu_tanh_approximate: bool,
+    /// Placeholder token ID for each merged image patch (`[IMG]`, 10).
+    pub image_token_id: u32,
+    /// Row-break token ID between patch rows (`[IMG_BREAK]`, 12).
+    pub image_break_token_id: u32,
+    /// End-of-image token ID after the final patch row (`[IMG_END]`, 13).
+    pub image_end_token_id: u32,
+}
+
 /// Validated NemoChonk checkpoint configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NemoChonkConfig {
@@ -160,6 +212,10 @@ pub struct NemoChonkConfig {
     pub moe: Option<MoeConfig>,
     /// Wide residual configuration.
     pub wide_residual: WideResidualConfig,
+    /// Embedded MTP drafter configuration, when present in `params.json`.
+    pub mtp: Option<MtpConfig>,
+    /// Native vision encoder configuration, when present in `params.json`.
+    pub vision: Option<VisionConfig>,
     /// Stop token set (`</s>` = 2 in Tekken v15).
     pub stop_tokens: StopTokens,
 }
@@ -193,7 +249,89 @@ struct RawParams {
     moe: Option<RawMoe>,
     residual: RawResidual,
     #[serde(default)]
+    mtp: Option<RawMtp>,
+    #[serde(default)]
+    vision_encoder: Option<RawVisionEncoder>,
+    #[serde(default)]
     eos_token_id: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawMtp {
+    n_layers: u32,
+    depth: u32,
+    #[serde(default)]
+    target_activation_layers: Option<String>,
+    #[serde(default = "default_mtp_norm")]
+    norm_strategy: String,
+    #[serde(default)]
+    is_moe: bool,
+    #[serde(default)]
+    nope: Option<String>,
+    #[serde(default)]
+    shortcut_moe: bool,
+    dsa: Option<RawDsa>,
+}
+
+fn default_mtp_norm() -> String {
+    "megatron".to_owned()
+}
+
+#[derive(Debug, Deserialize)]
+struct RawVisionEncoder {
+    hidden_size: u32,
+    intermediate_size: u32,
+    num_hidden_layers: u32,
+    num_attention_heads: u32,
+    #[serde(default = "default_channels")]
+    num_channels: u32,
+    #[serde(default)]
+    image_size: Option<u32>,
+    #[serde(default)]
+    max_image_size: Option<u32>,
+    patch_size: u32,
+    #[serde(default = "default_spatial_merge")]
+    spatial_merge_size: u32,
+    #[serde(default = "default_rope_theta")]
+    rope_theta: f32,
+    #[serde(default)]
+    mm_projector_id: Option<String>,
+    #[serde(default)]
+    add_pre_mm_projector_layer_norm: bool,
+    #[serde(default)]
+    adapter_bias: bool,
+    #[serde(default)]
+    projector_gelu_tanh_approximate: bool,
+    #[serde(default = "default_img_tok")]
+    image_token_id: u32,
+    #[serde(default = "default_img_brk")]
+    image_break_token_id: u32,
+    #[serde(default = "default_img_end")]
+    image_end_token_id: u32,
+}
+
+const fn default_channels() -> u32 {
+    3
+}
+
+const fn default_spatial_merge() -> u32 {
+    2
+}
+
+const fn default_rope_theta() -> f32 {
+    10_000.0
+}
+
+const fn default_img_tok() -> u32 {
+    10
+}
+
+const fn default_img_brk() -> u32 {
+    12
+}
+
+const fn default_img_end() -> u32 {
+    13
 }
 
 const fn default_clamp_scale() -> f32 {
@@ -326,6 +464,10 @@ impl NemoChonkConfig {
         Self::from_raw(raw)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates all trunk, MTP, and vision params.json sections in one pass"
+    )]
     fn from_raw(raw: RawParams) -> CoreResult<Self> {
         if raw.dim == 0 || !raw.dim.is_multiple_of(32) {
             return Err(CoreError::InvalidValue {
@@ -660,6 +802,147 @@ impl NemoChonkConfig {
             None
         };
 
+        let mtp = if let Some(m) = raw.mtp {
+            if m.n_layers == 0 || m.depth == 0 {
+                return Err(CoreError::InvalidValue {
+                    key: "mtp",
+                    value: format!("n_layers={} and depth={} must be > 0", m.n_layers, m.depth),
+                });
+            }
+            if m.target_activation_layers
+                .as_deref()
+                .is_some_and(|s| s.trim() != "-1")
+            {
+                return Err(CoreError::InvalidValue {
+                    key: "mtp.target_activation_layers",
+                    value: format!(
+                        "{:?} is unsupported (expected \"-1\")",
+                        m.target_activation_layers
+                    ),
+                });
+            }
+            if m.nope.as_deref().is_some_and(|s| s != "nope") {
+                return Err(CoreError::InvalidValue {
+                    key: "mtp.nope",
+                    value: format!("{:?} is unsupported (expected \"nope\")", m.nope),
+                });
+            }
+            let megatron_norm = match m.norm_strategy.as_str() {
+                "megatron" => true,
+                "eagle" => false,
+                other => {
+                    return Err(CoreError::InvalidValue {
+                        key: "mtp.norm_strategy",
+                        value: format!("{other:?} is unsupported"),
+                    });
+                }
+            };
+            let d = m.dsa.ok_or_else(|| CoreError::ConfigMissing {
+                key: "mtp.dsa".to_owned(),
+            })?;
+            if d.head_dim != 128 || d.n_heads == 0 || d.n_heads > 16 || d.topk == 0 {
+                return Err(CoreError::InvalidValue {
+                    key: "mtp.dsa",
+                    value: format!(
+                        "unsupported indexer geometry head_dim={}, n_heads={}, topk={}",
+                        d.head_dim, d.n_heads, d.topk
+                    ),
+                });
+            }
+            if d.rope_head_dim != 0 || d.ssmax_scaling || !d.fp8_indexer {
+                return Err(CoreError::InvalidValue {
+                    key: "mtp.dsa",
+                    value: format!(
+                        "unsupported MTP DSA flags rope_head_dim={}, ssmax={}, fp8_indexer={}",
+                        d.rope_head_dim, d.ssmax_scaling, d.fp8_indexer
+                    ),
+                });
+            }
+            Some(MtpConfig {
+                n_layers: m.n_layers,
+                depth: m.depth,
+                is_moe: m.is_moe,
+                shortcut_moe: m.shortcut_moe,
+                megatron_norm,
+                dsa: DsaConfig {
+                    topk: d.topk,
+                    n_heads: d.n_heads,
+                    head_dim: d.head_dim,
+                    norm_eps: d.norm_eps,
+                    fp8_indexer: d.fp8_indexer,
+                    fp8_kv_cache: d.fp8_kv_cache,
+                },
+            })
+        } else {
+            None
+        };
+
+        let vision = if let Some(v) = raw.vision_encoder {
+            if v.hidden_size == 0
+                || v.num_attention_heads == 0
+                || !v.hidden_size.is_multiple_of(v.num_attention_heads)
+            {
+                return Err(CoreError::InvalidValue {
+                    key: "vision_encoder",
+                    value: format!(
+                        "hidden_size={} not divisible by num_attention_heads={}",
+                        v.hidden_size, v.num_attention_heads
+                    ),
+                });
+            }
+            let head_dim = v.hidden_size / v.num_attention_heads;
+            if head_dim > 128 || !head_dim.is_multiple_of(4) {
+                return Err(CoreError::InvalidValue {
+                    key: "vision_encoder.head_dim",
+                    value: format!("{head_dim} must be a multiple of 4 and <= 128"),
+                });
+            }
+            if v.num_channels != 3 || v.patch_size == 0 || v.spatial_merge_size == 0 {
+                return Err(CoreError::InvalidValue {
+                    key: "vision_encoder",
+                    value: format!(
+                        "invalid channels={}, patch_size={}, spatial_merge_size={}",
+                        v.num_channels, v.patch_size, v.spatial_merge_size
+                    ),
+                });
+            }
+            if v.adapter_bias {
+                return Err(CoreError::InvalidValue {
+                    key: "vision_encoder.adapter_bias",
+                    value: "true is unsupported".to_owned(),
+                });
+            }
+            if v.mm_projector_id
+                .as_deref()
+                .is_some_and(|id| id != "patch_merge")
+            {
+                return Err(CoreError::InvalidValue {
+                    key: "vision_encoder.mm_projector_id",
+                    value: format!("{:?} is unsupported", v.mm_projector_id),
+                });
+            }
+            let max_image_size = v.max_image_size.or(v.image_size).unwrap_or(1540);
+            Some(VisionConfig {
+                hidden_size: v.hidden_size,
+                intermediate_size: v.intermediate_size,
+                num_hidden_layers: v.num_hidden_layers,
+                num_attention_heads: v.num_attention_heads,
+                num_channels: v.num_channels,
+                max_image_size,
+                patch_size: v.patch_size,
+                spatial_merge_size: v.spatial_merge_size,
+                rope_theta: v.rope_theta,
+                add_pre_mm_projector_layer_norm: v.add_pre_mm_projector_layer_norm,
+                adapter_bias: v.adapter_bias,
+                projector_gelu_tanh_approximate: v.projector_gelu_tanh_approximate,
+                image_token_id: v.image_token_id,
+                image_break_token_id: v.image_break_token_id,
+                image_end_token_id: v.image_end_token_id,
+            })
+        } else {
+            None
+        };
+
         let eos = TokenId::new(raw.eos_token_id.unwrap_or(2));
         Ok(Self {
             dim: raw.dim,
@@ -692,6 +975,8 @@ impl NemoChonkConfig {
                 wide_embedding: wr.wide_embedding,
                 max_forget: wr.retention.max_forget,
             },
+            mtp,
+            vision,
             stop_tokens: StopTokens::one(eos),
         })
     }
@@ -783,11 +1068,23 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires SHISO_TEST_MODEL_NEMOCHONK pointing at a local checkpoint"]
+    #[expect(
+        clippy::print_stderr,
+        reason = "checkpoint test reports skip reason on stderr per AGENTS.md"
+    )]
     fn real_checkpoint_params_parses_into_40_blocks() {
-        let path = Path::new(
-            "/home/otsimo/.cache/huggingface/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
-        );
+        let Ok(dir) = std::env::var("SHISO_TEST_MODEL_NEMOCHONK") else {
+            eprintln!(
+                "skipping real_checkpoint_params_parses_into_40_blocks: SHISO_TEST_MODEL_NEMOCHONK unset"
+            );
+            return;
+        };
+        let path = Path::new(&dir);
         if !path.join("params.json").is_file() {
+            eprintln!(
+                "skipping real_checkpoint_params_parses_into_40_blocks: params.json missing in {dir}"
+            );
             return;
         }
         let cfg = NemoChonkConfig::from_dir(path).expect("real params.json");
@@ -805,5 +1102,25 @@ mod tests {
         let none = cfg.blocks.iter().filter(|b| b.ffn == FfnKind::None).count();
         assert_eq!((dense, moe, none), (4, 28, 8));
         assert_eq!(cfg.vocab_size, 262_144);
+        let mtp = cfg.mtp.as_ref().expect("real params.json has mtp");
+        assert_eq!((mtp.n_layers, mtp.depth), (1, 3));
+        assert!(mtp.is_moe && mtp.shortcut_moe && mtp.megatron_norm);
+        assert!(!mtp.dsa.fp8_kv_cache);
+        assert_eq!(mtp.dsa.topk, 2048);
+        let vis = cfg
+            .vision
+            .as_ref()
+            .expect("real params.json has vision_encoder");
+        assert_eq!(
+            (
+                vis.hidden_size,
+                vis.num_hidden_layers,
+                vis.patch_size,
+                vis.spatial_merge_size,
+                vis.max_image_size
+            ),
+            (2048, 30, 14, 2, 1540)
+        );
+        assert!(vis.add_pre_mm_projector_layer_norm && vis.projector_gelu_tanh_approximate);
     }
 }

@@ -416,6 +416,14 @@ impl Vocabulary {
         let (open, close) = placement.wrap_audio?;
         Some((self.marker_id(open)?, self.marker_id(close)?))
     }
+
+    /// The `(row_break, image_end)` token ids interleaved into a 2D image grid,
+    /// when the family declares them and this vocabulary has both.
+    #[must_use]
+    pub fn image_grid_break_ids(&self, placement: &MediaPlacement) -> Option<(TokenId, TokenId)> {
+        let (brk, end) = placement.image_grid_breaks?;
+        Some((self.marker_id(brk)?, self.marker_id(end)?))
+    }
 }
 
 /// Where an encoding last restarted: just past its last added token.

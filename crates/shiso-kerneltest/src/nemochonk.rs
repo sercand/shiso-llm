@@ -11,7 +11,6 @@
     clippy::cast_sign_loss,
     clippy::similar_names,
     clippy::missing_panics_doc,
-    clippy::doc_markdown,
     reason = "kernel oracle tests compute synthetic reference fixtures over small shapes"
 )]
 
@@ -50,6 +49,27 @@ pub const ENTRIES: &[&str] = &[
     "kernel_nemochonk_moe_mxfp4_w2_grouped",
     "kernel_nemochonk_moe_reduce_topk",
     "kernel_nemochonk_argmax_f32",
+    "kernel_nemochonk_embed_f32",
+    "kernel_nemochonk_repeat_wide_streams",
+    "kernel_nemochonk_mtp_fuse_norm",
+    "kernel_nemochonk_add_f32",
+    "kernel_nemochonk_add3_f32",
+    "kernel_nemochonk_suppress_logits_f32",
+    "kernel_nemochonk_mqa_bf16_kv_write",
+    "kernel_nemochonk_mqa_bf16_attn",
+    "kernel_nemochonk_mqa_fp8_attn_splitk",
+    "kernel_nemochonk_mqa_bf16_attn_splitk",
+    "kernel_nemochonk_mqa_splitk_reduce",
+    "kernel_nemochonk_idx_topk_mb_init",
+    "kernel_nemochonk_idx_topk_mb_hist1",
+    "kernel_nemochonk_idx_topk_mb_thresh",
+    "kernel_nemochonk_idx_topk_mb_pass2",
+    "kernel_nemochonk_idx_topk_mb_pass3",
+    "kernel_nemochonk_vit_rope2d",
+    "kernel_nemochonk_vit_attn",
+    "kernel_nemochonk_vit_swiglu",
+    "kernel_nemochonk_vit_patch_merge",
+    "kernel_nemochonk_vit_gelu",
 ];
 
 // ---- scalar reference helpers ----------------------------------------------
@@ -85,7 +105,7 @@ fn f32_to_e4m3(x: f32) -> u8 {
     let bits = x.to_bits();
     let sign = ((bits >> 24) & 0x80) as u8;
     let mut ax = x.abs();
-    if !(ax > 0.0) {
+    if ax <= 0.0 || ax.is_nan() {
         return sign;
     }
     if ax > 448.0 {
@@ -132,7 +152,7 @@ fn ue8m0_to_f32(b: u8) -> f32 {
 fn pow2_ceil_scale(amax: f32, amax_floor: f32) -> f32 {
     let m = amax.max(amax_floor);
     let raw = m / 448.0;
-    if !(raw > 0.0) {
+    if raw <= 0.0 || raw.is_nan() {
         return 0.0;
     }
     let bits = (raw.to_bits().wrapping_add(0x007F_FFFF)) & 0x7F80_0000;
@@ -1386,7 +1406,7 @@ pub fn dsa_indexer_and_sparse_mqa_match_oracle(gpu: &Gpu) {
         gpu,
         KernelRef::new(MODULE, "kernel_nemochonk_idx_scores"),
         &LaunchArgs::new(
-            Extent3::new((total_seq as u32).div_ceil(4), q_rows as u32, 1),
+            Extent3::new((total_seq as u32).div_ceil(16), q_rows as u32, 1),
             Extent3::linear(128),
             &[
                 KernelArg::Bytes(bytes_of(&sa)),
@@ -1986,4 +2006,1147 @@ pub fn moe_routing_and_mxfp4_experts_match_oracle(gpu: &Gpu) {
         out_grouped, out_direct,
         "moe_reduce grouped == direct bit-exact"
     );
+}
+
+// ---- 6. MTP helpers, BF16 MQA KV, and Split-K attention --------------------
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct EmbedF32Args {
+    rows: u32,
+    hidden: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SuppressArgs {
+    rows: u32,
+    vocab: u32,
+    n_suppressed: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MqaAttnSplitkArgs {
+    rows: u32,
+    n_heads: u32,
+    head_dim: u32,
+    pos0: u32,
+    topk: u32,
+    splits: u32,
+    scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MqaSplitkReduceArgs {
+    rows: u32,
+    n_heads: u32,
+    head_dim: u32,
+    splits: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct IdxTopkMbArgs {
+    rows: u32,
+    pos0: u32,
+    score_stride: u32,
+    topk: u32,
+    stage: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct VitRope2dArgs {
+    grid_h: u32,
+    grid_w: u32,
+    n_heads: u32,
+    head_dim: u32,
+    theta: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct VitAttnArgs {
+    rows: u32,
+    n_heads: u32,
+    head_dim: u32,
+    scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct VitMergeArgs {
+    grid_h: u32,
+    grid_w: u32,
+    dim: u32,
+    merge: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct VitGeluArgs {
+    count: u32,
+    tanh_approx: u32,
+}
+
+/// Verifies `embed_f32`, `repeat_wide_streams`, `mtp_fuse_norm`, `add_f32`,
+/// `add3_f32`, `suppress_logits_f32`, `mqa_bf16_kv_write`, `mqa_bf16_attn`,
+/// `mqa_fp8_attn_splitk`, and `mqa_bf16_attn_splitk` against CPU oracles.
+pub fn mtp_and_splitk_mqa_match_oracle(gpu: &Gpu) {
+    let rows = 3usize;
+    let dim = 64usize;
+    let vocab = 32usize;
+    let num_streams = 3usize;
+    let eps = 1e-5_f32;
+
+    let embed_f32: Vec<f32> = (0..vocab * dim)
+        .map(|i| ((i as f32) * 0.19).sin() * 0.7)
+        .collect();
+    let embed_bf16: Vec<u16> = embed_f32.iter().map(|&v| f32_to_bf16_rn(v)).collect();
+    let tokens: Vec<u32> = vec![3, 17, 29];
+    let hidden: Vec<f32> = (0..rows * dim)
+        .map(|i| ((i as f32) * 0.13).cos() * 0.9)
+        .collect();
+    let norm_e_bf16: Vec<u16> = (0..dim)
+        .map(|i| f32_to_bf16_rn(1.0 + 0.1 * ((i as f32) * 0.2).sin()))
+        .collect();
+    let norm_h_bf16: Vec<u16> = (0..dim)
+        .map(|i| f32_to_bf16_rn(1.0 + 0.1 * ((i as f32) * 0.3).cos()))
+        .collect();
+
+    let mut want_emb = vec![0.0_f32; rows * dim];
+    let mut want_streams = vec![0.0_f32; rows * num_streams * dim];
+    for r in 0..rows {
+        let tok = tokens[r] as usize;
+        for d in 0..dim {
+            let v = bf16_to_f32(embed_bf16[tok * dim + d]);
+            want_emb[r * dim + d] = v;
+            for s in 0..num_streams {
+                want_streams[(r * num_streams + s) * dim + d] = v;
+            }
+        }
+    }
+
+    let rms_norm_ref = |x: &[f32], w: &[u16]| -> Vec<f32> {
+        let ss: f32 = x.iter().map(|&v| v * v).sum::<f32>() / (x.len() as f32);
+        let inv = (ss + eps).sqrt().recip();
+        x.iter()
+            .zip(w)
+            .map(|(&v, &wb)| v * inv * bf16_to_f32(wb))
+            .collect()
+    };
+    let mut want_fused = vec![0.0_f32; rows * 2 * dim];
+    for r in 0..rows {
+        let ne = rms_norm_ref(&want_emb[r * dim..(r + 1) * dim], &norm_e_bf16);
+        let nh = rms_norm_ref(&hidden[r * dim..(r + 1) * dim], &norm_h_bf16);
+        want_fused[r * 2 * dim..r * 2 * dim + dim].copy_from_slice(&ne);
+        want_fused[r * 2 * dim + dim..(r + 1) * 2 * dim].copy_from_slice(&nh);
+    }
+
+    let d_toks = upload_bytes(gpu, cast_slice(&tokens));
+    let d_emb_tbl = upload_bytes(gpu, cast_slice(&embed_bf16));
+    let d_emb = alloc(gpu.device(), (rows * dim * 4) as u64).expect("alloc");
+    let d_streams = alloc(gpu.device(), (rows * num_streams * dim * 4) as u64).expect("alloc");
+    let d_hid = upload_bytes(gpu, &f32_bytes(&hidden));
+    let d_ne = upload_bytes(gpu, cast_slice(&norm_e_bf16));
+    let d_nh = upload_bytes(gpu, cast_slice(&norm_h_bf16));
+    let d_fused = alloc(gpu.device(), (rows * 2 * dim * 4) as u64).expect("alloc");
+
+    let ea = EmbedF32Args {
+        rows: rows as u32,
+        hidden: dim as u32,
+    };
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_embed_f32"),
+        &LaunchArgs::new(
+            Extent3::new((dim as u32).div_ceil(256), rows as u32, 1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&ea)),
+                KernelArg::Buffer(d_toks.view()),
+                KernelArg::Buffer(d_emb_tbl.view()),
+                KernelArg::Buffer(d_emb.view()),
+            ],
+        ),
+    );
+    let rwa = EmbedWideArgs {
+        rows: rows as u32,
+        hidden: dim as u32,
+        num_streams: num_streams as u32,
+    };
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_repeat_wide_streams"),
+        &LaunchArgs::new(
+            Extent3::new((dim as u32).div_ceil(256), rows as u32, 1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&rwa)),
+                KernelArg::Buffer(d_emb.view()),
+                KernelArg::Buffer(d_streams.view()),
+            ],
+        ),
+    );
+    let na = NormArgs {
+        rows: rows as u32,
+        dim: dim as u32,
+        eps,
+    };
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_mtp_fuse_norm"),
+        &LaunchArgs::new(
+            Extent3::new(rows as u32, 2, 1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&na)),
+                KernelArg::Buffer(d_emb.view()),
+                KernelArg::Buffer(d_hid.view()),
+                KernelArg::Buffer(d_ne.view()),
+                KernelArg::Buffer(d_nh.view()),
+                KernelArg::Buffer(d_fused.view()),
+            ],
+        ),
+    );
+
+    // `add_f32`, `add3_f32`, and `suppress_logits_f32`.
+    let count = rows * dim;
+    let c_vec: Vec<f32> = (0..count).map(|i| ((i as f32) * 0.27).sin()).collect();
+    let d_c = upload_bytes(gpu, &f32_bytes(&c_vec));
+    let d_add2 = alloc(gpu.device(), (count * 4) as u64).expect("alloc");
+    let d_add3 = alloc(gpu.device(), (count * 4) as u64).expect("alloc");
+    let ca = CountArgs {
+        count: count as u32,
+    };
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_add_f32"),
+        &LaunchArgs::new(
+            Extent3::linear((count as u32).div_ceil(256)),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&ca)),
+                KernelArg::Buffer(d_emb.view()),
+                KernelArg::Buffer(d_hid.view()),
+                KernelArg::Buffer(d_add2.view()),
+            ],
+        ),
+    );
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_add3_f32"),
+        &LaunchArgs::new(
+            Extent3::linear((count as u32).div_ceil(256)),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&ca)),
+                KernelArg::Buffer(d_emb.view()),
+                KernelArg::Buffer(d_hid.view()),
+                KernelArg::Buffer(d_c.view()),
+                KernelArg::Buffer(d_add3.view()),
+            ],
+        ),
+    );
+
+    let logits_in: Vec<f32> = (0..rows * vocab)
+        .map(|i| (i % vocab) as f32 * 0.25)
+        .collect();
+    let suppressed: Vec<u32> = vec![vocab as u32 - 1, vocab as u32 - 2, 0];
+    let d_logits = upload_bytes(gpu, &f32_bytes(&logits_in));
+    let d_sup = upload_bytes(gpu, cast_slice(&suppressed));
+    let sa = SuppressArgs {
+        rows: rows as u32,
+        vocab: vocab as u32,
+        n_suppressed: suppressed.len() as u32,
+    };
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_suppress_logits_f32"),
+        &LaunchArgs::new(
+            Extent3::new((suppressed.len() as u32).div_ceil(256), rows as u32, 1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&sa)),
+                KernelArg::Buffer(d_sup.view()),
+                KernelArg::Buffer(d_logits.view()),
+            ],
+        ),
+    );
+    drain(gpu);
+
+    assert_eq!(gpu.read_f32(&d_emb), want_emb, "embed_f32");
+    assert_eq!(
+        gpu.read_f32(&d_streams),
+        want_streams,
+        "repeat_wide_streams"
+    );
+    assert_close(&gpu.read_f32(&d_fused), &want_fused, 1e-5, "mtp_fuse_norm");
+    let want_add2: Vec<f32> = want_emb.iter().zip(&hidden).map(|(a, b)| a + b).collect();
+    let want_add3: Vec<f32> = want_add2.iter().zip(&c_vec).map(|(a, c)| a + c).collect();
+    assert_close(&gpu.read_f32(&d_add2), &want_add2, 1e-6, "add_f32");
+    assert_close(&gpu.read_f32(&d_add3), &want_add3, 1e-6, "add3_f32");
+    let got_logits = gpu.read_f32(&d_logits);
+    for r in 0..rows {
+        for &s in &suppressed {
+            assert_eq!(got_logits[r * vocab + s as usize], f32::NEG_INFINITY);
+        }
+        assert!((got_logits[r * vocab + 5] - 1.25).abs() < 1e-6);
+    }
+
+    // BF16 MQA KV write + BF16 attention + Split-K FP8 & BF16 parity (320 keys, 8 splits).
+    let seq = 320usize;
+    let mqa_heads = 4usize;
+    let head_dim = 256usize;
+    let q_rows = 2usize;
+    let pos0 = seq - q_rows;
+    let topk = 320usize;
+    let splits = 8u32;
+    let scale = (head_dim as f32).powf(-0.5);
+
+    let k_data: Vec<f32> = (0..seq * head_dim)
+        .map(|i| ((i as f32) * 0.053).sin() * 0.7)
+        .collect();
+    let v_data: Vec<f32> = (0..seq * head_dim)
+        .map(|i| ((i as f32) * 0.041).cos() * 0.7)
+        .collect();
+    let q_data: Vec<f32> = (0..q_rows * mqa_heads * head_dim)
+        .map(|i| ((i as f32) * 0.077).sin() * 0.8)
+        .collect();
+
+    let d_k = upload_bytes(gpu, &f32_bytes(&k_data));
+    let d_v = upload_bytes(gpu, &f32_bytes(&v_data));
+    let d_q = upload_bytes(gpu, &f32_bytes(&q_data));
+    let d_kv_fp8 = alloc(gpu.device(), (seq * 528) as u64).expect("alloc");
+    let d_kv_bf16 = alloc(gpu.device(), (seq * 1024) as u64).expect("alloc");
+    let d_topk = alloc(gpu.device(), (q_rows * topk * 4) as u64).expect("alloc");
+    let d_out_fp8 = alloc(gpu.device(), (q_rows * mqa_heads * head_dim * 4) as u64).expect("alloc");
+    let d_out_fp8_sk =
+        alloc(gpu.device(), (q_rows * mqa_heads * head_dim * 4) as u64).expect("alloc");
+    let d_out_bf16 =
+        alloc(gpu.device(), (q_rows * mqa_heads * head_dim * 4) as u64).expect("alloc");
+    let d_out_bf16_sk =
+        alloc(gpu.device(), (q_rows * mqa_heads * head_dim * 4) as u64).expect("alloc");
+    let d_p_acc = alloc(
+        gpu.device(),
+        (q_rows * mqa_heads * (splits as usize) * head_dim * 4) as u64,
+    )
+    .expect("alloc");
+    let d_p_ml = alloc(
+        gpu.device(),
+        (q_rows * mqa_heads * (splits as usize) * 2 * 4) as u64,
+    )
+    .expect("alloc");
+
+    let kva = MqaKvWriteArgs {
+        rows: seq as u32,
+        head_dim: head_dim as u32,
+        pos0: 0,
+        kv_cap: seq as u32,
+        amax_floor: 0.0,
+    };
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_fp8_kv_write"),
+        &LaunchArgs::new(
+            Extent3::linear(seq as u32),
+            Extent3::linear(128),
+            &[
+                KernelArg::Bytes(bytes_of(&kva)),
+                KernelArg::Buffer(d_k.view()),
+                KernelArg::Buffer(d_v.view()),
+                KernelArg::Buffer(d_kv_fp8.view()),
+            ],
+        ),
+    );
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_bf16_kv_write"),
+        &LaunchArgs::new(
+            Extent3::linear(seq as u32),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&kva)),
+                KernelArg::Buffer(d_k.view()),
+                KernelArg::Buffer(d_v.view()),
+                KernelArg::Buffer(d_kv_bf16.view()),
+            ],
+        ),
+    );
+
+    let aa = MqaAttnArgs {
+        rows: q_rows as u32,
+        n_heads: mqa_heads as u32,
+        head_dim: head_dim as u32,
+        pos0: pos0 as u32,
+        topk: topk as u32,
+        scale,
+    };
+    let ask = MqaAttnSplitkArgs {
+        rows: q_rows as u32,
+        n_heads: mqa_heads as u32,
+        head_dim: head_dim as u32,
+        pos0: pos0 as u32,
+        topk: topk as u32,
+        splits,
+        scale,
+    };
+    let red = MqaSplitkReduceArgs {
+        rows: q_rows as u32,
+        n_heads: mqa_heads as u32,
+        head_dim: head_dim as u32,
+        splits,
+    };
+
+    // Single-pass vs Split-K FP8 MQA.
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_fp8_attn"),
+        &LaunchArgs::new(
+            Extent3::new(mqa_heads as u32, q_rows as u32, 1),
+            Extent3::linear(32),
+            &[
+                KernelArg::Bytes(bytes_of(&aa)),
+                KernelArg::Buffer(d_q.view()),
+                KernelArg::Buffer(d_kv_fp8.view()),
+                KernelArg::Buffer(d_topk.view()),
+                KernelArg::Buffer(d_out_fp8.view()),
+            ],
+        ),
+    );
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_fp8_attn_splitk"),
+        &LaunchArgs::new(
+            Extent3::new(mqa_heads as u32, q_rows as u32, splits),
+            Extent3::linear(32),
+            &[
+                KernelArg::Bytes(bytes_of(&ask)),
+                KernelArg::Buffer(d_q.view()),
+                KernelArg::Buffer(d_kv_fp8.view()),
+                KernelArg::Buffer(d_topk.view()),
+                KernelArg::Buffer(d_p_acc.view()),
+                KernelArg::Buffer(d_p_ml.view()),
+            ],
+        ),
+    );
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_splitk_reduce"),
+        &LaunchArgs::new(
+            Extent3::new(mqa_heads as u32, q_rows as u32, 1),
+            Extent3::linear(32),
+            &[
+                KernelArg::Bytes(bytes_of(&red)),
+                KernelArg::Buffer(d_p_acc.view()),
+                KernelArg::Buffer(d_p_ml.view()),
+                KernelArg::Buffer(d_out_fp8_sk.view()),
+            ],
+        ),
+    );
+
+    // Single-pass vs Split-K BF16 MQA.
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_bf16_attn"),
+        &LaunchArgs::new(
+            Extent3::new(mqa_heads as u32, q_rows as u32, 1),
+            Extent3::linear(32),
+            &[
+                KernelArg::Bytes(bytes_of(&aa)),
+                KernelArg::Buffer(d_q.view()),
+                KernelArg::Buffer(d_kv_bf16.view()),
+                KernelArg::Buffer(d_topk.view()),
+                KernelArg::Buffer(d_out_bf16.view()),
+            ],
+        ),
+    );
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_bf16_attn_splitk"),
+        &LaunchArgs::new(
+            Extent3::new(mqa_heads as u32, q_rows as u32, splits),
+            Extent3::linear(32),
+            &[
+                KernelArg::Bytes(bytes_of(&ask)),
+                KernelArg::Buffer(d_q.view()),
+                KernelArg::Buffer(d_kv_bf16.view()),
+                KernelArg::Buffer(d_topk.view()),
+                KernelArg::Buffer(d_p_acc.view()),
+                KernelArg::Buffer(d_p_ml.view()),
+            ],
+        ),
+    );
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_splitk_reduce"),
+        &LaunchArgs::new(
+            Extent3::new(mqa_heads as u32, q_rows as u32, 1),
+            Extent3::linear(32),
+            &[
+                KernelArg::Bytes(bytes_of(&red)),
+                KernelArg::Buffer(d_p_acc.view()),
+                KernelArg::Buffer(d_p_ml.view()),
+                KernelArg::Buffer(d_out_bf16_sk.view()),
+            ],
+        ),
+    );
+    drain(gpu);
+
+    // CPU oracle for BF16 MQA attention.
+    let mut want_bf16 = vec![0.0_f32; q_rows * mqa_heads * head_dim];
+    for r in 0..q_rows {
+        let sl = pos0 + r + 1;
+        for h in 0..mqa_heads {
+            let qr = &q_data[(r * mqa_heads + h) * head_dim..][..head_dim];
+            let mut sc = Vec::with_capacity(sl);
+            for j in 0..sl {
+                let dot: f32 = (0..head_dim)
+                    .map(|d| qr[d] * bf16_to_f32(f32_to_bf16_rn(k_data[j * head_dim + d])))
+                    .sum();
+                sc.push(dot * scale);
+            }
+            let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = sc.iter().map(|&v| (v - mx).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            let dst = &mut want_bf16[(r * mqa_heads + h) * head_dim..][..head_dim];
+            for (j, &e) in exps.iter().enumerate() {
+                let p = e / sum;
+                for d in 0..head_dim {
+                    dst[d] += p * bf16_to_f32(f32_to_bf16_rn(v_data[j * head_dim + d]));
+                }
+            }
+        }
+    }
+
+    assert_close(
+        &gpu.read_f32(&d_out_fp8_sk),
+        &gpu.read_f32(&d_out_fp8),
+        1e-5,
+        "mqa_fp8_splitk_vs_single",
+    );
+    assert_close(
+        &gpu.read_f32(&d_out_bf16),
+        &want_bf16,
+        1e-4,
+        "mqa_bf16_attn_oracle",
+    );
+    assert_close(
+        &gpu.read_f32(&d_out_bf16_sk),
+        &gpu.read_f32(&d_out_bf16),
+        1e-5,
+        "mqa_bf16_splitk_vs_single",
+    );
+}
+
+// ---- 7. Multi-block parallel radix top-k at 1M context ---------------------
+
+/// Verifies `idx_topk_mb_*` on a full 1,048,576-key row (`topk = 2048`),
+/// checking all 2048 returned indices are unique, in-bounds, and strictly meet
+/// the true top-2048 score threshold.
+pub fn multiblock_topk_matches_oracle_at_long_context(gpu: &Gpu) {
+    let seq_len = 1_048_576usize;
+    let topk = 2048usize;
+    // Place 2048 planted needle scores > 10.0 across the full 1M span (including start,
+    // middle, and very last token 1_048_575) with background scores in [0.0, 5.0].
+    let mut scores: Vec<f32> = (0..seq_len)
+        .map(|i| ((i as f32) * 0.001_237).sin().abs() * 5.0)
+        .collect();
+    let mut planted = std::collections::HashSet::with_capacity(topk);
+    for n in 0..topk {
+        // Spread needles evenly across `[0, 1_048_575]`, guaranteeing index `seq_len - 1`.
+        let idx = if n + 1 == topk {
+            seq_len - 1
+        } else {
+            (n * 511 + 17) % (seq_len - 1)
+        };
+        scores[idx] = 10.0 + (n as f32) * 0.01;
+        planted.insert(idx as i32);
+    }
+    assert_eq!(planted.len(), topk);
+
+    let d_scores = upload_bytes(gpu, &f32_bytes(&scores));
+    let d_hist = alloc(gpu.device(), 2048 * 4).expect("alloc hist");
+    let d_meta = alloc(gpu.device(), 8 * 4).expect("alloc meta");
+    let d_topk = alloc(gpu.device(), (topk * 4) as u64).expect("alloc topk");
+
+    let s0 = IdxTopkMbArgs {
+        rows: 1,
+        pos0: (seq_len - 1) as u32,
+        score_stride: seq_len as u32,
+        topk: topk as u32,
+        stage: 0,
+    };
+    let s1 = IdxTopkMbArgs { stage: 1, ..s0 };
+
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_idx_topk_mb_init"),
+        &LaunchArgs::new(
+            Extent3::linear(1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&s0)),
+                KernelArg::Buffer(d_hist.view()),
+                KernelArg::Buffer(d_meta.view()),
+            ],
+        ),
+    );
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_idx_topk_mb_hist1"),
+        &LaunchArgs::new(
+            Extent3::new(48, 1, 1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&s0)),
+                KernelArg::Buffer(d_scores.view()),
+                KernelArg::Buffer(d_hist.view()),
+            ],
+        ),
+    );
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_idx_topk_mb_thresh"),
+        &LaunchArgs::new(
+            Extent3::linear(1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&s0)),
+                KernelArg::Buffer(d_hist.view()),
+                KernelArg::Buffer(d_meta.view()),
+            ],
+        ),
+    );
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_idx_topk_mb_pass2"),
+        &LaunchArgs::new(
+            Extent3::new(48, 1, 1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&s0)),
+                KernelArg::Buffer(d_scores.view()),
+                KernelArg::Buffer(d_hist.view()),
+                KernelArg::Buffer(d_meta.view()),
+                KernelArg::Buffer(d_topk.view()),
+            ],
+        ),
+    );
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_idx_topk_mb_thresh"),
+        &LaunchArgs::new(
+            Extent3::linear(1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&s1)),
+                KernelArg::Buffer(d_hist.view()),
+                KernelArg::Buffer(d_meta.view()),
+            ],
+        ),
+    );
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_idx_topk_mb_pass3"),
+        &LaunchArgs::new(
+            Extent3::new(48, 1, 1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&s1)),
+                KernelArg::Buffer(d_scores.view()),
+                KernelArg::Buffer(d_meta.view()),
+                KernelArg::Buffer(d_topk.view()),
+            ],
+        ),
+    );
+    drain(gpu);
+
+    let got = read_i32(gpu, &d_topk);
+    assert_eq!(got.len(), topk);
+    let got_set: std::collections::HashSet<i32> = got.iter().copied().collect();
+    assert_eq!(got_set.len(), topk, "duplicate indices in 1M topk output");
+    assert_eq!(
+        got_set, planted,
+        "1M multi-block topk missed planted needles"
+    );
+
+    // Full 1,048,576-slot device addressing test for FP8 MQA KV (528 MiB),
+    // BF16 MTP KV (1,024 MiB), and FP8 indexer K (132 MiB) at pos0 = 1_048_575.
+    let head_dim = 256usize;
+    let mqa_heads = 4usize;
+    let idx_h = 4usize;
+    let idx_d = 128usize;
+    let splits = 8u32;
+    let scale = (head_dim as f32).powf(-0.5);
+
+    let d_kv_fp8 = alloc(gpu.device(), (seq_len * 528) as u64).expect("alloc 1M fp8 kv");
+    let d_kv_bf16 = alloc(gpu.device(), (seq_len * 1024) as u64).expect("alloc 1M bf16 kv");
+    let d_idx_k = alloc(gpu.device(), (seq_len * (idx_d + 4)) as u64).expect("alloc 1M idx k");
+    gpu.device().fill_zero(d_kv_fp8.view()).expect("zero fp8");
+    gpu.device().fill_zero(d_kv_bf16.view()).expect("zero bf16");
+    gpu.device().fill_zero(d_idx_k.view()).expect("zero idx k");
+
+    let one_k: Vec<f32> = (0..head_dim)
+        .map(|d| ((d as f32) * 0.05).sin() * 0.6)
+        .collect();
+    let one_v: Vec<f32> = (0..head_dim)
+        .map(|d| ((d as f32) * 0.07).cos() * 0.9)
+        .collect();
+    let one_ik: Vec<f32> = (0..idx_d)
+        .map(|d| ((d as f32) * 0.09).sin() + 0.2)
+        .collect();
+    let norm_w: Vec<u16> = vec![f32_to_bf16_rn(1.0); idx_d];
+    let norm_b: Vec<u16> = vec![f32_to_bf16_rn(0.0); idx_d];
+    let q_1m: Vec<f32> = (0..mqa_heads * head_dim)
+        .map(|d| ((d as f32) * 0.05).sin() * 0.6)
+        .collect();
+    let iq_fp8 = vec![f32_to_e4m3(1.0); idx_h * idx_d];
+    let iw_s = vec![1.0_f32; idx_h];
+
+    let d_ok = upload_bytes(gpu, &f32_bytes(&one_k));
+    let d_ov = upload_bytes(gpu, &f32_bytes(&one_v));
+    let d_oik = upload_bytes(gpu, &f32_bytes(&one_ik));
+    let d_nw = upload_bytes(gpu, cast_slice(&norm_w));
+    let d_nb = upload_bytes(gpu, cast_slice(&norm_b));
+    let d_q1m = upload_bytes(gpu, &f32_bytes(&q_1m));
+    let d_iq1m = upload_bytes(gpu, &iq_fp8);
+    let d_iw1m = upload_bytes(gpu, &f32_bytes(&iw_s));
+    let d_p_acc = alloc(
+        gpu.device(),
+        (mqa_heads * (splits as usize) * head_dim * 4) as u64,
+    )
+    .expect("alloc p_acc");
+    let d_p_ml =
+        alloc(gpu.device(), (mqa_heads * (splits as usize) * 2 * 4) as u64).expect("alloc p_ml");
+    let d_out_fp8 = alloc(gpu.device(), (mqa_heads * head_dim * 4) as u64).expect("alloc out");
+    let d_out_bf16 = alloc(gpu.device(), (mqa_heads * head_dim * 4) as u64).expect("alloc out");
+
+    // Populate slots 0, 524_288, and 1_048_575 (tests 64-bit offsets > 1 GiB!).
+    for &slot in &[0u32, 524_288u32, (seq_len - 1) as u32] {
+        let kva = MqaKvWriteArgs {
+            rows: 1,
+            head_dim: head_dim as u32,
+            pos0: slot,
+            kv_cap: seq_len as u32,
+            amax_floor: 0.0,
+        };
+        run(
+            gpu,
+            KernelRef::new(MODULE, "kernel_nemochonk_mqa_fp8_kv_write"),
+            &LaunchArgs::new(
+                Extent3::linear(1),
+                Extent3::linear(128),
+                &[
+                    KernelArg::Bytes(bytes_of(&kva)),
+                    KernelArg::Buffer(d_ok.view()),
+                    KernelArg::Buffer(d_ov.view()),
+                    KernelArg::Buffer(d_kv_fp8.view()),
+                ],
+            ),
+        );
+        run(
+            gpu,
+            KernelRef::new(MODULE, "kernel_nemochonk_mqa_bf16_kv_write"),
+            &LaunchArgs::new(
+                Extent3::linear(1),
+                Extent3::linear(256),
+                &[
+                    KernelArg::Bytes(bytes_of(&kva)),
+                    KernelArg::Buffer(d_ok.view()),
+                    KernelArg::Buffer(d_ov.view()),
+                    KernelArg::Buffer(d_kv_bf16.view()),
+                ],
+            ),
+        );
+        let ika = IdxKCacheArgs {
+            rows: 1,
+            head_dim: idx_d as u32,
+            pos0: slot,
+            kv_cap: seq_len as u32,
+            eps: 1e-6,
+            amax_floor: 1e-10,
+        };
+        run(
+            gpu,
+            KernelRef::new(MODULE, "kernel_nemochonk_idx_k_cache_write"),
+            &LaunchArgs::new(
+                Extent3::linear(1),
+                Extent3::linear(128),
+                &[
+                    KernelArg::Bytes(bytes_of(&ika)),
+                    KernelArg::Buffer(d_oik.view()),
+                    KernelArg::Buffer(d_nw.view()),
+                    KernelArg::Buffer(d_nb.view()),
+                    KernelArg::Buffer(d_idx_k.view()),
+                ],
+            ),
+        );
+    }
+
+    // Score all 1,048,576 indexer keys at pos0 = 1_048_575.
+    let sc_args = IdxScoresArgs {
+        rows: 1,
+        n_heads: idx_h as u32,
+        head_dim: idx_d as u32,
+        pos0: (seq_len - 1) as u32,
+        score_stride: seq_len as u32,
+    };
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_idx_scores"),
+        &LaunchArgs::new(
+            Extent3::new((seq_len as u32).div_ceil(16), 1, 1),
+            Extent3::linear(128),
+            &[
+                KernelArg::Bytes(bytes_of(&sc_args)),
+                KernelArg::Buffer(d_iq1m.view()),
+                KernelArg::Buffer(d_iw1m.view()),
+                KernelArg::Buffer(d_idx_k.view()),
+                KernelArg::Buffer(d_scores.view()),
+            ],
+        ),
+    );
+    // Run Split-K FP8 and BF16 attention at pos0 = 1_048_575 using `d_topk` (which includes slot 1_048_575!).
+    let ask = MqaAttnSplitkArgs {
+        rows: 1,
+        n_heads: mqa_heads as u32,
+        head_dim: head_dim as u32,
+        pos0: (seq_len - 1) as u32,
+        topk: topk as u32,
+        splits,
+        scale,
+    };
+    let red = MqaSplitkReduceArgs {
+        rows: 1,
+        n_heads: mqa_heads as u32,
+        head_dim: head_dim as u32,
+        splits,
+    };
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_fp8_attn_splitk"),
+        &LaunchArgs::new(
+            Extent3::new(mqa_heads as u32, 1, splits),
+            Extent3::linear(32),
+            &[
+                KernelArg::Bytes(bytes_of(&ask)),
+                KernelArg::Buffer(d_q1m.view()),
+                KernelArg::Buffer(d_kv_fp8.view()),
+                KernelArg::Buffer(d_topk.view()),
+                KernelArg::Buffer(d_p_acc.view()),
+                KernelArg::Buffer(d_p_ml.view()),
+            ],
+        ),
+    );
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_splitk_reduce"),
+        &LaunchArgs::new(
+            Extent3::new(mqa_heads as u32, 1, 1),
+            Extent3::linear(32),
+            &[
+                KernelArg::Bytes(bytes_of(&red)),
+                KernelArg::Buffer(d_p_acc.view()),
+                KernelArg::Buffer(d_p_ml.view()),
+                KernelArg::Buffer(d_out_fp8.view()),
+            ],
+        ),
+    );
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_bf16_attn_splitk"),
+        &LaunchArgs::new(
+            Extent3::new(mqa_heads as u32, 1, splits),
+            Extent3::linear(32),
+            &[
+                KernelArg::Bytes(bytes_of(&ask)),
+                KernelArg::Buffer(d_q1m.view()),
+                KernelArg::Buffer(d_kv_bf16.view()),
+                KernelArg::Buffer(d_topk.view()),
+                KernelArg::Buffer(d_p_acc.view()),
+                KernelArg::Buffer(d_p_ml.view()),
+            ],
+        ),
+    );
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_splitk_reduce"),
+        &LaunchArgs::new(
+            Extent3::new(mqa_heads as u32, 1, 1),
+            Extent3::linear(32),
+            &[
+                KernelArg::Bytes(bytes_of(&red)),
+                KernelArg::Buffer(d_p_acc.view()),
+                KernelArg::Buffer(d_p_ml.view()),
+                KernelArg::Buffer(d_out_bf16.view()),
+            ],
+        ),
+    );
+    drain(gpu);
+
+    let out_fp8 = gpu.read_f32(&d_out_fp8);
+    let out_bf16 = gpu.read_f32(&d_out_bf16);
+    assert!(out_fp8.iter().all(|v| v.is_finite()));
+    assert!(out_bf16.iter().all(|v| v.is_finite()));
+    // At least one non-zero value attended from the populated slots (0, 524288, 1048575).
+    assert!(out_fp8.iter().any(|v| v.abs() > 1e-4));
+    assert!(out_bf16.iter().any(|v| v.abs() > 1e-4));
+}
+
+// ---- 8. Vision transformer kernels -----------------------------------------
+
+/// Verifies `vit_rope2d`, `vit_attn`, `vit_swiglu`, `vit_patch_merge`, and
+/// `vit_gelu` (both tanh-approx and exact erf) against CPU oracles.
+pub fn vit_kernels_match_oracle(gpu: &Gpu) {
+    let grid_h = 4usize;
+    let grid_w = 6usize;
+    let n_tok = grid_h * grid_w;
+    let n_heads = 4usize;
+    let head_dim = 64usize;
+    let dim = n_heads * head_dim;
+    let theta = 10_000.0_f32;
+    let merge = 2usize;
+
+    let q_in: Vec<f32> = (0..n_tok * dim)
+        .map(|i| ((i as f32) * 0.071).sin() * 0.8)
+        .collect();
+    let k_in: Vec<f32> = (0..n_tok * dim)
+        .map(|i| ((i as f32) * 0.059).cos() * 0.8)
+        .collect();
+    let v_in: Vec<f32> = (0..n_tok * dim)
+        .map(|i| ((i as f32) * 0.043).sin() * 0.7)
+        .collect();
+
+    // CPU oracle for Pixtral 2D complex RoPE.
+    let mut want_q = q_in.clone();
+    let mut want_k = k_in.clone();
+    let half = head_dim / 2;
+    let quarter = half / 2;
+    for tok in 0..n_tok {
+        let r = tok / grid_w;
+        let c = tok % grid_w;
+        for h in 0..n_heads {
+            for p in 0..half {
+                let freq_idx = if p < quarter {
+                    2 * p
+                } else {
+                    2 * (p - quarter) + 1
+                };
+                let pos = if p < quarter { r as f32 } else { c as f32 };
+                let inv_freq = theta.powf(-((2 * freq_idx) as f32) / (head_dim as f32));
+                let (s, cs) = (pos * inv_freq).sin_cos();
+                let base = (tok * n_heads + h) * head_dim + 2 * p;
+                let (q0, q1) = (want_q[base], want_q[base + 1]);
+                want_q[base] = q0 * cs - q1 * s;
+                want_q[base + 1] = q0 * s + q1 * cs;
+                let (k0, k1) = (want_k[base], want_k[base + 1]);
+                want_k[base] = k0 * cs - k1 * s;
+                want_k[base + 1] = k0 * s + k1 * cs;
+            }
+        }
+    }
+
+    // CPU oracle for full bidirectional MHA.
+    let scale = (head_dim as f32).powf(-0.5);
+    let mut want_attn = vec![0.0_f32; n_tok * dim];
+    for qr in 0..n_tok {
+        for h in 0..n_heads {
+            let qp = &want_q[(qr * n_heads + h) * head_dim..][..head_dim];
+            let mut sc = Vec::with_capacity(n_tok);
+            for kr in 0..n_tok {
+                let kp = &want_k[(kr * n_heads + h) * head_dim..][..head_dim];
+                let dot: f32 = qp.iter().zip(kp).map(|(a, b)| a * b).sum();
+                sc.push(dot * scale);
+            }
+            let mx = sc.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = sc.iter().map(|&v| (v - mx).exp()).collect();
+            let sum: f32 = exps.iter().sum();
+            let dst = &mut want_attn[(qr * n_heads + h) * head_dim..][..head_dim];
+            for (kr, &e) in exps.iter().enumerate() {
+                let p = e / sum;
+                let vp = &v_in[(kr * n_heads + h) * head_dim..][..head_dim];
+                for d in 0..head_dim {
+                    dst[d] += p * vp[d];
+                }
+            }
+        }
+    }
+
+    // CPU oracle for channel-major 2x2 patch merge.
+    let out_h = grid_h / merge;
+    let out_w = grid_w / merge;
+    let m2 = merge * merge;
+    let mut want_merged = vec![0.0_f32; out_h * out_w * dim * m2];
+    for mh in 0..out_h {
+        for mw in 0..out_w {
+            let ot = mh * out_w + mw;
+            for c in 0..dim {
+                for sy in 0..merge {
+                    for sx in 0..merge {
+                        let st = (mh * merge + sy) * grid_w + (mw * merge + sx);
+                        want_merged[ot * (dim * m2) + c * m2 + sy * merge + sx] =
+                            want_attn[st * dim + c];
+                    }
+                }
+            }
+        }
+    }
+
+    let d_q = upload_bytes(gpu, &f32_bytes(&q_in));
+    let d_k = upload_bytes(gpu, &f32_bytes(&k_in));
+    let d_v = upload_bytes(gpu, &f32_bytes(&v_in));
+    let d_attn = alloc(gpu.device(), (n_tok * dim * 4) as u64).expect("alloc");
+    let d_merged = alloc(gpu.device(), (want_merged.len() * 4) as u64).expect("alloc");
+    let d_swiglu = alloc(gpu.device(), (n_tok * dim * 4) as u64).expect("alloc");
+    let d_gelu_t = alloc(gpu.device(), (n_tok * dim * 4) as u64).expect("alloc");
+    let d_gelu_e = alloc(gpu.device(), (n_tok * dim * 4) as u64).expect("alloc");
+
+    let ra = VitRope2dArgs {
+        grid_h: grid_h as u32,
+        grid_w: grid_w as u32,
+        n_heads: n_heads as u32,
+        head_dim: head_dim as u32,
+        theta,
+    };
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_vit_rope2d"),
+        &LaunchArgs::new(
+            Extent3::new(n_tok as u32, n_heads as u32, 1),
+            Extent3::linear(half as u32),
+            &[
+                KernelArg::Bytes(bytes_of(&ra)),
+                KernelArg::Buffer(d_q.view()),
+                KernelArg::Buffer(d_k.view()),
+            ],
+        ),
+    );
+    let aa = VitAttnArgs {
+        rows: n_tok as u32,
+        n_heads: n_heads as u32,
+        head_dim: head_dim as u32,
+        scale,
+    };
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_vit_attn"),
+        &LaunchArgs::new(
+            Extent3::new((n_tok as u32).div_ceil(4), n_heads as u32, 1),
+            Extent3::linear(128),
+            &[
+                KernelArg::Bytes(bytes_of(&aa)),
+                KernelArg::Buffer(d_q.view()),
+                KernelArg::Buffer(d_k.view()),
+                KernelArg::Buffer(d_v.view()),
+                KernelArg::Buffer(d_attn.view()),
+            ],
+        ),
+    );
+    let ma = VitMergeArgs {
+        grid_h: grid_h as u32,
+        grid_w: grid_w as u32,
+        dim: dim as u32,
+        merge: merge as u32,
+    };
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_vit_patch_merge"),
+        &LaunchArgs::new(
+            Extent3::new(((dim * m2) as u32).div_ceil(256), (out_h * out_w) as u32, 1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&ma)),
+                KernelArg::Buffer(d_attn.view()),
+                KernelArg::Buffer(d_merged.view()),
+            ],
+        ),
+    );
+    let ca = CountArgs {
+        count: (n_tok * dim) as u32,
+    };
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_vit_swiglu"),
+        &LaunchArgs::new(
+            Extent3::linear(((n_tok * dim) as u32).div_ceil(256)),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&ca)),
+                KernelArg::Buffer(d_v.view()),
+                KernelArg::Buffer(d_attn.view()),
+                KernelArg::Buffer(d_swiglu.view()),
+            ],
+        ),
+    );
+    let gt = VitGeluArgs {
+        count: (n_tok * dim) as u32,
+        tanh_approx: 1,
+    };
+    let ge = VitGeluArgs {
+        count: (n_tok * dim) as u32,
+        tanh_approx: 0,
+    };
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_vit_gelu"),
+        &LaunchArgs::new(
+            Extent3::linear(((n_tok * dim) as u32).div_ceil(256)),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&gt)),
+                KernelArg::Buffer(d_v.view()),
+                KernelArg::Buffer(d_gelu_t.view()),
+            ],
+        ),
+    );
+    run(
+        gpu,
+        KernelRef::new(MODULE, "kernel_nemochonk_vit_gelu"),
+        &LaunchArgs::new(
+            Extent3::linear(((n_tok * dim) as u32).div_ceil(256)),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&ge)),
+                KernelArg::Buffer(d_v.view()),
+                KernelArg::Buffer(d_gelu_e.view()),
+            ],
+        ),
+    );
+    drain(gpu);
+
+    assert_close(&gpu.read_f32(&d_q), &want_q, 1e-5, "vit_rope2d_q");
+    assert_close(&gpu.read_f32(&d_k), &want_k, 1e-5, "vit_rope2d_k");
+    assert_close(&gpu.read_f32(&d_attn), &want_attn, 1e-5, "vit_attn");
+    assert_close(
+        &gpu.read_f32(&d_merged),
+        &want_merged,
+        1e-5,
+        "vit_patch_merge",
+    );
+
+    let want_swiglu: Vec<f32> = v_in
+        .iter()
+        .zip(&want_attn)
+        .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
+        .collect();
+    assert_close(&gpu.read_f32(&d_swiglu), &want_swiglu, 1e-5, "vit_swiglu");
+
+    let want_gelu_t: Vec<f32> = v_in
+        .iter()
+        .map(|&x| {
+            let inner = 0.797_884_6_f32 * (x + 0.044_715_f32 * x * x * x);
+            0.5 * x * (1.0 + inner.tanh())
+        })
+        .collect();
+    assert_close(
+        &gpu.read_f32(&d_gelu_t),
+        &want_gelu_t,
+        1e-5,
+        "vit_gelu_tanh",
+    );
+    // Exact GELU stays within 5e-4 of tanh GELU on [-1, 1].
+    assert_close(&gpu.read_f32(&d_gelu_e), &want_gelu_t, 5e-4, "vit_gelu_erf");
 }

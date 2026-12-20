@@ -16,7 +16,8 @@ use shiso_ir::{Block, MediaSource, Message, Request, Role};
 use shiso_server::tokenizer::Vocabulary;
 use shiso_server::tokenizer::jinja_helpers::ToolJsonStyle;
 use shiso_server::tokenizer::message_preprocess::{
-    MediaPolicy, MediaWraps, PreprocessError, expand_media_pads, expand_vision_pads, preprocess,
+    MediaPolicy, MediaWraps, PreprocessError, expand_media_pads, expand_media_pads_with_grids,
+    expand_vision_pads, preprocess,
 };
 use shiso_server::tokenizer::render_prompt::PromptRenderer;
 use shiso_vision::{ImageLimits, MediaPlacement, PatchGeometry, PreprocessSpec};
@@ -308,6 +309,7 @@ fn image_and_audio_markers_expand_in_order_with_their_own_brackets() {
     let (image, audio) = (TokenId::new(9), TokenId::new(11));
     let wraps = MediaWraps {
         image: Some((TokenId::new(20), TokenId::new(21))),
+        image_grid_breaks: None,
         audio: Some((TokenId::new(30), TokenId::new(31))),
     };
     let pads = PadTokens::new(Some(image), None).with_audio(Some(audio));
@@ -333,6 +335,37 @@ fn the_family_placements_declare_audio_where_the_family_hears() {
         Some(("<|audio>", "<audio|>"))
     );
     assert_eq!(MediaPlacement::QWEN35.audio_marker, None);
+    assert_eq!(MediaPlacement::NEMOCHONK.image_marker, "[IMG]");
+    assert_eq!(
+        MediaPlacement::NEMOCHONK.image_grid_breaks,
+        Some(("[IMG_BREAK]", "[IMG_END]"))
+    );
+}
+
+/// `NemoChonk` interleaves `[IMG_BREAK]` between merged image rows and terminates
+/// the final row with `[IMG_END]`.
+#[test]
+fn nemochonk_image_grid_breaks_expand_rows_with_break_and_end() {
+    let img = TokenId::new(10);
+    let brk = TokenId::new(12);
+    let end = TokenId::new(13);
+    let wraps = MediaWraps {
+        image: None,
+        image_grid_breaks: Some((brk, end)),
+        audio: None,
+    };
+    let pads = PadTokens::new(Some(img), None);
+    let (expanded, ranges) = expand_media_pads_with_grids(
+        vec![TokenId::new(3), img, TokenId::new(4)],
+        &[6],
+        &[Some((2, 3))],
+        pads,
+        wraps,
+    )
+    .expect("2x3 grid expands cleanly");
+    let ids: Vec<u32> = expanded.iter().map(|t| t.get()).collect();
+    assert_eq!(ids, vec![3, 10, 10, 10, 12, 10, 10, 10, 13, 4]);
+    assert_eq!(ranges, vec![1..9]);
 }
 
 // --- the bracketed placement -----------------------------------------------

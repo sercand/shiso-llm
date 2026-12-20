@@ -39,12 +39,12 @@ impl std::fmt::Debug for ConsolidatedDir {
 }
 
 /// Shape and packing descriptor for [`ConsolidatedDir::upload_stacked_experts`].
-struct ExpertStackDesc<'a> {
-    tag: MemTag,
-    count: u64,
-    stride: u64,
-    dtype: StDType,
-    shape: &'a [u64],
+pub(crate) struct ExpertStackDesc<'a> {
+    pub(crate) tag: MemTag,
+    pub(crate) count: u64,
+    pub(crate) stride: u64,
+    pub(crate) dtype: StDType,
+    pub(crate) shape: &'a [u64],
 }
 
 impl ConsolidatedDir {
@@ -129,7 +129,7 @@ impl ConsolidatedDir {
     }
 
     /// Copies one validated tensor directly to a newly allocated tagged device buffer.
-    fn upload(
+    pub(crate) fn upload(
         &self,
         backend: &Arc<dyn Backend>,
         tag: MemTag,
@@ -147,7 +147,7 @@ impl ConsolidatedDir {
     /// Packs `desc.count` per-expert tensors into a contiguous device buffer
     /// using one host staging buffer and one `copy_h2d` transfer instead of
     /// `count` tiny synchronous transfers.
-    fn upload_stacked_experts(
+    pub(crate) fn upload_stacked_experts(
         &self,
         backend: &Arc<dyn Backend>,
         stage: &mut Vec<u8>,
@@ -190,7 +190,7 @@ impl ConsolidatedDir {
     /// Called periodically during loading rather than per tensor to avoid
     /// tens of thousands of per-expert `madvise`/`fadvise` TLB shootdowns
     /// while still keeping unified-memory page cache bounded.
-    fn release_all_cached(&self) {
+    pub(crate) fn release_all_cached(&self) {
         for shard in &self.shards {
             shard.release_cached(0..shard.len());
         }
@@ -198,7 +198,7 @@ impl ConsolidatedDir {
 
     /// Validates dtype and shape (accepting `[C, 1, K]` as equivalent to `[C, K]`
     /// when `squeeze_middle` is enabled) and returns `(shard_idx, file_range, bytes)`.
-    fn tensor_checked(
+    pub(crate) fn tensor_checked(
         &self,
         name: &str,
         expected_dtype: StDType,

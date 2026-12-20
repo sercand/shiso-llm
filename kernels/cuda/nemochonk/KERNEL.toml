@@ -4,10 +4,12 @@
 # RMSNorm, vectorized BF16 linear projection and f32->bf16 cast, LayerNorm,
 # clamped squared-ReLU, Gated DeltaProduct (width-4 causal conv1d + SiLU,
 # multi-Householder delta-rule recurrence in f32 state, gated grouped RMSNorm),
-# DSA FP8 indexer (Q/K UE8M0 quantization, ReLU weighted scoring, deterministic
-# radix top-k), 528-byte FP8 Sparse MQA KV cache & attention, score-biased
-# normalized sigmoid MoE routing, and native packed MXFP4 routed experts (direct
-# decode and expert-grouped prefill).
+# DSA FP8 indexer (UE8M0 Q/K quantization, vectorized ReLU weighted scoring,
+# single-block and 1M-context multi-block radix top-k), 528-byte FP8 and BF16
+# Sparse MQA KV cache & Split-K attention, score-biased normalized sigmoid MoE
+# routing, native packed MXFP4 routed experts (direct + grouped), embedded MTP
+# input fusion / residual add / logit suppression, and Pixtral-style ViT
+# (2D complex RoPE, tiled bidirectional MHA, SwiGLU, 2x2 patch merge, GELU).
 
 [build]
 sources = ["nemochonk.cu"]
