@@ -1763,7 +1763,15 @@ impl ServeOptions {
             } else {
                 model.parent().unwrap_or_else(|| Path::new("."))
             };
-            beside.join("config.json")
+            let hf = beside.join("config.json");
+            if hf.exists() {
+                return hf;
+            }
+            let params = beside.join("params.json");
+            if params.exists() {
+                return params;
+            }
+            hf
         })
     }
 
@@ -1801,9 +1809,18 @@ impl ServeOptions {
     /// and the config is the one the operator has already had to point at.
     #[must_use]
     pub fn tokenizer_path(&self) -> PathBuf {
-        self.tokenizer
-            .clone()
-            .unwrap_or_else(|| beside_config_or_compat(&self.config_path(), "tokenizer.json"))
+        self.tokenizer.clone().unwrap_or_else(|| {
+            let cfg = self.config_path();
+            let hf = beside_config_or_compat(&cfg, "tokenizer.json");
+            if hf.exists() {
+                return hf;
+            }
+            let tekken = beside_config_or_compat(&cfg, "tekken.json");
+            if tekken.exists() {
+                return tekken;
+            }
+            hf
+        })
     }
 
     /// The image limits these flags describe.
@@ -2009,6 +2026,8 @@ pub enum ParserChoice {
     Qwen3,
     /// Use Qwen 3.5 tags: Qwen 3's reasoning tags around an XML call body.
     Qwen35,
+    /// Use Mistral tags (`[THINK]`/`[/THINK]` and `[TOOL_CALLS]name[ARGS]{...}`).
+    Mistral,
 }
 
 impl ParserChoice {
@@ -2020,6 +2039,7 @@ impl ParserChoice {
             Self::None => ReasoningScheme::None,
             Self::Gemma4 => ReasoningScheme::Gemma4,
             Self::Qwen3 | Self::Qwen35 => ReasoningScheme::Qwen3,
+            Self::Mistral => ReasoningScheme::Mistral,
         }
     }
 
@@ -2032,6 +2052,7 @@ impl ParserChoice {
             Self::Gemma4 => ToolCallScheme::Gemma4,
             Self::Qwen3 => ToolCallScheme::Qwen3,
             Self::Qwen35 => ToolCallScheme::Qwen35,
+            Self::Mistral => ToolCallScheme::Mistral,
         }
     }
 }

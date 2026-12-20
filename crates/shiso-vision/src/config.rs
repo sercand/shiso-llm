@@ -39,6 +39,12 @@ const MAX_GEOMETRY_FIELD: usize = 256;
 /// else does not have to edit this one.
 const HALF: [f32; 3] = [0.5, 0.5, 0.5];
 
+/// CLIP RGB normalization mean used by the Pixtral-family vision encoder.
+const CLIP_MEAN: [f32; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
+
+/// CLIP RGB normalization standard deviation used by the Pixtral-family vision encoder.
+const CLIP_STD: [f32; 3] = [0.268_629_54, 0.261_302_6, 0.275_777_1];
+
 /// Gemma 4's spatial patch edge, in pixels.
 const GEMMA4_PATCH: usize = 16;
 
@@ -262,6 +268,14 @@ pub enum ResizeRule {
         /// Most merged tokens a picture may cost.
         max_tokens: u32,
     },
+    /// Downscale only when `max(h, w) > max_image_size` (preserving aspect ratio
+    /// with round-half-to-even, clamped to at least 1 px), then ceil each side
+    /// to a whole multiple of [`PatchGeometry::grid_unit`]:
+    /// `tokens = (side - 1) / grid_unit + 1`, `target = tokens * grid_unit`.
+    MaxEdgeCeil {
+        /// Maximum pixel edge before downscaling (`1540`).
+        max_image_size: u32,
+    },
 }
 
 /// Everything about turning a decoded frame into patch rows that varies by
@@ -441,6 +455,28 @@ impl PreprocessSpec {
             std: HALF,
             resample: Resample::CatmullRom,
         }
+    }
+
+    /// `NemoChonk`'s preprocessing spec: `patch_size` patches (no temporal axis),
+    /// `spatial_merge_size` spatial merge, [`ResizeRule::MaxEdgeCeil`] bounded
+    /// by `max_image_size`, and CLIP RGB normalization statistics.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`PatchGeometry::new`] errors if `patch_size` or
+    /// `spatial_merge_size` is zero or above `MAX_GEOMETRY_FIELD`.
+    pub fn nemochonk(
+        patch_size: usize,
+        spatial_merge_size: usize,
+        max_image_size: u32,
+    ) -> Result<Self, VisionError> {
+        Ok(Self {
+            geometry: PatchGeometry::new(patch_size, 1, spatial_merge_size)?,
+            resize: ResizeRule::MaxEdgeCeil { max_image_size },
+            mean: CLIP_MEAN,
+            std: CLIP_STD,
+            resample: Resample::CatmullRom,
+        })
     }
 }
 

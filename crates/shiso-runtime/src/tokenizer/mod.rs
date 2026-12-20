@@ -25,6 +25,7 @@ pub mod jinja_helpers;
 pub mod literal_text;
 pub mod message_preprocess;
 pub mod render_prompt;
+pub mod tekken;
 pub mod turn_replay;
 
 use std::path::Path;
@@ -81,6 +82,10 @@ impl Vocabulary {
     /// the vocabulary with no opening token, which is what a checkpoint that
     /// declares none behaves like.
     pub fn from_file(path: &Path) -> Result<Self, TokenizerError> {
+        if tekken::is_tekken_path(path) {
+            let (inner, bos) = tekken::load_tekken_file(path)?;
+            return Ok(Self { inner, bos });
+        }
         let inner =
             tokenizers::Tokenizer::from_file(path).map_err(|error| TokenizerError::Load {
                 path: path.display().to_string(),
@@ -410,6 +415,14 @@ impl Vocabulary {
     pub fn audio_wrap_ids(&self, placement: &MediaPlacement) -> Option<(TokenId, TokenId)> {
         let (open, close) = placement.wrap_audio?;
         Some((self.marker_id(open)?, self.marker_id(close)?))
+    }
+
+    /// The `(row_break, image_end)` token ids interleaved into a 2D image grid,
+    /// when the family declares them and this vocabulary has both.
+    #[must_use]
+    pub fn image_grid_break_ids(&self, placement: &MediaPlacement) -> Option<(TokenId, TokenId)> {
+        let (brk, end) = placement.image_grid_breaks?;
+        Some((self.marker_id(brk)?, self.marker_id(end)?))
     }
 }
 

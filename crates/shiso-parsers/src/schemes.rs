@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use crate::mistral::{self, MistralStreamParser};
 use crate::prose::TrimmedProse;
 use crate::segment::Segment;
 use crate::string_params::StringParams;
@@ -22,6 +23,8 @@ pub enum ReasoningScheme {
     Qwen3,
     /// Inkling-2 reasoning block: `<|content_thinking|>` … `<|end_message|>`.
     Inkling2,
+    /// Mistral reasoning delimiters: `[THINK]` … `[/THINK]`.
+    Mistral,
 }
 
 /// Which tool-call tags a stream carries.
@@ -38,6 +41,8 @@ pub enum ToolCallScheme {
     Qwen35,
     /// Inkling-2 tool calling: `<|content_invoke_tool_json|>{"name": ..., "args": ...}<|end_message|>`.
     Inkling2,
+    /// Mistral tool calling: `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]{...}`.
+    Mistral,
 }
 
 /// A stateful parser over decoded text.
@@ -93,6 +98,7 @@ const fn reasoning_tags(reasoning: ReasoningScheme) -> (&'static str, &'static s
         ReasoningScheme::Gemma4 => ("<|channel>thought\n", "<channel|>"),
         ReasoningScheme::Qwen3 => ("<think>", "</think>"),
         ReasoningScheme::Inkling2 => ("<|content_thinking|>", "<|end_message|>"),
+        ReasoningScheme::Mistral => (mistral::THINK_OPEN, mistral::THINK_CLOSE),
     }
 }
 
@@ -108,6 +114,7 @@ const fn tool_tags(tools: ToolCallScheme) -> (&'static str, &'static str, ToolBo
             "<|end_message|>",
             ToolBody::Json,
         ),
+        ToolCallScheme::Mistral => (mistral::TOOL_CALLS, "", ToolBody::None),
     }
 }
 
@@ -134,6 +141,10 @@ pub fn generated_tags(reasoning: ReasoningScheme, tools: ToolCallScheme) -> Vec<
     if reasoning == ReasoningScheme::Inkling2 {
         tags.push("<|message_model|>");
         tags.push("<|content_text|>");
+    }
+    if tools == ToolCallScheme::Mistral {
+        tags.push(mistral::ARGS);
+        tags.push(mistral::CALL_ID);
     }
     tags
 }
@@ -226,6 +237,19 @@ fn build(
 ) -> Box<dyn StreamParser> {
     if reasoning == ReasoningScheme::None && tools == ToolCallScheme::None {
         return Box::new(PassthroughParser);
+    }
+
+    if reasoning == ReasoningScheme::Mistral || tools == ToolCallScheme::Mistral {
+        let inner = MistralStreamParser::new(
+            reasoning == ReasoningScheme::Mistral,
+            tools == ToolCallScheme::Mistral,
+            in_thinking,
+        );
+        return if trim_prose {
+            Box::new(TrimmedProse::new(inner))
+        } else {
+            Box::new(inner)
+        };
     }
 
     let (think_open, think_close) = reasoning_tags(reasoning);

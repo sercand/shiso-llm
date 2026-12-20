@@ -144,6 +144,7 @@ fn default_hidden_act() -> String {
 /// missing field that only exists on the supported ones.
 #[derive(Debug, Deserialize)]
 struct Head {
+    #[serde(default)]
     model_type: String,
     #[serde(default)]
     architectures: Vec<String>,
@@ -171,10 +172,13 @@ impl HfConfig {
 
     /// Parses a config that is already in memory.
     ///
+    /// Documents that omit `model_type` parse with an empty [`Self::model_type`]
+    /// so family readers can inspect structural keys through [`Self::section`].
+    ///
     /// # Errors
     ///
-    /// [`CoreError::Json`] when the text is not valid JSON or has no
-    /// `model_type`.
+    /// [`CoreError::Json`] when the text is not valid JSON or `model_type` /
+    /// `architectures` carry unexpected JSON types.
     pub fn from_json_str(text: &str) -> CoreResult<Self> {
         let document: serde_json::Value = serde_json::from_str(text)?;
         let head: Head = serde_json::from_value(document.clone())?;

@@ -25,6 +25,7 @@
 #![deny(unsafe_code)]
 
 pub mod gemma_dict;
+pub mod mistral;
 mod prose;
 pub mod schemes;
 pub mod segment;
@@ -33,6 +34,7 @@ pub mod tags;
 pub mod tool_scaffold;
 
 pub use gemma_dict::{GemmaDictError, gemma_dict_to_json};
+pub use mistral::MistralStreamParser;
 pub use schemes::{
     PassthroughParser, ReasoningScheme, StreamParser, ToolCallScheme, gemma4, generated_tags,
     parser, parser_for_prompt, parser_for_prompt_with, passthrough, qwen3, qwen35,

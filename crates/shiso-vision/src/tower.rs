@@ -52,6 +52,10 @@ pub struct MediaPlacement {
     /// Tokens written before and after the repeated run, when the family wants
     /// them.
     pub wrap_image: Option<(&'static str, &'static str)>,
+    /// Optional `(row_break, image_end)` markers interleaved into a 2D image
+    /// token grid: each of the first `H - 1` rows of `W` markers is followed
+    /// by `row_break`, and the final row is followed by `image_end`.
+    pub image_grid_breaks: Option<(&'static str, &'static str)>,
     /// The marker the template writes once per audio clip, when the family hears.
     pub audio_marker: Option<&'static str>,
     /// Tokens written before and after an audio clip's run.
@@ -70,6 +74,7 @@ impl MediaPlacement {
         image_marker: "<|image_pad|>",
         video_marker: Some("<|video_pad|>"),
         wrap_image: None,
+        image_grid_breaks: None,
         audio_marker: None,
         wrap_audio: None,
     };
@@ -85,6 +90,7 @@ impl MediaPlacement {
         image_marker: "<|image|>",
         video_marker: None,
         wrap_image: Some(("<|image>", "<image|>")),
+        image_grid_breaks: None,
         audio_marker: Some("<|audio|>"),
         wrap_audio: Some(("<|audio>", "<audio|>")),
     };
@@ -102,6 +108,7 @@ impl MediaPlacement {
         image_marker: "<image>",
         video_marker: None,
         wrap_image: Some(("<|image_start|>", "<|image_end|>")),
+        image_grid_breaks: None,
         audio_marker: None,
         wrap_audio: None,
     };
@@ -113,6 +120,18 @@ impl MediaPlacement {
         image_marker: "<|unused_200054|>",
         video_marker: None,
         wrap_image: None,
+        image_grid_breaks: None,
+        audio_marker: None,
+        wrap_audio: None,
+    };
+
+    /// `NemoChonk`'s 2D image grid placement: each merged row of `W` `[IMG]`
+    /// tokens ends with `[IMG_BREAK]`, and the final row ends with `[IMG_END]`.
+    pub const NEMOCHONK: Self = Self {
+        image_marker: "[IMG]",
+        video_marker: None,
+        wrap_image: None,
+        image_grid_breaks: Some(("[IMG_BREAK]", "[IMG_END]")),
         audio_marker: None,
         wrap_audio: None,
     };

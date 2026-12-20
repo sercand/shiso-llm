@@ -131,7 +131,10 @@ impl ChatTemplate {
             // is over; leaving it in and then asking the model to continue that
             // turn is a contradiction the model resolves by starting a new one.
             let trimmed = rendered.trim_end();
-            let stripped = trimmed.strip_suffix("<|im_end|>").unwrap_or(trimmed);
+            let stripped = trimmed
+                .strip_suffix("<|im_end|>")
+                .or_else(|| trimmed.strip_suffix("</s>"))
+                .unwrap_or(trimmed);
             return Ok(stripped.to_owned());
         }
         Ok(rendered)

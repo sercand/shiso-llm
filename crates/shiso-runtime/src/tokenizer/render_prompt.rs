@@ -43,7 +43,7 @@ use crate::tokenizer::chat_render::{ChatTemplate, RenderFlags};
 use crate::tokenizer::jinja_helpers::ToolJsonStyle;
 use crate::tokenizer::literal_text;
 use crate::tokenizer::message_preprocess::{
-    DEFAULT_AUDIO_LIMITS, MediaPolicy, MediaWraps, expand_media_pads, preprocess,
+    DEFAULT_AUDIO_LIMITS, MediaPolicy, MediaWraps, expand_media_pads_with_grids, preprocess,
 };
 use crate::tokenizer::turn_replay::TurnReplay;
 
@@ -142,6 +142,16 @@ impl EffortSpelling {
         xhigh: "xhigh",
     };
 
+    /// For Tekken v15 checkpoints that accept `low`, `high`, and `max` (default
+    /// `high`).
+    pub const MISTRAL_V15: Self = Self {
+        minimal: "low",
+        low: "low",
+        medium: "high",
+        high: "high",
+        xhigh: "max",
+    };
+
     /// The word this family's template accepts for `effort`.
     #[must_use]
     pub const fn spell(self, effort: Effort) -> &'static str {
@@ -169,6 +179,8 @@ pub struct PromptRenderer {
     protected: literal_text::Protected,
     /// The bracket ids, for a family that brackets an image's run.
     wrap: Option<(TokenId, TokenId)>,
+    /// The `(row_break, image_end)` ids for a family that interleaves 2D image rows.
+    image_grid_breaks: Option<(TokenId, TokenId)>,
     /// The bracket around an audio clip's run.
     audio_wrap: Option<(TokenId, TokenId)>,
     /// The family's placement as the tower attached it: the marker *strings*
@@ -218,6 +230,7 @@ impl PromptRenderer {
             pads: PadTokens::default(),
             protected,
             wrap: None,
+            image_grid_breaks: None,
             audio_wrap: None,
             placement: None,
             limits: ImageLimits::default(),
@@ -301,12 +314,19 @@ impl PromptRenderer {
             );
         }
         self.wrap = self.vocabulary.wrap_ids(&placement);
+        self.image_grid_breaks = self.vocabulary.image_grid_break_ids(&placement);
         self.audio_wrap = self.vocabulary.audio_wrap_ids(&placement);
         self.placement = Some(placement);
         if self.wrap.is_none() && placement.wrap_image.is_some() {
             tracing::warn!(
                 "this family brackets an image's pad run but this vocabulary declares no \
                  bracket; the run will be rendered bare"
+            );
+        }
+        if self.image_grid_breaks.is_none() && placement.image_grid_breaks.is_some() {
+            tracing::warn!(
+                "this family interleaves 2D image row breaks but this vocabulary declares none; \
+                 the run will be rendered flat"
             );
         }
         self.vision = Some(spec.clone());
@@ -446,23 +466,30 @@ impl PromptRenderer {
             .map_err(|error| AppError::internal("encoding the rendered prompt", error))?;
         let wraps = MediaWraps {
             image: self.wrap,
+            image_grid_breaks: self.image_grid_breaks,
             audio: self.audio_wrap,
         };
-        let (tokens, token_ranges) =
-            expand_media_pads(tokens, &prepared.pad_counts, self.pads, wraps).map_err(|error| {
-                // The template writes one marker per item and marker text in a
-                // message is read as text, so a count that disagrees is media
-                // in a turn the template does not render.
-                AppError::bad_request(
-                    format!(
-                        "the prompt holds {} media marker(s) for {} attached item(s); media is \
+        let (tokens, token_ranges) = expand_media_pads_with_grids(
+            tokens,
+            &prepared.pad_counts,
+            &prepared.image_grids,
+            self.pads,
+            wraps,
+        )
+        .map_err(|error| {
+            // The template writes one marker per item and marker text in a
+            // message is read as text, so a count that disagrees is media
+            // in a turn the template does not render.
+            AppError::bad_request(
+                format!(
+                    "the prompt holds {} media marker(s) for {} attached item(s); media is \
                          accepted only where this model's template renders it",
-                        error.markers, error.items
-                    ),
-                    Some("messages"),
-                    "invalid_media",
-                )
-            })?;
+                    error.markers, error.items
+                ),
+                Some("messages"),
+                "invalid_media",
+            )
+        })?;
         let media_spans = self.locate_media_spans(&text, &literal, &token_ranges)?;
 
         Ok(Rendered {

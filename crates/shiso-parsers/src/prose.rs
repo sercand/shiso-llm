@@ -24,12 +24,11 @@
 
 use crate::schemes::StreamParser;
 use crate::segment::Segment;
-use crate::tags::TagParser;
 
-/// A [`TagParser`] whose [`Segment::Text`] is trimmed at structural edges.
+/// A [`StreamParser`] whose [`Segment::Text`] is trimmed at structural edges.
 #[derive(Debug)]
-pub(crate) struct TrimmedProse {
-    inner: TagParser,
+pub(crate) struct TrimmedProse<P> {
+    inner: P,
     /// Nothing has been released since the turn began or since the last
     /// structural segment, so leading whitespace is framing.
     at_edge: bool,
@@ -38,9 +37,9 @@ pub(crate) struct TrimmedProse {
     held: String,
 }
 
-impl TrimmedProse {
+impl<P> TrimmedProse<P> {
     /// Wraps `inner`, for a turn that starts at an edge.
-    pub(crate) const fn new(inner: TagParser) -> Self {
+    pub(crate) const fn new(inner: P) -> Self {
         Self {
             inner,
             at_edge: true,
@@ -92,7 +91,7 @@ impl TrimmedProse {
     }
 }
 
-impl StreamParser for TrimmedProse {
+impl<P: StreamParser> StreamParser for TrimmedProse<P> {
     fn push(&mut self, text: &str) -> Vec<Segment> {
         let segments = self.inner.push(text);
         self.trim(segments)

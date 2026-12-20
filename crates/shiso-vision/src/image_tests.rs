@@ -740,3 +740,30 @@ fn pack_rgb_refuses_what_it_would_crop_or_overread() {
         }
     }
 }
+
+#[test]
+fn nemochonk_max_edge_ceil_matches_reference_grid_sizing_and_clip_stats() {
+    let spec = PreprocessSpec::nemochonk(14, 2, 1540).expect("valid nemochonk spec");
+    assert_eq!(spec.geometry.grid_unit(), 28);
+    // 28x28 stays 28x28 (1x1 merged token).
+    assert_eq!(target_size_for(28, 28, &spec, None), (28, 28));
+    // 512x512 ceils each edge to 19 * 28 = 532.
+    assert_eq!(target_size_for(512, 512, &spec, None), (532, 532));
+    // 1500x3000 downscales by ratio 3000/1540 -> (770, 1540), ceiled to (28*28=784, 55*28=1540).
+    assert_eq!(target_size_for(1500, 3000, &spec, None), (784, 1540));
+
+    // CLIP normalization on a constant white 28x28 patch: (1.0 - mean) / std.
+    let rgb = vec![255u8; 28 * 28 * 3];
+    let item = pack_rgb(&rgb, 28, 28, &spec).expect("28x28 packs cleanly");
+    assert_eq!(item.grid(), (1, 2, 2));
+    assert_eq!(item.pad_count(2), 1);
+    let row0 = item.row(0).expect("first patch");
+    for c in 0..3 {
+        let want = (1.0 - spec.mean[c]) / spec.std[c];
+        assert!(
+            (row0[c] - want).abs() < 1e-5,
+            "channel {c}: got {}, want {want}",
+            row0[c]
+        );
+    }
+}

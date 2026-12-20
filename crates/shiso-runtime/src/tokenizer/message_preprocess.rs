@@ -163,6 +163,9 @@ pub struct Prepared {
     pub media: Vec<MediaItem>,
     /// How many pad tokens each item occupies, index for index with `media`.
     pub pad_counts: Vec<usize>,
+    /// Post-merge `(height_tokens, width_tokens)` for each vision item, or
+    /// `None` for audio items, index for index with `media`.
+    pub image_grids: Vec<Option<(usize, usize)>>,
     /// Each item's content digest, index for index with `media`: what the
     /// prefix cache files its placeholder run under.
     pub digests: Vec<MediaDigest>,
@@ -373,7 +376,12 @@ fn push_media(
         }
         (item, digest)
     };
+    let grid = (!item.is_audio()).then(|| {
+        let g = item.grid(merge);
+        (g.grid_h() as usize, g.grid_w() as usize)
+    });
     out.pad_counts.push(item.pad_count(merge));
+    out.image_grids.push(grid);
     out.digests.push(digest);
     out.media.push(item);
     Ok(())
@@ -447,11 +455,13 @@ fn decode_inline(value: &str) -> Result<Vec<u8>, PreprocessError> {
         .map_err(|_bad| PreprocessError::NotBase64)
 }
 
-/// The brackets a family writes around each kind of media run.
+/// The brackets and optional 2D grid breaks a family writes around each kind of media run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MediaWraps {
     /// Around an image's run.
     pub image: Option<(shiso_core::TokenId, shiso_core::TokenId)>,
+    /// Optional `(row_break, image_end)` interleaved after each row of a 2D image grid.
+    pub image_grid_breaks: Option<(shiso_core::TokenId, shiso_core::TokenId)>,
     /// Around an audio clip's run.
     pub audio: Option<(shiso_core::TokenId, shiso_core::TokenId)>,
 }
@@ -475,6 +485,7 @@ pub fn expand_vision_pads(
         pads,
         MediaWraps {
             image: wrap,
+            image_grid_breaks: None,
             audio: None,
         },
     )
@@ -484,22 +495,29 @@ pub fn expand_vision_pads(
 /// Repeats each media marker `pad_counts[i]` times, in prompt order, with the
 /// bracket its kind carries, and reports where each item landed.
 ///
-/// A marker is bracketed by its own kind's pair only: a clip has no bracket in
-/// families that have no clip marker at all, and a bracket invented for one
-/// would be a prompt shape no checkpoint was trained on.
-///
-/// The second half of the returned pair is each item's expanded token range
-/// `[start, end)` - open bracket through close bracket inclusive, for a
-/// bracketed family - index for index with `pad_counts`. The renderer pairs
-/// those with the marker's byte range in the text so a caller downstream can
-/// find the tail after an item without ever seeing a marker string.
-///
 /// # Errors
 ///
 /// [`PadMismatch`] when the marker count and the item count disagree.
 pub fn expand_media_pads(
     tokens: Vec<shiso_core::TokenId>,
     pad_counts: &[usize],
+    pads: shiso_core::PadTokens,
+    wraps: MediaWraps,
+) -> Result<(Vec<shiso_core::TokenId>, Vec<std::ops::Range<usize>>), PadMismatch> {
+    expand_media_pads_with_grids(tokens, pad_counts, &[], pads, wraps)
+}
+
+/// Repeats each media marker `pad_counts[i]` times, inserting optional 2D
+/// `(row_break, image_end)` separators when `wraps.image_grid_breaks` and
+/// `image_grids[i]` are both present, and reports where each item landed.
+///
+/// # Errors
+///
+/// [`PadMismatch`] when the marker count and the item count disagree.
+pub fn expand_media_pads_with_grids(
+    tokens: Vec<shiso_core::TokenId>,
+    pad_counts: &[usize],
+    image_grids: &[Option<(usize, usize)>],
     pads: shiso_core::PadTokens,
     wraps: MediaWraps,
 ) -> Result<(Vec<shiso_core::TokenId>, Vec<std::ops::Range<usize>>), PadMismatch> {
@@ -515,7 +533,18 @@ pub fn expand_media_pads(
     }
     let extra: usize = pad_counts
         .iter()
-        .map(|count| count.saturating_sub(1).saturating_add(2))
+        .enumerate()
+        .map(|(idx, count)| {
+            let row_breaks = image_grids
+                .get(idx)
+                .copied()
+                .flatten()
+                .map_or(0, |(h, _w)| h);
+            count
+                .saturating_sub(1)
+                .saturating_add(2)
+                .saturating_add(row_breaks)
+        })
         .sum();
     let mut out = Vec::with_capacity(tokens.len() + extra);
     let mut ranges = Vec::with_capacity(pad_counts.len());
@@ -524,7 +553,8 @@ pub fn expand_media_pads(
         if pads.matches(token) {
             let start = out.len();
             let count = pad_counts.get(item).copied().unwrap_or(1).max(1);
-            let bracket = if Some(token) == pads.image() {
+            let is_image = Some(token) == pads.image();
+            let bracket = if is_image {
                 wraps.image
             } else if Some(token) == pads.audio() {
                 wraps.audio
@@ -534,7 +564,20 @@ pub fn expand_media_pads(
             if let Some((open, _close)) = bracket {
                 out.push(open);
             }
-            out.extend(std::iter::repeat_n(token, count));
+            if is_image
+                && let Some((row_break, image_end)) = wraps.image_grid_breaks
+                && let Some((h, w)) = image_grids.get(item).copied().flatten()
+                && h > 0
+                && w > 0
+                && h.saturating_mul(w) == count
+            {
+                for row in 0..h {
+                    out.extend(std::iter::repeat_n(token, w));
+                    out.push(if row + 1 < h { row_break } else { image_end });
+                }
+            } else {
+                out.extend(std::iter::repeat_n(token, count));
+            }
             if let Some((_open, close)) = bracket {
                 out.push(close);
             }

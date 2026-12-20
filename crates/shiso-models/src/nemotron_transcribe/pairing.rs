@@ -30,6 +30,7 @@ pub const PLACEMENT: MediaPlacement = MediaPlacement {
     image_marker: "<|image_pad|>",
     video_marker: None,
     wrap_image: None,
+    image_grid_breaks: None,
     audio_marker: Some("<|audio|>"),
     wrap_audio: None,
 };

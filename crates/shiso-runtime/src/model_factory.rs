@@ -52,6 +52,7 @@ use shiso_models::gemma4::{
 use shiso_models::inkling2::{Inkling2Config, Inkling2Model, Inkling2VisionTower};
 use shiso_models::lfm2::{Lfm2Config, Lfm2Model, Lfm2Tower};
 use shiso_models::llama::{LlamaConfig, LlamaModel};
+use shiso_models::nemochonk::{NemoChonkConfig, NemoChonkModel, NemoChonkVisionTower};
 use shiso_models::nemotron_h::{GgufResidency, NemotronHConfig, NemotronHModel};
 use shiso_models::nemotron_transcribe::{
     NemotronTranscribeTower, PLACEMENT as TRANSCRIBE_PLACEMENT, speech_encoder_for,
@@ -325,6 +326,19 @@ impl FamilyDefaults {
         speculates: true,
     };
 
+    /// Family defaults for `NemoChonk` hybrid models (`params.json` + Tekken v15).
+    ///
+    /// Emits `[THINK]`/`[/THINK]` reasoning spans and
+    /// `[TOOL_CALLS]name[ARGS]{...}` tool calls, accepts `low`/`high`/`max`
+    /// reasoning effort, and supports embedded sequential MTP speculation.
+    pub const NEMOCHONK: Self = Self {
+        reasoning: ReasoningScheme::Mistral,
+        tools: ToolCallScheme::Mistral,
+        thinking_default: true,
+        effort: EffortSpelling::MISTRAL_V15,
+        speculates: true,
+    };
+
     /// Resolves the family defaults for the architecture described by `config`.
     ///
     /// This is the one table, and [`load_model`] reads it rather than naming a
@@ -372,6 +386,9 @@ impl FamilyDefaults {
         }
         if Inkling2Config::describes_type(config.model_type()) {
             return Ok(Self::INKLING2);
+        }
+        if NemoChonkConfig::describes(config) {
+            return Ok(Self::NEMOCHONK);
         }
         Err(FactoryError::UnknownArchitecture {
             model_type: config.model_type().to_owned(),
@@ -594,6 +611,57 @@ fn load_inkling2(
     })
 }
 
+/// The `NemoChonk` family's vision tower opener (loads `vision_encoder.*`,
+/// `pre_mm_projector_norm.*`, `patch_merger.*`, and `vision_language_adapter.*`
+/// from the checkpoint directory).
+fn open_nemochonk_tower(
+    backend: &Arc<dyn Backend>,
+    path: &Path,
+) -> Result<Box<dyn VisionTower>, VisionError> {
+    let dir = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    let tower = NemoChonkVisionTower::load_from_dir(backend, dir).map_err(|source| {
+        VisionError::Encode {
+            step: "loading nemochonk vision tower",
+            source,
+        }
+    })?;
+    Ok(Box::new(tower))
+}
+
+/// Loads a `NemoChonk` checkpoint directory (`params.json` + consolidated shards);
+/// `spec_k > 0` loads the embedded sequential MTP drafter (`1..=mtp.depth`).
+fn load_nemochonk(
+    backend: &Arc<dyn Backend>,
+    path: &Path,
+    ctx: u32,
+    spec_k: u32,
+    defaults: FamilyDefaults,
+) -> Result<Loaded, FactoryError> {
+    if !path.is_dir() {
+        return Err(FactoryError::Load(CoreError::InvalidValue {
+            key: "model",
+            value: format!(
+                "nemochonk requires a checkpoint directory, got {}",
+                path.display()
+            ),
+        }));
+    }
+    let model = NemoChonkModel::load_with_options(Arc::clone(backend), path, ctx, spec_k)
+        .map_err(FactoryError::Load)?;
+    Ok(Loaded {
+        model: Box::new(model),
+        open_tower: open_nemochonk_tower,
+        open_audio: no_audio_tower,
+        placement: MediaPlacement::NEMOCHONK,
+        defaults,
+        speech: None,
+    })
+}
+
 /// Loads the checkpoint at `path` as whichever family `config` describes.
 ///
 /// Takes `&ServeOptions` whole rather than a merged options struct: the factory
@@ -697,6 +765,10 @@ pub fn load_model(
 
     if Inkling2Config::describes_type(config.model_type()) {
         return load_inkling2(backend, path, opts.ctx, args.spec_k, defaults);
+    }
+
+    if NemoChonkConfig::describes(config) {
+        return load_nemochonk(backend, path, opts.ctx, args.spec_k, defaults);
     }
 
     // The sparse family's directory containers - MLX shards, the reference
