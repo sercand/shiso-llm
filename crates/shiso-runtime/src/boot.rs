@@ -1254,6 +1254,10 @@ fn load_chat_template(args: &ServeOptions) -> Option<String> {
         );
         return Some(template);
     }
+    if tokenizer::tekken::is_tekken_path(&args.tokenizer_path()) {
+        tracing::info!("using built-in Tekken v15 chat template");
+        return Some(tokenizer::tekken::TEKKEN_V15_CHAT_TEMPLATE.to_owned());
+    }
     tracing::warn!(
         looked_in = %named.display(),
         and = %config.display(),

@@ -1,0 +1,20 @@
+# The NemoChonk family's CUDA kernel pack, module `nemochonk`.
+#
+# One translation unit (`nemochonk.cu`): 3-stream wide residual read/write +
+# RMSNorm, vectorized BF16 linear projection and f32->bf16 cast, LayerNorm,
+# clamped squared-ReLU, Gated DeltaProduct (width-4 causal conv1d + SiLU,
+# multi-Householder delta-rule recurrence in f32 state, gated grouped RMSNorm),
+# DSA FP8 indexer (Q/K UE8M0 quantization, ReLU weighted scoring, deterministic
+# radix top-k), 528-byte FP8 Sparse MQA KV cache & attention, score-biased
+# normalized sigmoid MoE routing, and native packed MXFP4 routed experts (direct
+# decode and expert-grouped prefill).
+
+[build]
+sources = ["nemochonk.cu"]
+
+base_flags = ["-O3", "-g", "-lineinfo"]
+
+arch = ["compute_80"]
+
+[modules]
+nemochonk = "nemochonk"

@@ -1,0 +1,974 @@
+//! Consolidated safetensors weight loader for NemoChonk checkpoints.
+//!
+//! Reads `consolidated.safetensors.index.json` (or single-file shards) via
+//! [`shiso_modelfile::st_header::Shard`], validates every tensor's dtype and
+//! shape, keeps routed experts in native packed MXFP4 (`U8` weights + `U8`
+//! UE8M0 scales) stacked contiguously on device without host staging copies,
+//! and drops copied pages from the OS page cache via [`Shard::release_cached`]
+//! so unified-memory hosts do not double-count resident weights.
+
+#![expect(
+    clippy::doc_markdown,
+    clippy::too_many_lines,
+    reason = "checkpoint weight loader maps exact tensor names to typed device buffers"
+)]
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::Deserialize;
+use shiso_core::{Backend, CoreError, CoreResult, DeviceBuffer, MemTag, alloc_tagged};
+use shiso_modelfile::st_header::{RawTensor, Shard, StDType};
+
+use super::config::{BlockSpec, FfnKind, MixerKind, NemoChonkConfig};
+
+/// Multi-shard safetensors directory reader.
+pub struct ConsolidatedDir {
+    shards: Vec<Shard>,
+    index: HashMap<String, (usize, StDType, Vec<u64>, [u64; 2])>,
+}
+
+impl std::fmt::Debug for ConsolidatedDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsolidatedDir")
+            .field("shards", &self.shards.len())
+            .field("tensors", &self.index.len())
+            .finish()
+    }
+}
+
+/// Shape and packing descriptor for [`ConsolidatedDir::upload_stacked_experts`].
+struct ExpertStackDesc<'a> {
+    tag: MemTag,
+    count: u64,
+    stride: u64,
+    dtype: StDType,
+    shape: &'a [u64],
+}
+
+impl ConsolidatedDir {
+    /// Opens a consolidated or HF-indexed safetensors checkpoint directory.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Io`] or [`CoreError::InvalidValue`] if shard indices or
+    /// shard files are missing or malformed.
+    pub fn open_model(dir: &Path) -> CoreResult<Self> {
+        let consolidated_idx = dir.join("consolidated.safetensors.index.json");
+        let hf_idx = dir.join("model.safetensors.index.json");
+        let idx_path = if consolidated_idx.is_file() {
+            Some(consolidated_idx)
+        } else if hf_idx.is_file() {
+            Some(hf_idx)
+        } else {
+            None
+        };
+
+        let shard_paths: Vec<PathBuf> = if let Some(index_path) = idx_path {
+            #[derive(Deserialize)]
+            struct IndexDoc {
+                weight_map: HashMap<String, String>,
+            }
+            let raw = std::fs::read_to_string(&index_path)?;
+            let doc: IndexDoc =
+                serde_json::from_str(&raw).map_err(|err| CoreError::InvalidValue {
+                    key: "safetensors.index.json",
+                    value: err.to_string(),
+                })?;
+            let mut unique: Vec<String> = doc.weight_map.into_values().collect();
+            unique.sort();
+            unique.dedup();
+            unique.into_iter().map(|name| dir.join(name)).collect()
+        } else {
+            let candidates = [
+                dir.join("consolidated.safetensors"),
+                dir.join("model.safetensors"),
+            ];
+            let found = candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+                CoreError::InvalidValue {
+                    key: "model",
+                    value: format!(
+                        "no consolidated.safetensors.index.json, consolidated.safetensors, or model.safetensors in {}",
+                        dir.display()
+                    ),
+                }
+            })?;
+            vec![found]
+        };
+        Self::open_files(&shard_paths)
+    }
+
+    fn open_files(paths: &[PathBuf]) -> CoreResult<Self> {
+        let mut shards = Vec::with_capacity(paths.len());
+        let mut index = HashMap::new();
+        for (shard_idx, path) in paths.iter().enumerate() {
+            let (shard, raw_tensors): (Shard, Vec<(String, RawTensor)>) =
+                Shard::open_untagged(path).map_err(|err| CoreError::InvalidValue {
+                    key: "safetensors",
+                    value: format!("{}: {err}", path.display()),
+                })?;
+            for (name, rt) in raw_tensors {
+                let dtype = rt
+                    .parsed_dtype(&name)
+                    .map_err(|err| CoreError::InvalidValue {
+                        key: "safetensors_dtype",
+                        value: err.to_string(),
+                    })?;
+                index.insert(name, (shard_idx, dtype, rt.shape, rt.data_offsets));
+            }
+            shards.push(shard);
+        }
+        Ok(Self { shards, index })
+    }
+
+    /// Returns `true` if `name` is present in the opened shards.
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.index.contains_key(name)
+    }
+
+    /// Copies one validated tensor directly to a newly allocated tagged device buffer.
+    fn upload(
+        &self,
+        backend: &Arc<dyn Backend>,
+        tag: MemTag,
+        name: &str,
+        expected_dtype: StDType,
+        expected_shape: &[u64],
+    ) -> CoreResult<DeviceBuffer> {
+        let (_shard_idx, _range, bytes) =
+            self.tensor_checked(name, expected_dtype, expected_shape)?;
+        let buf = alloc_tagged(backend, tag, bytes.len().max(4) as u64)?;
+        backend.copy_h2d(buf.view().slice(0, bytes.len() as u64)?, bytes)?;
+        Ok(buf)
+    }
+
+    /// Packs `desc.count` per-expert tensors into a contiguous device buffer
+    /// using one host staging buffer and one `copy_h2d` transfer instead of
+    /// `count` tiny synchronous transfers.
+    fn upload_stacked_experts(
+        &self,
+        backend: &Arc<dyn Backend>,
+        stage: &mut Vec<u8>,
+        desc: &ExpertStackDesc<'_>,
+        mut name_for: impl FnMut(u64) -> String,
+    ) -> CoreResult<DeviceBuffer> {
+        let total_u64 =
+            desc.count
+                .checked_mul(desc.stride)
+                .ok_or_else(|| CoreError::InvalidValue {
+                    key: "stacked_experts",
+                    value: "byte count overflow".to_owned(),
+                })?;
+        let total = usize::try_from(total_u64).map_err(|_| CoreError::InvalidValue {
+            key: "stacked_experts",
+            value: "byte count exceeds usize".to_owned(),
+        })?;
+        let stride_usize = usize::try_from(desc.stride).map_err(|_| CoreError::InvalidValue {
+            key: "stacked_experts",
+            value: "stride exceeds usize".to_owned(),
+        })?;
+        stage.clear();
+        stage.resize(total, 0);
+        for e in 0..desc.count {
+            let name = name_for(e);
+            let (_shard_idx, _range, bytes) = self.tensor_checked(&name, desc.dtype, desc.shape)?;
+            let off = usize::try_from(e).map_err(|_| CoreError::InvalidValue {
+                key: "expert_index",
+                value: e.to_string(),
+            })? * stride_usize;
+            stage[off..off + stride_usize].copy_from_slice(bytes);
+        }
+        let buf = alloc_tagged(backend, desc.tag, total_u64.max(4))?;
+        backend.copy_h2d(buf.view().slice(0, total_u64)?, stage)?;
+        Ok(buf)
+    }
+
+    /// Releases cached OS page-cache pages across every opened shard.
+    ///
+    /// Called periodically during loading rather than per tensor to avoid
+    /// tens of thousands of per-expert `madvise`/`fadvise` TLB shootdowns
+    /// while still keeping unified-memory page cache bounded.
+    fn release_all_cached(&self) {
+        for shard in &self.shards {
+            shard.release_cached(0..shard.len());
+        }
+    }
+
+    /// Validates dtype and shape (accepting `[C, 1, K]` as equivalent to `[C, K]`
+    /// when `squeeze_middle` is enabled) and returns `(shard_idx, file_range, bytes)`.
+    fn tensor_checked(
+        &self,
+        name: &str,
+        expected_dtype: StDType,
+        expected_shape: &[u64],
+    ) -> CoreResult<(usize, std::ops::Range<usize>, &[u8])> {
+        let Some((shard_idx, dtype, shape, offsets)) = self.index.get(name) else {
+            return Err(CoreError::InvalidValue {
+                key: "missing_tensor",
+                value: name.to_owned(),
+            });
+        };
+        if *dtype != expected_dtype {
+            return Err(CoreError::InvalidValue {
+                key: "tensor_dtype",
+                value: format!("{name}: expected {expected_dtype:?}, got {dtype:?}"),
+            });
+        }
+        let shape_ok = shape.as_slice() == expected_shape
+            || (expected_shape.len() == 2
+                && shape.len() == 3
+                && shape[0] == expected_shape[0]
+                && shape[1] == 1
+                && shape[2] == expected_shape[1]);
+        if !shape_ok {
+            return Err(CoreError::InvalidValue {
+                key: "tensor_shape",
+                value: format!("{name}: expected {expected_shape:?}, got {shape:?}"),
+            });
+        }
+        let shard = &self.shards[*shard_idx];
+        let range =
+            shard
+                .payload_range(offsets[0], offsets[1])
+                .map_err(|err| CoreError::InvalidValue {
+                    key: "tensor_payload",
+                    value: format!("{name}: {err}"),
+                })?;
+        let bytes =
+            shard
+                .payload(offsets[0], offsets[1])
+                .map_err(|err| CoreError::InvalidValue {
+                    key: "tensor_payload",
+                    value: format!("{name}: {err}"),
+                })?;
+        Ok((*shard_idx, range, bytes))
+    }
+}
+
+/// Wide residual read/write gate parameters for one sublayer.
+#[derive(Debug)]
+pub struct WideConnWeights {
+    /// `BF16 [num_streams]`
+    pub read_logit: DeviceBuffer,
+    /// `BF16 [num_streams]`
+    pub write_logit: DeviceBuffer,
+    /// `BF16 [num_streams]`
+    pub retention_logit: DeviceBuffer,
+}
+
+/// Gated DeltaProduct mixer weights for one block.
+#[derive(Debug)]
+pub struct GdpWeights {
+    /// `BF16 [n_qk_heads * qk_head_dim, dim]`
+    pub wq: DeviceBuffer,
+    /// `BF16 [n_qk_heads * num_hh * qk_head_dim, dim]`
+    pub wk: DeviceBuffer,
+    /// `BF16 [n_v_heads * num_hh * v_head_dim, dim]`
+    pub wv: DeviceBuffer,
+    /// `BF16 [n_v_heads * v_head_dim, dim]`
+    pub wo_gate: DeviceBuffer,
+    /// `BF16 [n_v_heads, dim]`
+    pub w_decay: DeviceBuffer,
+    /// `BF16 [n_v_heads * num_hh, dim]`
+    pub w_beta: DeviceBuffer,
+    /// `BF16 [n_qk_heads * qk_head_dim, conv_k]`
+    pub q_conv1d: DeviceBuffer,
+    /// `BF16 [n_qk_heads * num_hh * qk_head_dim, conv_k]`
+    pub k_conv1d: DeviceBuffer,
+    /// `BF16 [n_v_heads * num_hh * v_head_dim, conv_k]`
+    pub v_conv1d: DeviceBuffer,
+    /// `BF16 [n_v_heads]`
+    pub a_log: DeviceBuffer,
+    /// `BF16 [n_v_heads]`
+    pub dt_bias: DeviceBuffer,
+    /// `BF16 [n_v_heads * v_head_dim]`
+    pub o_norm: DeviceBuffer,
+    /// `BF16 [dim, n_v_heads * v_head_dim]`
+    pub wo: DeviceBuffer,
+}
+
+/// DSA FP8 lightning indexer weights for one Sparse MQA block.
+#[derive(Debug)]
+pub struct IndexerWeights {
+    /// `BF16 [dim]`
+    pub q_input_norm_w: DeviceBuffer,
+    /// `BF16 [dim]`
+    pub q_input_norm_b: DeviceBuffer,
+    /// `BF16 [idx_n_heads * idx_head_dim, dim]`
+    pub wq_b: DeviceBuffer,
+    /// `BF16 [idx_head_dim, dim]`
+    pub wk: DeviceBuffer,
+    /// `BF16 [idx_head_dim]`
+    pub k_norm_w: DeviceBuffer,
+    /// `BF16 [idx_head_dim]`
+    pub k_norm_b: DeviceBuffer,
+    /// `BF16 [idx_n_heads, dim]`
+    pub weights_proj: DeviceBuffer,
+}
+
+/// Sparse MQA + DSA mixer weights for one block.
+#[derive(Debug)]
+pub struct SparseMqaWeights {
+    /// `BF16 [n_heads * head_dim, dim]`
+    pub wq: DeviceBuffer,
+    /// `BF16 [head_dim, dim]`
+    pub wk: DeviceBuffer,
+    /// `BF16 [head_dim, dim]`
+    pub wv: DeviceBuffer,
+    /// `BF16 [dim, n_heads * head_dim]`
+    pub wo: DeviceBuffer,
+    /// Indexer weights (present when `block.has_indexer`).
+    pub indexer: IndexerWeights,
+}
+
+/// Token mixer weights for one folded block.
+#[derive(Debug)]
+pub enum MixerWeights {
+    /// Gated DeltaProduct block.
+    Gdp(Box<GdpWeights>),
+    /// Sparse MQA + DSA block.
+    SparseMqa(Box<SparseMqaWeights>),
+}
+
+/// Dense clamped-ReLU² FFN weights.
+#[derive(Debug)]
+pub struct DenseFfnWeights {
+    /// `BF16 [hidden_dim, dim]`
+    pub w1: DeviceBuffer,
+    /// `BF16 [dim, hidden_dim]`
+    pub w2: DeviceBuffer,
+}
+
+/// Pre-mixer shortcut latent MXFP4 MoE + shared expert weights.
+#[derive(Debug)]
+pub struct MoeFfnWeights {
+    /// Pre-mixer shortcut stream read logits (`BF16 [num_streams]`).
+    pub shortcut_read_logit: DeviceBuffer,
+    /// Pre-mixer shortcut RMSNorm (`BF16 [dim]`).
+    pub shortcut_pre_norm: DeviceBuffer,
+    /// Router projection (`BF16 [num_experts, dim]`).
+    pub gate: DeviceBuffer,
+    /// Score-space router load-balancing bias (`F32 [num_experts]`).
+    pub router_biases: DeviceBuffer,
+    /// Latent down projection (`BF16 [latent_dim, dim]`).
+    pub down_proj: DeviceBuffer,
+    /// Latent RMSNorm (`BF16 [latent_dim]`).
+    pub routed_expert_norm: DeviceBuffer,
+    /// Latent up projection (`BF16 [dim, latent_dim]`).
+    pub up_proj: DeviceBuffer,
+    /// Shared expert W1 (`BF16 [expert_hidden_dim, dim]`).
+    pub shared_w1: DeviceBuffer,
+    /// Shared expert W2 (`BF16 [dim, expert_hidden_dim]`).
+    pub shared_w2: DeviceBuffer,
+    /// Stacked routed experts W1 (`U8 [num_experts, expert_hidden_dim, latent_dim / 2]`).
+    pub experts_w1: DeviceBuffer,
+    /// Stacked routed experts W1 UE8M0 scales (`U8 [num_experts, expert_hidden_dim, latent_dim / 32]`).
+    pub experts_w1_scale: DeviceBuffer,
+    /// Stacked routed experts W2 (`U8 [num_experts, latent_dim, expert_hidden_dim / 2]`).
+    pub experts_w2: DeviceBuffer,
+    /// Stacked routed experts W2 UE8M0 scales (`U8 [num_experts, latent_dim, expert_hidden_dim / 32]`).
+    pub experts_w2_scale: DeviceBuffer,
+}
+
+/// Feed-forward weights for one folded block.
+#[derive(Debug)]
+pub enum FfnWeights {
+    /// No FFN sublayer.
+    None,
+    /// Dense FFN sublayer.
+    Dense {
+        /// Wide residual connection for the FFN sublayer.
+        conn: WideConnWeights,
+        /// FFN RMSNorm (`BF16 [dim]`).
+        norm: DeviceBuffer,
+        /// Dense projections.
+        weights: DenseFfnWeights,
+    },
+    /// Shortcut latent MXFP4 MoE sublayer.
+    Moe {
+        /// Wide residual connection for the FFN sublayer.
+        conn: WideConnWeights,
+        /// FFN RMSNorm (`BF16 [dim]`).
+        norm: DeviceBuffer,
+        /// MoE + shared expert projections.
+        weights: Box<MoeFfnWeights>,
+    },
+}
+
+/// All device-resident weights for one folded block.
+#[derive(Debug)]
+pub struct BlockWeights {
+    /// Wide residual connection for the mixer sublayer.
+    pub attn_conn: WideConnWeights,
+    /// Mixer RMSNorm (`BF16 [dim]`).
+    pub attn_norm: DeviceBuffer,
+    /// Mixer projections.
+    pub mixer: MixerWeights,
+    /// Optional FFN projections.
+    pub ffn: FfnWeights,
+}
+
+/// All device-resident weights for the NemoChonk text trunk.
+#[derive(Debug)]
+pub struct NemoChonkWeights {
+    /// Token embedding table (`BF16 [vocab_size, dim]`).
+    pub tok_embeddings: DeviceBuffer,
+    /// Folded transformer blocks (`0..cfg.blocks.len()`).
+    pub blocks: Vec<BlockWeights>,
+    /// Final wide-residual readout logits (`BF16 [num_streams]`).
+    pub final_read_logit: DeviceBuffer,
+    /// Final RMSNorm weight (`BF16 [dim]`).
+    pub final_norm: DeviceBuffer,
+    /// LM head projection (`BF16 [vocab_size, dim]`), or `None` when tied.
+    pub output: Option<DeviceBuffer>,
+}
+
+impl NemoChonkWeights {
+    /// Returns the LM head weight view (falling back to `tok_embeddings` if tied).
+    #[must_use]
+    pub fn lm_head(&self) -> shiso_core::DeviceView<'_> {
+        self.output
+            .as_ref()
+            .map_or_else(|| self.tok_embeddings.view(), DeviceBuffer::view)
+    }
+}
+
+fn load_conn(
+    dir: &ConsolidatedDir,
+    backend: &Arc<dyn Backend>,
+    prefix: &str,
+    s: u64,
+) -> CoreResult<WideConnWeights> {
+    Ok(WideConnWeights {
+        read_logit: dir.upload(
+            backend,
+            MemTag::WeightsStreamMix,
+            &format!("{prefix}.reader.read_logit"),
+            StDType::Bf16,
+            &[s],
+        )?,
+        write_logit: dir.upload(
+            backend,
+            MemTag::WeightsStreamMix,
+            &format!("{prefix}.writer.write_logit"),
+            StDType::Bf16,
+            &[s],
+        )?,
+        retention_logit: dir.upload(
+            backend,
+            MemTag::WeightsStreamMix,
+            &format!("{prefix}.writer.discount.retention_logit"),
+            StDType::Bf16,
+            &[s],
+        )?,
+    })
+}
+
+fn load_block(
+    dir: &ConsolidatedDir,
+    backend: &Arc<dyn Backend>,
+    cfg: &NemoChonkConfig,
+    spec: &BlockSpec,
+    stage: &mut Vec<u8>,
+) -> CoreResult<BlockWeights> {
+    let d = u64::from(cfg.dim);
+    let s = u64::from(cfg.wide_residual.num_residuals);
+    let mp = format!("layers.{}", spec.mixer_sublayer);
+
+    let attn_conn = load_conn(dir, backend, &format!("{mp}.attention_connection"), s)?;
+    let mixer_tag = match spec.mixer {
+        MixerKind::Gdp => MemTag::WeightsRecurrent,
+        MixerKind::SparseMqa => MemTag::WeightsAttention,
+    };
+    let attn_norm = dir.upload(
+        backend,
+        mixer_tag,
+        &format!("{mp}.attention_norm.weight"),
+        StDType::Bf16,
+        &[d],
+    )?;
+
+    let mixer = match spec.mixer {
+        MixerKind::Gdp => {
+            let g = &cfg.gdp;
+            let q_dim = u64::from(g.n_qk_heads) * u64::from(g.qk_head_dim);
+            let k_dim = q_dim * u64::from(g.num_householder);
+            let v_out = u64::from(g.n_v_heads) * u64::from(g.v_head_dim);
+            let v_dim = v_out * u64::from(g.num_householder);
+            let nh = u64::from(g.n_v_heads);
+            let nb = nh * u64::from(g.num_householder);
+            let ck = u64::from(g.conv_kernel_size);
+            MixerWeights::Gdp(Box::new(GdpWeights {
+                wq: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.wq.weight"),
+                    StDType::Bf16,
+                    &[q_dim, d],
+                )?,
+                wk: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.wk.weight"),
+                    StDType::Bf16,
+                    &[k_dim, d],
+                )?,
+                wv: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.wv.weight"),
+                    StDType::Bf16,
+                    &[v_dim, d],
+                )?,
+                wo_gate: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.wo_gate.weight"),
+                    StDType::Bf16,
+                    &[v_out, d],
+                )?,
+                w_decay: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.w_decay.weight"),
+                    StDType::Bf16,
+                    &[nh, d],
+                )?,
+                w_beta: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.w_beta.weight"),
+                    StDType::Bf16,
+                    &[nb, d],
+                )?,
+                q_conv1d: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.q_conv1d.weight"),
+                    StDType::Bf16,
+                    &[q_dim, ck],
+                )?,
+                k_conv1d: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.k_conv1d.weight"),
+                    StDType::Bf16,
+                    &[k_dim, ck],
+                )?,
+                v_conv1d: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.v_conv1d.weight"),
+                    StDType::Bf16,
+                    &[v_dim, ck],
+                )?,
+                a_log: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.decay.A_log"),
+                    StDType::Bf16,
+                    &[nh],
+                )?,
+                dt_bias: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.decay.dt_bias"),
+                    StDType::Bf16,
+                    &[nh],
+                )?,
+                o_norm: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.o_norm.weight"),
+                    StDType::Bf16,
+                    &[v_out],
+                )?,
+                wo: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.wo.weight"),
+                    StDType::Bf16,
+                    &[d, v_out],
+                )?,
+            }))
+        }
+        MixerKind::SparseMqa => {
+            let dsa = cfg.dsa.as_ref().ok_or_else(|| CoreError::ConfigMissing {
+                key: "dsa".to_owned(),
+            })?;
+            let q_dim = u64::from(cfg.n_heads) * u64::from(cfg.head_dim);
+            let kv_dim = u64::from(cfg.n_kv_heads) * u64::from(cfg.head_dim);
+            let idx_h = u64::from(dsa.n_heads);
+            let idx_d = u64::from(dsa.head_dim);
+            let indexer = IndexerWeights {
+                q_input_norm_w: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.indexer.q_input_norm.weight"),
+                    StDType::Bf16,
+                    &[d],
+                )?,
+                q_input_norm_b: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.indexer.q_input_norm.bias"),
+                    StDType::Bf16,
+                    &[d],
+                )?,
+                wq_b: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.indexer.wq_b.weight"),
+                    StDType::Bf16,
+                    &[idx_h * idx_d, d],
+                )?,
+                wk: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.indexer.wk.weight"),
+                    StDType::Bf16,
+                    &[idx_d, d],
+                )?,
+                k_norm_w: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.indexer.k_norm.weight"),
+                    StDType::Bf16,
+                    &[idx_d],
+                )?,
+                k_norm_b: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.indexer.k_norm.bias"),
+                    StDType::Bf16,
+                    &[idx_d],
+                )?,
+                weights_proj: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.indexer.weights_proj.weight"),
+                    StDType::Bf16,
+                    &[idx_h, d],
+                )?,
+            };
+            MixerWeights::SparseMqa(Box::new(SparseMqaWeights {
+                wq: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.wq.weight"),
+                    StDType::Bf16,
+                    &[q_dim, d],
+                )?,
+                wk: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.wk.weight"),
+                    StDType::Bf16,
+                    &[kv_dim, d],
+                )?,
+                wv: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.wv.weight"),
+                    StDType::Bf16,
+                    &[kv_dim, d],
+                )?,
+                wo: dir.upload(
+                    backend,
+                    mixer_tag,
+                    &format!("{mp}.attention.wo.weight"),
+                    StDType::Bf16,
+                    &[d, q_dim],
+                )?,
+                indexer,
+            }))
+        }
+    };
+
+    let ffn = match spec.ffn {
+        FfnKind::None => FfnWeights::None,
+        FfnKind::Dense => {
+            let ffn_sub = spec.ffn_sublayer.ok_or_else(|| CoreError::InvalidValue {
+                key: "ffn_sublayer",
+                value: format!("dense block {} missing ffn_sublayer", spec.block_index),
+            })?;
+            let fp = format!("layers.{ffn_sub}");
+            let h = u64::from(cfg.hidden_dim);
+            let conn = load_conn(dir, backend, &format!("{fp}.ffn_connection"), s)?;
+            let norm = dir.upload(
+                backend,
+                MemTag::WeightsOther,
+                &format!("{fp}.ffn_norm.weight"),
+                StDType::Bf16,
+                &[d],
+            )?;
+            let w1 = dir.upload(
+                backend,
+                MemTag::WeightsOther,
+                &format!("{fp}.ffn.ffn.w1.weight"),
+                StDType::Bf16,
+                &[h, d],
+            )?;
+            let w2 = dir.upload(
+                backend,
+                MemTag::WeightsOther,
+                &format!("{fp}.ffn.ffn.w2.weight"),
+                StDType::Bf16,
+                &[d, h],
+            )?;
+            FfnWeights::Dense {
+                conn,
+                norm,
+                weights: DenseFfnWeights { w1, w2 },
+            }
+        }
+        FfnKind::Moe => {
+            let moe = cfg.moe.as_ref().ok_or_else(|| CoreError::ConfigMissing {
+                key: "moe".to_owned(),
+            })?;
+            // Consolidated checkpoints place MoE tensors under the mixer sublayer;
+            // fall back to `ffn_sublayer` if a synthetic checkpoint stores them there.
+            let fp = if dir.contains(&format!("{mp}.gate.weight")) {
+                mp.clone()
+            } else if let Some(ffn_sub) = spec.ffn_sublayer {
+                format!("layers.{ffn_sub}")
+            } else {
+                mp.clone()
+            };
+            let ne = u64::from(moe.num_experts);
+            let ld = u64::from(moe.expert_latent_dim);
+            let eh = u64::from(moe.expert_hidden_dim);
+            let tag = MemTag::WeightsExperts;
+
+            let conn = load_conn(dir, backend, &format!("{fp}.ffn_connection"), s)?;
+            let norm = dir.upload(
+                backend,
+                tag,
+                &format!("{fp}.ffn_norm.weight"),
+                StDType::Bf16,
+                &[d],
+            )?;
+            let shortcut_read_logit = dir.upload(
+                backend,
+                MemTag::WeightsStreamMix,
+                &format!("{fp}.shortcut_moe_reader.read_logit"),
+                StDType::Bf16,
+                &[s],
+            )?;
+            let shortcut_pre_norm = dir.upload(
+                backend,
+                tag,
+                &format!("{fp}.shortcut_moe_pre_norm.weight"),
+                StDType::Bf16,
+                &[d],
+            )?;
+            let gate = dir.upload(
+                backend,
+                tag,
+                &format!("{fp}.gate.weight"),
+                StDType::Bf16,
+                &[ne, d],
+            )?;
+            let router_biases = dir.upload(
+                backend,
+                tag,
+                &format!("{fp}.router_biases"),
+                StDType::F32,
+                &[ne],
+            )?;
+            let down_proj = dir.upload(
+                backend,
+                tag,
+                &format!("{fp}.routed_expert_down_proj.weight"),
+                StDType::Bf16,
+                &[ld, d],
+            )?;
+            let routed_expert_norm = dir.upload(
+                backend,
+                tag,
+                &format!("{fp}.routed_expert_norm.weight"),
+                StDType::Bf16,
+                &[ld],
+            )?;
+            let up_proj = dir.upload(
+                backend,
+                tag,
+                &format!("{fp}.routed_expert_up_proj.weight"),
+                StDType::Bf16,
+                &[d, ld],
+            )?;
+            let shared_w1 = dir.upload(
+                backend,
+                tag,
+                &format!("{fp}.shared_experts.w1.weight"),
+                StDType::Bf16,
+                &[eh, d],
+            )?;
+            let shared_w2 = dir.upload(
+                backend,
+                tag,
+                &format!("{fp}.shared_experts.w2.weight"),
+                StDType::Bf16,
+                &[d, eh],
+            )?;
+
+            // Stack routed experts into contiguous device buffers via one reusable
+            // staging buffer (4 copy_h2d calls per layer instead of 2048).
+            let w1_stride = eh * (ld / 2);
+            let s1_stride = eh * (ld / 32);
+            let w2_stride = ld * (eh / 2);
+            let s2_stride = ld * (eh / 32);
+            let experts_w1 = dir.upload_stacked_experts(
+                backend,
+                stage,
+                &ExpertStackDesc {
+                    tag,
+                    count: ne,
+                    stride: w1_stride,
+                    dtype: StDType::U8,
+                    shape: &[eh, ld / 2],
+                },
+                |e| format!("{fp}.experts.{e}.w1.weight"),
+            )?;
+            let experts_w1_scale = dir.upload_stacked_experts(
+                backend,
+                stage,
+                &ExpertStackDesc {
+                    tag,
+                    count: ne,
+                    stride: s1_stride,
+                    dtype: StDType::U8,
+                    shape: &[eh, ld / 32],
+                },
+                |e| format!("{fp}.experts.{e}.w1.weight_scale"),
+            )?;
+            let experts_w2 = dir.upload_stacked_experts(
+                backend,
+                stage,
+                &ExpertStackDesc {
+                    tag,
+                    count: ne,
+                    stride: w2_stride,
+                    dtype: StDType::U8,
+                    shape: &[ld, eh / 2],
+                },
+                |e| format!("{fp}.experts.{e}.w2.weight"),
+            )?;
+            let experts_w2_scale = dir.upload_stacked_experts(
+                backend,
+                stage,
+                &ExpertStackDesc {
+                    tag,
+                    count: ne,
+                    stride: s2_stride,
+                    dtype: StDType::U8,
+                    shape: &[ld, eh / 32],
+                },
+                |e| format!("{fp}.experts.{e}.w2.weight_scale"),
+            )?;
+
+            FfnWeights::Moe {
+                conn,
+                norm,
+                weights: Box::new(MoeFfnWeights {
+                    shortcut_read_logit,
+                    shortcut_pre_norm,
+                    gate,
+                    router_biases,
+                    down_proj,
+                    routed_expert_norm,
+                    up_proj,
+                    shared_w1,
+                    shared_w2,
+                    experts_w1,
+                    experts_w1_scale,
+                    experts_w2,
+                    experts_w2_scale,
+                }),
+            }
+        }
+    };
+
+    Ok(BlockWeights {
+        attn_conn,
+        attn_norm,
+        mixer,
+        ffn,
+    })
+}
+
+/// Loads all text-trunk weights of a NemoChonk checkpoint onto `backend`.
+///
+/// Vision tower and embedded MTP tensors (if present in the shards) are skipped
+/// cleanly in text-only v1.
+///
+/// # Errors
+///
+/// [`CoreError::Io`], [`CoreError::InvalidValue`], or [`CoreError::Backend`] on
+/// missing tensors, shape/dtype mismatches, or device allocation failure.
+pub fn load_weights(
+    backend: &Arc<dyn Backend>,
+    dir: &ConsolidatedDir,
+    cfg: &NemoChonkConfig,
+) -> CoreResult<NemoChonkWeights> {
+    let v = u64::from(cfg.vocab_size);
+    let d = u64::from(cfg.dim);
+    let s = u64::from(cfg.wide_residual.num_residuals);
+
+    let tok_embeddings = dir.upload(
+        backend,
+        MemTag::WeightsEmbedding,
+        "tok_embeddings.weight",
+        StDType::Bf16,
+        &[v, d],
+    )?;
+    let final_read_logit = dir.upload(
+        backend,
+        MemTag::WeightsHead,
+        "wide_residual_readout.read_logit",
+        StDType::Bf16,
+        &[s],
+    )?;
+    let final_norm = dir.upload(
+        backend,
+        MemTag::WeightsHead,
+        "norm.weight",
+        StDType::Bf16,
+        &[d],
+    )?;
+    let output = if cfg.tied_embeddings {
+        None
+    } else {
+        Some(dir.upload(
+            backend,
+            MemTag::WeightsHead,
+            "output.weight",
+            StDType::Bf16,
+            &[v, d],
+        )?)
+    };
+
+    let mut stage = Vec::new();
+    let mut blocks = Vec::with_capacity(cfg.blocks.len());
+    for (idx, spec) in cfg.blocks.iter().enumerate() {
+        blocks.push(load_block(dir, backend, cfg, spec, &mut stage)?);
+        if backend.imports_copy() && (idx + 1) % 4 == 0 {
+            dir.release_all_cached();
+        }
+    }
+    drop(stage);
+    if backend.imports_copy() {
+        dir.release_all_cached();
+    }
+
+    backend.finish_imports();
+    Ok(NemoChonkWeights {
+        tok_embeddings,
+        blocks,
+        final_read_logit,
+        final_norm,
+        output,
+    })
+}

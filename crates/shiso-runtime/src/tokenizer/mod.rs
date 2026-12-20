@@ -25,6 +25,7 @@ pub mod jinja_helpers;
 pub mod literal_text;
 pub mod message_preprocess;
 pub mod render_prompt;
+pub mod tekken;
 pub mod turn_replay;
 
 use std::path::Path;
@@ -81,6 +82,10 @@ impl Vocabulary {
     /// the vocabulary with no opening token, which is what a checkpoint that
     /// declares none behaves like.
     pub fn from_file(path: &Path) -> Result<Self, TokenizerError> {
+        if tekken::is_tekken_path(path) {
+            let (inner, bos) = tekken::load_tekken_file(path)?;
+            return Ok(Self { inner, bos });
+        }
         let inner =
             tokenizers::Tokenizer::from_file(path).map_err(|error| TokenizerError::Load {
                 path: path.display().to_string(),

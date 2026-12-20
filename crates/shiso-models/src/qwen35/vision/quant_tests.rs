@@ -92,6 +92,7 @@ fn decoded(
         dims: native.dims,
         prefix: native.prefix,
         tensors,
+        deepstack: native.deepstack,
     }
 }
 

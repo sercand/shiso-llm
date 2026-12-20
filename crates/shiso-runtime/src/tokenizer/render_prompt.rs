@@ -142,6 +142,16 @@ impl EffortSpelling {
         xhigh: "xhigh",
     };
 
+    /// For Tekken v15 checkpoints that accept `low`, `high`, and `max` (default
+    /// `high`).
+    pub const MISTRAL_V15: Self = Self {
+        minimal: "low",
+        low: "low",
+        medium: "high",
+        high: "high",
+        xhigh: "max",
+    };
+
     /// The word this family's template accepts for `effort`.
     #[must_use]
     pub const fn spell(self, effort: Effort) -> &'static str {
