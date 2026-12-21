@@ -26,3 +26,6 @@ use crate::catalog::FamilyFacts;
 
 /// Catalog entry for the `NemoChonk` family.
 pub const FACTS: FamilyFacts = FamilyFacts { name: "nemochonk" };
+
+mod stream;
+pub use stream::Residency;
