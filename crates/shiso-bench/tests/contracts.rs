@@ -1857,3 +1857,13 @@ const _: fn(&shiso_engine::moe_biased::ExpertStack) -> CoreResult<()> =
     shiso_engine::moe_biased::check_stack;
 const _: fn(&shiso_engine::moe_biased::RowIq4NlStack) -> u64 =
     shiso_engine::moe_biased::RowIq4NlStack::expert_bytes;
+
+type LoadNemoChonk = fn(
+    std::sync::Arc<dyn shiso_core::Backend>,
+    &std::path::Path,
+    shiso_models::nemochonk::NemoChonkConfig,
+    u32,
+    u32,
+    shiso_models::nemochonk::Residency,
+) -> CoreResult<shiso_models::nemochonk::NemoChonkModel>;
+const _: LoadNemoChonk = shiso_models::nemochonk::NemoChonkModel::load_with_residency;

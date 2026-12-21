@@ -425,6 +425,10 @@ pub(crate) const SOURCES: &[(&str, &str)] = &[
         "inkling2/inkling2.metal",
         include_str!("../../../kernels/metal/inkling2/inkling2.metal"),
     ),
+    (
+        "nemochonk/nemochonk.metal",
+        include_str!("../../../kernels/metal/nemochonk/nemochonk.metal"),
+    ),
 ];
 
 /// Concatenates every source into the one translation unit the device compiles.

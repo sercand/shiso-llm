@@ -40,6 +40,8 @@ mod generic_q8;
 mod inkling2_kernels;
 #[path = "metal_kernels.rs"]
 mod metal_kernels;
+#[path = "nemochonk_kernels.rs"]
+mod nemochonk_kernels;
 #[path = "q35_attn.rs"]
 mod q35_attn;
 #[path = "q35_compile.rs"]

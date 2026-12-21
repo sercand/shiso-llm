@@ -547,6 +547,27 @@ impl NemoChonkModel {
         ctx: u32,
         spec_k: u32,
     ) -> CoreResult<Self> {
+        Self::load_with_residency(
+            backend,
+            dir,
+            config,
+            ctx,
+            spec_k,
+            super::Residency::Resident,
+        )
+    }
+    /// Loads the decoder and optional drafter with one routed expert policy.
+    ///
+    /// # Errors
+    /// Returns an error for invalid configuration, shard ranges or device allocations.
+    pub fn load_with_residency(
+        backend: Arc<dyn Backend>,
+        dir: &Path,
+        config: NemoChonkConfig,
+        ctx: u32,
+        spec_k: u32,
+        policy: super::Residency,
+    ) -> CoreResult<Self> {
         if ctx == 0 {
             return Err(CoreError::InvalidValue {
                 key: "ctx",
@@ -568,7 +589,8 @@ impl NemoChonkModel {
             }
         }
         let t0 = Instant::now();
-        let st_dir = ConsolidatedDir::open_model(dir)?;
+        let mut st_dir = ConsolidatedDir::open_model(dir)?;
+        st_dir.configure(&backend, &config, spec_k > 0, policy)?;
         let weights = load_weights(&backend, &st_dir, &config)?;
         let (mtp, gdp_snaps) = if spec_k > 0 {
             let drafter = NemoChonkMtpDrafter::load(Arc::clone(&backend), &st_dir, &config)?;
@@ -598,7 +620,7 @@ impl NemoChonkModel {
             ctx = context_capacity,
             spec_k,
             seconds = t0.elapsed().as_secs_f64(),
-            "nemochonk checkpoint resident"
+            "nemochonk checkpoint loaded"
         );
         Ok(Self {
             backend,
@@ -1873,7 +1895,13 @@ fn run_shortcut_moe(
         in_dim: eh,
         out_dim: ld,
     };
-    if rows >= MOE_GROUP_MIN_ROWS {
+    let ([w1, s1, w2, s2], grouped) = w.bank.prepare(
+        backend,
+        scratch.topk_ids.view(),
+        rows * moe.num_experts_per_tok,
+        moe.num_experts,
+    )?;
+    if grouped && rows >= MOE_GROUP_MIN_ROWS {
         let total_pairs = rows * moe.num_experts_per_tok;
         let max_items = total_pairs.min(moe.num_experts + total_pairs / 8).max(1);
         ops::moe_plan_groups(
@@ -1895,8 +1923,8 @@ fn run_shortcut_moe(
             max_items,
             &MoeGroupedViews {
                 input: scratch.moe_latent_in.view(),
-                weight: w.experts_w1.view(),
-                scales: w.experts_w1_scale.view(),
+                weight: w1,
+                scales: s1,
                 sorted_pairs: scratch.moe_sorted_pairs.view(),
                 items: scratch.moe_work_items.view(),
                 num_items: scratch.moe_num_items.view(),
@@ -1909,8 +1937,8 @@ fn run_shortcut_moe(
             max_items,
             &MoeGroupedViews {
                 input: scratch.moe_act.view(),
-                weight: w.experts_w2.view(),
-                scales: w.experts_w2_scale.view(),
+                weight: w2,
+                scales: s2,
                 sorted_pairs: scratch.moe_sorted_pairs.view(),
                 items: scratch.moe_work_items.view(),
                 num_items: scratch.moe_num_items.view(),
@@ -1922,8 +1950,8 @@ fn run_shortcut_moe(
             backend,
             w1_args,
             scratch.moe_latent_in.view(),
-            w.experts_w1.view(),
-            w.experts_w1_scale.view(),
+            w1,
+            s1,
             scratch.topk_ids.view(),
             scratch.moe_act.view(),
         )?;
@@ -1931,8 +1959,8 @@ fn run_shortcut_moe(
             backend,
             w2_args,
             scratch.moe_act.view(),
-            w.experts_w2.view(),
-            w.experts_w2_scale.view(),
+            w2,
+            s2,
             scratch.topk_ids.view(),
             scratch.moe_w2_slots.view(),
         )?;

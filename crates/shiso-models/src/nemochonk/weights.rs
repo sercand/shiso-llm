@@ -3,7 +3,7 @@
 //! Reads `consolidated.safetensors.index.json` (or single-file shards) via
 //! [`shiso_modelfile::st_header::Shard`], validates every tensor's dtype and
 //! shape, keeps routed experts in native packed MXFP4 (`U8` weights + `U8`
-//! UE8M0 scales) stacked contiguously on device without host staging copies,
+//! UE8M0 scales) either resident or fetched from disk into shared slots,
 //! and drops copied pages from the OS page cache via [`Shard::release_cached`]
 //! so unified-memory hosts do not double-count resident weights.
 
@@ -25,7 +25,8 @@ use super::config::{BlockSpec, FfnKind, MixerKind, NemoChonkConfig};
 
 /// Multi-shard safetensors directory reader.
 pub struct ConsolidatedDir {
-    shards: Vec<Shard>,
+    pub(super) shards: Vec<Shard>,
+    pub(super) pool: Option<Arc<super::stream::Pool>>,
     index: HashMap<String, (usize, StDType, Vec<u64>, [u64; 2])>,
 }
 
@@ -33,6 +34,7 @@ impl std::fmt::Debug for ConsolidatedDir {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConsolidatedDir")
             .field("shards", &self.shards.len())
+            .field("pool", &self.pool)
             .field("tensors", &self.index.len())
             .finish()
     }
@@ -119,7 +121,11 @@ impl ConsolidatedDir {
             }
             shards.push(shard);
         }
-        Ok(Self { shards, index })
+        Ok(Self {
+            shards,
+            index,
+            pool: None,
+        })
     }
 
     /// Returns `true` if `name` is present in the opened shards.
@@ -362,14 +368,7 @@ pub struct MoeFfnWeights {
     pub shared_w1: DeviceBuffer,
     /// Shared expert W2 (`BF16 [dim, expert_hidden_dim]`).
     pub shared_w2: DeviceBuffer,
-    /// Stacked routed experts W1 (`U8 [num_experts, expert_hidden_dim, latent_dim / 2]`).
-    pub experts_w1: DeviceBuffer,
-    /// Stacked routed experts W1 UE8M0 scales (`U8 [num_experts, expert_hidden_dim, latent_dim / 32]`).
-    pub experts_w1_scale: DeviceBuffer,
-    /// Stacked routed experts W2 (`U8 [num_experts, latent_dim, expert_hidden_dim / 2]`).
-    pub experts_w2: DeviceBuffer,
-    /// Stacked routed experts W2 UE8M0 scales (`U8 [num_experts, latent_dim, expert_hidden_dim / 32]`).
-    pub experts_w2_scale: DeviceBuffer,
+    pub(super) bank: super::stream::Bank,
 }
 
 /// Feed-forward weights for one folded block.
@@ -816,59 +815,62 @@ fn load_block(
 
             // Stack routed experts into contiguous device buffers via one reusable
             // staging buffer (4 copy_h2d calls per layer instead of 2048).
-            let w1_stride = eh * (ld / 2);
-            let s1_stride = eh * (ld / 32);
-            let w2_stride = ld * (eh / 2);
-            let s2_stride = ld * (eh / 32);
-            let experts_w1 = dir.upload_stacked_experts(
-                backend,
-                stage,
-                &ExpertStackDesc {
-                    tag,
-                    count: ne,
-                    stride: w1_stride,
-                    dtype: StDType::U8,
-                    shape: &[eh, ld / 2],
-                },
-                |e| format!("{fp}.experts.{e}.w1.weight"),
-            )?;
-            let experts_w1_scale = dir.upload_stacked_experts(
-                backend,
-                stage,
-                &ExpertStackDesc {
-                    tag,
-                    count: ne,
-                    stride: s1_stride,
-                    dtype: StDType::U8,
-                    shape: &[eh, ld / 32],
-                },
-                |e| format!("{fp}.experts.{e}.w1.weight_scale"),
-            )?;
-            let experts_w2 = dir.upload_stacked_experts(
-                backend,
-                stage,
-                &ExpertStackDesc {
-                    tag,
-                    count: ne,
-                    stride: w2_stride,
-                    dtype: StDType::U8,
-                    shape: &[ld, eh / 2],
-                },
-                |e| format!("{fp}.experts.{e}.w2.weight"),
-            )?;
-            let experts_w2_scale = dir.upload_stacked_experts(
-                backend,
-                stage,
-                &ExpertStackDesc {
-                    tag,
-                    count: ne,
-                    stride: s2_stride,
-                    dtype: StDType::U8,
-                    shape: &[ld, eh / 32],
-                },
-                |e| format!("{fp}.experts.{e}.w2.weight_scale"),
-            )?;
+            let bank = super::stream::Bank::load(dir, &fp, || {
+                let w1_stride = eh * (ld / 2);
+                let s1_stride = eh * (ld / 32);
+                let w2_stride = ld * (eh / 2);
+                let s2_stride = ld * (eh / 32);
+                let experts_w1 = dir.upload_stacked_experts(
+                    backend,
+                    stage,
+                    &ExpertStackDesc {
+                        tag,
+                        count: ne,
+                        stride: w1_stride,
+                        dtype: StDType::U8,
+                        shape: &[eh, ld / 2],
+                    },
+                    |e| format!("{fp}.experts.{e}.w1.weight"),
+                )?;
+                let experts_w1_scale = dir.upload_stacked_experts(
+                    backend,
+                    stage,
+                    &ExpertStackDesc {
+                        tag,
+                        count: ne,
+                        stride: s1_stride,
+                        dtype: StDType::U8,
+                        shape: &[eh, ld / 32],
+                    },
+                    |e| format!("{fp}.experts.{e}.w1.weight_scale"),
+                )?;
+                let experts_w2 = dir.upload_stacked_experts(
+                    backend,
+                    stage,
+                    &ExpertStackDesc {
+                        tag,
+                        count: ne,
+                        stride: w2_stride,
+                        dtype: StDType::U8,
+                        shape: &[ld, eh / 2],
+                    },
+                    |e| format!("{fp}.experts.{e}.w2.weight"),
+                )?;
+                let experts_w2_scale = dir.upload_stacked_experts(
+                    backend,
+                    stage,
+                    &ExpertStackDesc {
+                        tag,
+                        count: ne,
+                        stride: s2_stride,
+                        dtype: StDType::U8,
+                        shape: &[ld, eh / 32],
+                    },
+                    |e| format!("{fp}.experts.{e}.w2.weight_scale"),
+                )?;
 
+                Ok([experts_w1, experts_w1_scale, experts_w2, experts_w2_scale])
+            })?;
             FfnWeights::Moe {
                 conn,
                 norm,
@@ -882,10 +884,7 @@ fn load_block(
                     up_proj,
                     shared_w1,
                     shared_w2,
-                    experts_w1,
-                    experts_w1_scale,
-                    experts_w2,
-                    experts_w2_scale,
+                    bank,
                 }),
             }
         }

@@ -65,10 +65,7 @@ struct MtpMoeWeights {
     up_proj: DeviceBuffer,
     shared_w1: DeviceBuffer,
     shared_w2: DeviceBuffer,
-    experts_w1: DeviceBuffer,
-    experts_w1_scale: DeviceBuffer,
-    experts_w2: DeviceBuffer,
-    experts_w2_scale: DeviceBuffer,
+    bank: super::stream::Bank,
 }
 
 #[derive(Debug)]
@@ -359,7 +356,7 @@ impl NemoChonkMtpDrafter {
             mtp_depth = mtp.depth,
             is_moe = mtp.is_moe,
             fp8_kv = mtp.dsa.fp8_kv_cache,
-            "nemochonk embedded MTP drafter resident"
+            "nemochonk embedded MTP drafter loaded"
         );
         Ok(Self {
             backend,
@@ -1123,7 +1120,13 @@ impl NemoChonkMtpDrafter {
                     in_dim: eh,
                     out_dim: ld,
                 };
-                if rows >= MOE_GROUP_MIN_ROWS {
+                let ([w1, s1, w2, s2], grouped) = moe_w.bank.prepare(
+                    self.backend.as_ref(),
+                    self.scratch.topk_ids.view(),
+                    rows * top_k,
+                    ne,
+                )?;
+                if grouped && rows >= MOE_GROUP_MIN_ROWS {
                     let total_pairs = rows * top_k;
                     let max_items = total_pairs.min(ne + total_pairs / 8).max(1);
                     ops::moe_plan_groups(
@@ -1145,8 +1148,8 @@ impl NemoChonkMtpDrafter {
                         max_items,
                         &MoeGroupedViews {
                             input: self.scratch.moe_latent_in.view(),
-                            weight: moe_w.experts_w1.view(),
-                            scales: moe_w.experts_w1_scale.view(),
+                            weight: w1,
+                            scales: s1,
                             sorted_pairs: self.scratch.moe_sorted_pairs.view(),
                             items: self.scratch.moe_work_items.view(),
                             num_items: self.scratch.moe_num_items.view(),
@@ -1159,8 +1162,8 @@ impl NemoChonkMtpDrafter {
                         max_items,
                         &MoeGroupedViews {
                             input: self.scratch.moe_act.view(),
-                            weight: moe_w.experts_w2.view(),
-                            scales: moe_w.experts_w2_scale.view(),
+                            weight: w2,
+                            scales: s2,
                             sorted_pairs: self.scratch.moe_sorted_pairs.view(),
                             items: self.scratch.moe_work_items.view(),
                             num_items: self.scratch.moe_num_items.view(),
@@ -1172,8 +1175,8 @@ impl NemoChonkMtpDrafter {
                         self.backend.as_ref(),
                         w1_args,
                         self.scratch.moe_latent_in.view(),
-                        moe_w.experts_w1.view(),
-                        moe_w.experts_w1_scale.view(),
+                        w1,
+                        s1,
                         self.scratch.topk_ids.view(),
                         self.scratch.moe_act.view(),
                     )?;
@@ -1181,8 +1184,8 @@ impl NemoChonkMtpDrafter {
                         self.backend.as_ref(),
                         w2_args,
                         self.scratch.moe_act.view(),
-                        moe_w.experts_w2.view(),
-                        moe_w.experts_w2_scale.view(),
+                        w2,
+                        s2,
                         self.scratch.topk_ids.view(),
                         self.scratch.moe_w2_slots.view(),
                     )?;
@@ -1750,58 +1753,61 @@ fn load_mtp_layer(
             StDType::Bf16,
             &[d, eh],
         )?;
-        let w1_stride = eh * (ld / 2);
-        let s1_stride = eh * (ld / 32);
-        let w2_stride = ld * (eh / 2);
-        let s2_stride = ld * (eh / 32);
-        let experts_w1 = dir.upload_stacked_experts(
-            backend,
-            stage,
-            &ExpertStackDesc {
-                tag,
-                count: ne,
-                stride: w1_stride,
-                dtype: StDType::U8,
-                shape: &[eh, ld / 2],
-            },
-            |e| format!("{p}.experts.{e}.w1.weight"),
-        )?;
-        let experts_w1_scale = dir.upload_stacked_experts(
-            backend,
-            stage,
-            &ExpertStackDesc {
-                tag,
-                count: ne,
-                stride: s1_stride,
-                dtype: StDType::U8,
-                shape: &[eh, ld / 32],
-            },
-            |e| format!("{p}.experts.{e}.w1.weight_scale"),
-        )?;
-        let experts_w2 = dir.upload_stacked_experts(
-            backend,
-            stage,
-            &ExpertStackDesc {
-                tag,
-                count: ne,
-                stride: w2_stride,
-                dtype: StDType::U8,
-                shape: &[ld, eh / 2],
-            },
-            |e| format!("{p}.experts.{e}.w2.weight"),
-        )?;
-        let experts_w2_scale = dir.upload_stacked_experts(
-            backend,
-            stage,
-            &ExpertStackDesc {
-                tag,
-                count: ne,
-                stride: s2_stride,
-                dtype: StDType::U8,
-                shape: &[ld, eh / 32],
-            },
-            |e| format!("{p}.experts.{e}.w2.weight_scale"),
-        )?;
+        let bank = super::stream::Bank::load(dir, &p, || {
+            let w1_stride = eh * (ld / 2);
+            let s1_stride = eh * (ld / 32);
+            let w2_stride = ld * (eh / 2);
+            let s2_stride = ld * (eh / 32);
+            let experts_w1 = dir.upload_stacked_experts(
+                backend,
+                stage,
+                &ExpertStackDesc {
+                    tag,
+                    count: ne,
+                    stride: w1_stride,
+                    dtype: StDType::U8,
+                    shape: &[eh, ld / 2],
+                },
+                |e| format!("{p}.experts.{e}.w1.weight"),
+            )?;
+            let experts_w1_scale = dir.upload_stacked_experts(
+                backend,
+                stage,
+                &ExpertStackDesc {
+                    tag,
+                    count: ne,
+                    stride: s1_stride,
+                    dtype: StDType::U8,
+                    shape: &[eh, ld / 32],
+                },
+                |e| format!("{p}.experts.{e}.w1.weight_scale"),
+            )?;
+            let experts_w2 = dir.upload_stacked_experts(
+                backend,
+                stage,
+                &ExpertStackDesc {
+                    tag,
+                    count: ne,
+                    stride: w2_stride,
+                    dtype: StDType::U8,
+                    shape: &[ld, eh / 2],
+                },
+                |e| format!("{p}.experts.{e}.w2.weight"),
+            )?;
+            let experts_w2_scale = dir.upload_stacked_experts(
+                backend,
+                stage,
+                &ExpertStackDesc {
+                    tag,
+                    count: ne,
+                    stride: s2_stride,
+                    dtype: StDType::U8,
+                    shape: &[ld, eh / 32],
+                },
+                |e| format!("{p}.experts.{e}.w2.weight_scale"),
+            )?;
+            Ok([experts_w1, experts_w1_scale, experts_w2, experts_w2_scale])
+        })?;
         MtpFfnWeights::Moe(Box::new(MtpMoeWeights {
             shortcut_pre_norm,
             gate,
@@ -1811,10 +1817,7 @@ fn load_mtp_layer(
             up_proj,
             shared_w1,
             shared_w2,
-            experts_w1,
-            experts_w1_scale,
-            experts_w2,
-            experts_w2_scale,
+            bank,
         }))
     } else {
         let h = u64::from(cfg.hidden_dim);

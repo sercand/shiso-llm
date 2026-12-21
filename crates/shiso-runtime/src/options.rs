@@ -456,8 +456,8 @@ pub struct ServeOptions {
     /// Where a sparse checkpoint's routed expert banks live: imported beside
     /// the other weights, or streamed from disk into a pool of expert slots.
     ///
-    /// Read by the sparse family's MLX directory and the hybrid family's GGUF
-    /// file. `auto` imports them
+    /// Read by consolidated `NemoChonk` checkpoints, the sparse family’s MLX
+    /// directory and the hybrid family’s GGUF file. `auto` imports them
     /// when every weight fits in the device's working set with
     /// `--expert-reserve-gb` to spare, and streams them otherwise; the other
     /// two insist, and `resident` on a device that cannot hold them fails at
@@ -485,7 +485,8 @@ pub struct ServeOptions {
     /// that pool even when they would fit. `resident` ignores the count,
     /// because a recipe may set one that the operator's `resident` overrides.
     ///
-    /// One slot holds one expert of one layer, 2.6 MiB for the published
+    /// For `NemoChonk`, a pool must fit one layer (512 slots on the preview).
+    /// One slot holds one expert of one layer, 3.1875 MiB for the preview
     /// checkpoint.
     #[cfg_attr(
         feature = "clap",

@@ -983,10 +983,10 @@ impl NemoChonkConfig {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    const MINIMAL_PARAMS: &str = r#"{
+    pub(in crate::nemochonk) const MINIMAL_PARAMS: &str = r#"{
         "dim": 64,
         "n_layers": 5,
         "head_dim": 256,

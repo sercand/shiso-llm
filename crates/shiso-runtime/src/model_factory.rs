@@ -638,7 +638,7 @@ fn load_nemochonk(
     backend: &Arc<dyn Backend>,
     path: &Path,
     ctx: u32,
-    spec_k: u32,
+    args: &ServeOptions,
     defaults: FamilyDefaults,
 ) -> Result<Loaded, FactoryError> {
     if !path.is_dir() {
@@ -650,8 +650,30 @@ fn load_nemochonk(
             ),
         }));
     }
-    let model = NemoChonkModel::load_with_options(Arc::clone(backend), path, ctx, spec_k)
-        .map_err(FactoryError::Load)?;
+    use crate::options::ExpertResidencyChoice;
+    use shiso_models::nemochonk::Residency;
+    let prefetch = args.expert_prefetch;
+    let residency = match args.expert_residency {
+        ExpertResidencyChoice::Resident => Residency::Resident,
+        ExpertResidencyChoice::Auto if args.expert_slots == 0 => Residency::Auto {
+            reserve: args.expert_reserve_gb.saturating_mul(1 << 30),
+            prefetch,
+        },
+        _ => Residency::Stream {
+            slots: args.expert_slots,
+            prefetch,
+        },
+    };
+    let cfg = NemoChonkConfig::from_dir(path).map_err(FactoryError::Load)?;
+    let model = NemoChonkModel::load_with_residency(
+        Arc::clone(backend),
+        path,
+        cfg,
+        ctx,
+        args.spec_k,
+        residency,
+    )
+    .map_err(FactoryError::Load)?;
     Ok(Loaded {
         model: Box::new(model),
         open_tower: open_nemochonk_tower,
@@ -768,7 +790,7 @@ pub fn load_model(
     }
 
     if NemoChonkConfig::describes(config) {
-        return load_nemochonk(backend, path, opts.ctx, args.spec_k, defaults);
+        return load_nemochonk(backend, path, opts.ctx, args, defaults);
     }
 
     // The sparse family's directory containers - MLX shards, the reference
