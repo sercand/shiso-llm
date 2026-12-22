@@ -1174,6 +1174,106 @@ pub fn load_weights(
     })
 }
 
+/// Per-block device buffers holding a runtime directional-ablation operator
+/// (`B.<block>` and `s.<block>`).
+#[derive(Debug)]
+pub struct BlockAbliterationWeights {
+    /// Orthonormal basis (`F32 [dim, rank]`).
+    pub basis: DeviceBuffer,
+    /// Ablation strength vector (`F32 [rank]`).
+    pub strength: DeviceBuffer,
+}
+
+/// Device-resident runtime directional-ablation edit loaded from
+/// `--abliteration-edit`.
+#[derive(Debug)]
+pub struct RuntimeAbliteration {
+    /// One entry per folded transformer block (`0..cfg.blocks.len()`).
+    pub blocks: Vec<Option<BlockAbliterationWeights>>,
+    /// Validated summary metadata (`dim`, `rank`, block range, tensor count).
+    pub meta: AbliterationSidecar,
+    /// Whether every session activates the edit by default without a request header.
+    pub always: bool,
+}
+
+impl RuntimeAbliteration {
+    /// Returns the device-resident basis and strength buffers for `block_index`,
+    /// or `None` when that block is outside the edit's block range.
+    #[must_use]
+    pub fn block(&self, block_index: usize) -> Option<&BlockAbliterationWeights> {
+        self.blocks.get(block_index).and_then(Option::as_ref)
+    }
+}
+
+/// Loads a validated [`ABLITERATION_EDIT_FILE`] onto `backend` for runtime
+/// per-request directional ablation (`y' = y - B diag(s) B^T y`).
+///
+/// # Errors
+///
+/// [`CoreError::InvalidValue`] if the file is missing, corrupt, has invalid
+/// tensor schema, or does not match `cfg` geometry; [`CoreError::Backend`] on
+/// device allocation or upload failure.
+pub fn load_runtime_abliteration(
+    backend: &Arc<dyn Backend>,
+    path: &Path,
+    cfg: &NemoChonkConfig,
+    always: bool,
+) -> CoreResult<RuntimeAbliteration> {
+    let ParsedAbliterationFile {
+        shard,
+        raw_tensors,
+        meta,
+    } = parse_abliteration_file(path)?;
+    meta.validate_for_config(cfg)?;
+
+    let mut index: HashMap<&str, &RawTensor> = HashMap::with_capacity(raw_tensors.len());
+    for (name, rt) in &raw_tensors {
+        index.insert(name.as_str(), rt);
+    }
+
+    let mut blocks: Vec<Option<BlockAbliterationWeights>> =
+        (0..cfg.blocks.len()).map(|_| None).collect();
+    for (blk, slot) in blocks
+        .iter_mut()
+        .enumerate()
+        .skip(meta.min_block)
+        .take(meta.max_block - meta.min_block + 1)
+    {
+        let basis_key = format!("B.{blk}");
+        let strength_key = format!("s.{blk}");
+        let (Some(b_rt), Some(s_rt)) = (
+            index.get(basis_key.as_str()),
+            index.get(strength_key.as_str()),
+        ) else {
+            continue;
+        };
+        let b_bytes = shard
+            .payload(b_rt.data_offsets[0], b_rt.data_offsets[1])
+            .map_err(|err| CoreError::InvalidValue {
+                key: ABLITERATION_EDIT_FILE,
+                value: format!("{basis_key}: {err}"),
+            })?;
+        let s_bytes = shard
+            .payload(s_rt.data_offsets[0], s_rt.data_offsets[1])
+            .map_err(|err| CoreError::InvalidValue {
+                key: ABLITERATION_EDIT_FILE,
+                value: format!("{strength_key}: {err}"),
+            })?;
+        let basis = alloc_tagged(backend, MemTag::WeightsOther, (b_bytes.len() as u64).max(4))?;
+        backend.copy_h2d(basis.view().slice(0, b_bytes.len() as u64)?, b_bytes)?;
+        let strength = alloc_tagged(backend, MemTag::WeightsOther, (s_bytes.len() as u64).max(4))?;
+        backend.copy_h2d(strength.view().slice(0, s_bytes.len() as u64)?, s_bytes)?;
+        *slot = Some(BlockAbliterationWeights { basis, strength });
+    }
+    shard.release_cached(0..shard.len());
+
+    Ok(RuntimeAbliteration {
+        blocks,
+        meta,
+        always,
+    })
+}
+
 /// Validates [`ABLITERATION_EDIT_FILE`] when present beside consolidated
 /// shards; returns `Ok(None)` when the checkpoint directory carries no
 /// abliteration sidecar.
@@ -1189,9 +1289,19 @@ fn inspect_abliteration_sidecar(dir: &Path) -> CoreResult<Option<AbliterationSid
     if !sidecar_path.is_file() {
         return Ok(None);
     }
+    let parsed = parse_abliteration_file(&sidecar_path)?;
+    Ok(Some(parsed.meta))
+}
 
+struct ParsedAbliterationFile {
+    shard: Shard,
+    raw_tensors: Vec<(String, RawTensor)>,
+    meta: AbliterationSidecar,
+}
+
+fn parse_abliteration_file(sidecar_path: &Path) -> CoreResult<ParsedAbliterationFile> {
     let (shard, raw_tensors): (Shard, Vec<(String, RawTensor)>) =
-        Shard::open_untagged(&sidecar_path).map_err(|err| CoreError::InvalidValue {
+        Shard::open_untagged(sidecar_path).map_err(|err| CoreError::InvalidValue {
             key: ABLITERATION_EDIT_FILE,
             value: format!("{}: {err}", sidecar_path.display()),
         })?;
@@ -1339,14 +1449,19 @@ fn inspect_abliteration_sidecar(dir: &Path) -> CoreResult<Option<AbliterationSid
         }
     }
 
-    Ok(Some(AbliterationSidecar {
+    let meta = AbliterationSidecar {
         tensor_count: raw_tensors.len(),
         blocks: bases.len(),
         min_block,
         max_block,
         dim,
         rank,
-    }))
+    };
+    Ok(ParsedAbliterationFile {
+        shard,
+        raw_tensors,
+        meta,
+    })
 }
 
 #[cfg(test)]

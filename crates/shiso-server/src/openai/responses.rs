@@ -21,7 +21,7 @@ use axum::response::{IntoResponse as _, Response};
 use axum::{Json, body::Bytes};
 
 use crate::api::pipeline::{self, PromptField};
-use crate::api::{blocking, service_tier, sse};
+use crate::api::{abliteration, blocking, service_tier, sse};
 use crate::error::AppError;
 use crate::openai::responses_encode::{ResponseOptions, encode_response};
 use crate::openai::responses_sse::ResponsesEventEncoder;
@@ -67,7 +67,8 @@ async fn answer(state: &AppState, headers: &HeaderMap, body: &Bytes) -> Result<R
         service_tier: parsed.service_tier,
     };
 
-    let request = to_ir(&parsed, &state.model_id, prior)?;
+    let mut request = to_ir(&parsed, &state.model_id, prior)?;
+    request.abliteration = abliteration::header_enabled(headers)?;
     let started = pipeline::start(state, &request, PromptField::Input).await?;
 
     if streaming {

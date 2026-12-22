@@ -427,6 +427,13 @@ pub enum Role {
     /// For a checkpoint that keeps the table in a file of its own rather than
     /// inside its shards; the loader reads it from the flag, never by name.
     Ngram,
+    /// Runtime directional-ablation edit sidecar (`--abliteration-edit`).
+    ///
+    /// Holds per-block orthonormal bases (`B.<block>`) and strengths
+    /// (`s.<block>`) applied at runtime on top of base weights when requested
+    /// by HTTP header (`X-Shiso-Abliteration`) or `--abliteration-always`.
+    /// Names a `.safetensors` file.
+    AbliterationEdit,
     /// Sampling defaults document (`--generation-config`).
     ///
     /// For a checkpoint whose publisher states sampling settings that no
@@ -465,6 +472,7 @@ impl Role {
             Self::SplatEncoder => "--splat-encoder",
             Self::SplatVae => "--splat-vae",
             Self::Ngram => "--ngram",
+            Self::AbliterationEdit => "--abliteration-edit",
             Self::GenerationConfig => "--generation-config",
             Self::Config => "--config",
         }
@@ -491,6 +499,7 @@ impl Role {
             Self::SplatEncoder => "splat_encoder",
             Self::SplatVae => "splat_vae",
             Self::Ngram => "ngram",
+            Self::AbliterationEdit => "abliteration_edit",
             Self::GenerationConfig => "generation_config",
             Self::Config => "config",
         }
@@ -524,6 +533,7 @@ impl FromStr for Role {
             "splat_encoder" => Ok(Self::SplatEncoder),
             "splat_vae" => Ok(Self::SplatVae),
             "ngram" => Ok(Self::Ngram),
+            "abliteration_edit" => Ok(Self::AbliterationEdit),
             "generation_config" => Ok(Self::GenerationConfig),
             "config" => Ok(Self::Config),
             _ => Err(HubError::Validation {
@@ -933,6 +943,10 @@ pub struct ServerDefaults {
     /// Element type of the attention key/value cache (`--kv-cache-dtype`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_cache_dtype: Option<KvCacheDtype>,
+    /// Enable the loaded runtime directional-ablation edit on every request
+    /// without requiring a request header (`--abliteration-always`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abliteration_always: Option<bool>,
 }
 
 /// Element type of the attention key/value cache (`--kv-cache-dtype`).

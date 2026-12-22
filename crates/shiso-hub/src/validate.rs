@@ -366,6 +366,7 @@ fn validate_role_shapes(
     for role in [
         Role::Config,
         Role::Ngram,
+        Role::AbliterationEdit,
         Role::GenerationConfig,
         Role::DraftVocab,
         Role::ImageTextEncoder,

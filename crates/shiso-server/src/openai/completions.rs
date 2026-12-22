@@ -34,7 +34,7 @@ use shiso_ir::{
 use crate::api::pipeline::{self, PromptField};
 use crate::api::service_tier::{self, ServiceTier};
 use crate::api::sse::{Frame, FrameEncoder};
-use crate::api::{blocking, sse};
+use crate::api::{abliteration, blocking, sse};
 use crate::error::AppError;
 use crate::openai::chat_encode::{encode_prompt_logprobs, encode_usage, finish_reason};
 use crate::openai::chat_wire::{StopField, StreamOptions};
@@ -290,7 +290,8 @@ async fn answer(state: &AppState, headers: &HeaderMap, body: &Bytes) -> Result<R
         renderer.vocabulary(),
     )?;
 
-    let request = to_ir(&parsed, &state.model_id);
+    let mut request = to_ir(&parsed, &state.model_id);
+    request.abliteration = abliteration::header_enabled(headers)?;
     let options = Options {
         id: crate::openai::new_completion_id(),
         model: state.model_id.clone(),

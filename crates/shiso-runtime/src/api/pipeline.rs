@@ -382,6 +382,7 @@ async fn queue(
         .with_media(Arc::from(media), Arc::from(digests))
         .with_service_class(request.service_class)
         .with_prompt_logprobs(request.prompt_logprobs)
+        .with_abliteration(request.abliteration)
         .with_string_params(Arc::new(shiso_parsers::StringParams::from_schemas(
             request
                 .tools

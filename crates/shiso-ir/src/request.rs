@@ -85,6 +85,11 @@ pub struct Request {
     /// it decides whether this request's rows run at all while other work is
     /// resident, which is as much a part of generating it as its budget.
     pub service_class: ServiceClass,
+    /// Whether the caller asked to activate the server's loaded runtime
+    /// directional-ablation edit for this request.
+    ///
+    /// Models without a loaded edit ignore this flag and run unmodified.
+    pub abliteration: bool,
 }
 
 impl Request {
@@ -118,6 +123,7 @@ impl Request {
             timeout_secs: None,
             return_token_ids: false,
             service_class: ServiceClass::Standard,
+            abliteration: false,
         }
     }
 

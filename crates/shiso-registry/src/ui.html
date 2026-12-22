@@ -1104,6 +1104,7 @@ function renderVariantsList() {
               <option value="splat_vae">splat_vae</option>
               <option value="config">config</option>
               <option value="ngram">ngram</option>
+              <option value="abliteration_edit">abliteration_edit</option>
               <option value="generation_config">generation_config</option>
             </select>
             <button class="s-btn s-btn--sm " onclick="addComponentToVariant(${vIdx})">+ Add Role</button>
@@ -1209,10 +1210,11 @@ function renderVariantsList() {
             <input class="s-input" type="number" value="${v.server_defaults?.solo_prefill_chunk ?? ''}" placeholder="server default" onchange="updateServerDefault(${vIdx}, 'solo_prefill_chunk', this.value)">
           </div>
           <div class="col form-group">
-            <label class="s-label">Capture Graphs</label>
-            <div style="display:flex; gap:12px; padding:6px 0;">
+            <label class="s-label">Capture Graphs &amp; Abliteration</label>
+            <div style="display:flex; gap:12px; padding:6px 0; flex-wrap:wrap;">
               <label class="s-label" style="margin:0; font-weight:400;"><input type="checkbox" ${v.server_defaults?.capture_verify ? 'checked' : ''} onchange="updateServerDefault(${vIdx}, 'capture_verify', this.checked ? 'true' : '')"> --capture-verify</label>
               <label class="s-label" style="margin:0; font-weight:400;"><input type="checkbox" ${v.server_defaults?.capture_batch ? 'checked' : ''} onchange="updateServerDefault(${vIdx}, 'capture_batch', this.checked ? 'true' : '')"> --capture-batch</label>
+              <label class="s-label" style="margin:0; font-weight:400;"><input type="checkbox" ${v.server_defaults?.abliteration_always ? 'checked' : ''} onchange="updateServerDefault(${vIdx}, 'abliteration_always', this.checked ? 'true' : '')"> --abliteration-always</label>
             </div>
           </div>
         </div>
@@ -1269,7 +1271,7 @@ function updateServerDefault(vIdx, field, val) {
     delete formVariants[vIdx].server_defaults[field];
   } else if (field === 'expert_residency') {
     formVariants[vIdx].server_defaults[field] = val.trim();
-  } else if (field === 'capture_verify' || field === 'capture_batch') {
+  } else if (field === 'capture_verify' || field === 'capture_batch' || field === 'abliteration_always') {
     formVariants[vIdx].server_defaults[field] = true;
   } else if (field === 'video_fps' || field === 'gpu_memory_utilization' || field === 'spec_confidence') {
     formVariants[vIdx].server_defaults[field] = parseFloat(val);
@@ -1411,7 +1413,7 @@ function updateCompRev(vIdx, role, val) {
 }
 
 // Roles a file can hand itself to with `binds`: the flag-bearing ones.
-const BINDABLE_ROLES = ['base', 'draft', 'draft_vocab', 'vision', 'asr', 'asr_mmproj', 'diarization', 'image', 'config', 'ngram', 'generation_config'];
+const BINDABLE_ROLES = ['base', 'draft', 'draft_vocab', 'vision', 'asr', 'asr_mmproj', 'diarization', 'image', 'config', 'ngram', 'abliteration_edit', 'generation_config'];
 
 // The `binds` dropdown for one file: which other role's flag it is passed to.
 // Disabled for a file that is not selected, since only selected files are
@@ -1685,7 +1687,7 @@ function liveValidateForm() {
         supplied[f.binds] = f.name;
       }
     }
-    for (const r of ['config', 'ngram', 'draft_vocab', 'generation_config']) {
+    for (const r of ['config', 'ngram', 'abliteration_edit', 'draft_vocab', 'generation_config']) {
       if (r in supplied && !supplied[r]) errors.push(`Variant '${v.key}': role '${r}' must name its file as entry`);
     }
     if (!('base' in supplied) && !('asr' in supplied) && !('image' in supplied)) {

@@ -337,6 +337,19 @@ pub trait Model: Send + std::fmt::Debug {
     /// already been closed.
     fn close_session(&mut self, session: SessionId) -> CoreResult<()>;
 
+    /// Enables or disables a loaded runtime directional-ablation edit for
+    /// `session`.
+    ///
+    /// Models without a loaded edit ignore this call and run unmodified.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::UnknownSession`] when a model tracking per-session
+    /// abliteration receives an unknown or closed `session`.
+    fn set_session_abliteration(&mut self, _session: SessionId, _enabled: bool) -> CoreResult<()> {
+        Ok(())
+    }
+
     /// Advances a session by a non-final prompt chunk. Produces no logits,
     /// because none would be consumed.
     ///

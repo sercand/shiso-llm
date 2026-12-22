@@ -231,6 +231,16 @@ fn apply_engine_defaults(
         args.solo_prefill_chunk = chunk;
         tracing::info!(chunk, "applied recipe default for solo_prefill_chunk");
     }
+
+    if let Some(abliteration_always) = defaults.abliteration_always
+        && check_override("abliteration_always")
+    {
+        args.abliteration_always = abliteration_always;
+        tracing::info!(
+            abliteration_always,
+            "applied recipe default for abliteration_always"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -266,6 +276,28 @@ mod tests {
         let mut options = ServeOptions::default();
         apply_recipe_defaults_unless_set(&mut options, &ExplicitlySet::default(), &recipe());
         assert_eq!(options.ctx, 32768);
+    }
+
+    #[test]
+    fn abliteration_always_respects_recipe_default_and_explicit_override() {
+        let defaults = ServerDefaults {
+            abliteration_always: Some(true),
+            ..ServerDefaults::default()
+        };
+        let mut options = ServeOptions::default();
+        apply_recipe_defaults_unless_set(&mut options, &ExplicitlySet::default(), &defaults);
+        assert!(options.abliteration_always);
+
+        let mut explicit_off = ServeOptions {
+            abliteration_always: false,
+            ..ServeOptions::default()
+        };
+        let explicit: ExplicitlySet = ["abliteration_always"].into_iter().collect();
+        apply_recipe_defaults_unless_set(&mut explicit_off, &explicit, &defaults);
+        assert!(
+            !explicit_off.abliteration_always,
+            "an explicit override must beat recipe abliteration_always"
+        );
     }
 
     /// An option set to the very value the built-in default has is still the

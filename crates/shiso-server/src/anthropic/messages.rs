@@ -42,7 +42,7 @@ use crate::anthropic::messages_sse::MessagesEventEncoder;
 use crate::anthropic::messages_to_ir::to_ir;
 use crate::anthropic::messages_wire::MessagesBody;
 use crate::api::pipeline::{self, PromptField};
-use crate::api::{blocking, service_tier, sse};
+use crate::api::{abliteration, blocking, service_tier, sse};
 use crate::error::{ApiSurface, AppError};
 use crate::state::AppState;
 
@@ -83,6 +83,7 @@ async fn answer(state: &AppState, headers: &HeaderMap, body: &Bytes) -> Result<R
     if let Some(tier) = service_tier::header_tier(headers)? {
         request.service_class = tier.class();
     }
+    request.abliteration = abliteration::header_enabled(headers)?;
     let started = pipeline::start(state, &request, PromptField::Messages).await?;
     if streaming {
         return Ok(sse::encode(
