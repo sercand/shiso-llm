@@ -1261,6 +1261,11 @@ fn service_tier(headers: &HeaderMap) -> Option<String> {
 /// instruction to the provider.
 const SERVICE_TIER_HEADER: &str = "x-service-tier";
 
+/// Per-request directional-ablation switch consumed by `shiso-server` backends
+/// (`X-Shiso-Abliteration`). Carries no credential, so `upstream_headers`
+/// forwards it verbatim rather than stripping it.
+const ABLITERATION_HEADER: &str = "x-shiso-abliteration";
+
 /// Header naming follows the project's existing `x-…` convention (see
 /// `X-Debug: trace`). Neither is in `upstream_headers`' allowlist, so
 /// neither ever reaches a backend.
@@ -1873,6 +1878,12 @@ fn upstream_headers(
         );
     } else if let Some(tier) = inbound.get(SERVICE_TIER_HEADER) {
         out.insert(HeaderName::from_static(SERVICE_TIER_HEADER), tier.clone());
+    }
+    if let Some(abliteration) = inbound.get(ABLITERATION_HEADER) {
+        out.insert(
+            HeaderName::from_static(ABLITERATION_HEADER),
+            abliteration.clone(),
+        );
     }
     // The client's User-Agent is forwarded verbatim: providers key
     // compatibility behavior off the SDK that's calling them. OpenRouter,
@@ -2724,6 +2735,33 @@ mod tests {
             false,
         );
         assert!(out.get("x-service-tier").is_none());
+    }
+
+    #[test]
+    fn headers_forward_abliteration_switch() {
+        let mut inbound = HeaderMap::new();
+        inbound.insert("x-shiso-abliteration", HeaderValue::from_static("true"));
+        for kind in [BackendKind::Openai, BackendKind::Anthropic] {
+            let out = test_upstream_headers(&inbound, &backend(vec![kind]), kind, false);
+            assert_eq!(out.get("x-shiso-abliteration").unwrap(), "true");
+        }
+        let mut inbound_off = HeaderMap::new();
+        inbound_off.insert("x-shiso-abliteration", HeaderValue::from_static("false"));
+        let out_off = test_upstream_headers(
+            &inbound_off,
+            &backend(vec![BackendKind::Openai]),
+            BackendKind::Openai,
+            false,
+        );
+        assert_eq!(out_off.get("x-shiso-abliteration").unwrap(), "false");
+
+        let out_absent = test_upstream_headers(
+            &HeaderMap::new(),
+            &backend(vec![BackendKind::Openai]),
+            BackendKind::Openai,
+            false,
+        );
+        assert!(out_absent.get("x-shiso-abliteration").is_none());
     }
 
     #[test]
