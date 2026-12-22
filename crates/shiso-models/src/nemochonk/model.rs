@@ -41,37 +41,39 @@ use shiso_core::{
 use super::config::{BlockSpec, NemoChonkConfig};
 use super::mtp::{DraftBlockDesc, DraftBlocksBatchDesc, MtpSettleEntry, NemoChonkMtpDrafter};
 use super::ops::{
-    self, ARGMAX_STAGE1_BLOCKS, ArgmaxArgs, BatchRowMeta, BatchSessMeta, EmbedF32Args,
-    EmbedWideArgs, FP8_MQA_KV_ROW_BYTES, FastCaps, GatedNormArgs, GdpConvArgs, GdpConvQkvBatchArgs,
-    GdpConvQkvBatchViews, GdpConvQkvPrefillViews, GdpConvQkvSnapArgs, GdpConvQkvSnapViews,
-    GdpPrefillPrepArgs, GdpPrefillPrepViews, GdpPrefillScanArgs, GdpPrefillScanBatchArgs,
-    GdpPrefillScanBatchViews, GdpPrefillScanViews, GdpRecBatchArgs, GdpRecBatchViews,
-    GdpRecSnapArgs, GdpRecurrenceArgs, GdpRecurrenceViews, IDX_TOPK_MULTIBLOCK_MIN_SEQ,
-    IdxKCacheArgs, IdxQQuantArgs, IdxScoresArgs, IdxScoresBatchArgs, IdxTopkArgs, IdxTopkBatchArgs,
-    IdxTopkMbViews, KvWriteBatchArgs, KvWriteDposArgs, LM_XPACK_STRIDE_U32, LinearArgs,
-    LinearRelu2Args, LinearSplit2Args, LinearSplit4Args, LinearSplit6Args, LinearWideWriteArgs,
-    LinearWideWriteViews, LmHeadQ4GreedyViews, LmScreenArgs, MOE_PREFILL_GROUP_ROWS,
-    MOE_W1W2_K_SPLITS_MAX, MQA_SPLITK_SPLITS, MoeGroupedViews, MoePlanArgs, MoePlanPrefillArgs,
-    MoeReduceSplitArgs, MoeRouteArgs, MoeW1Args, MoeW1CompactArgs, MoeW1CompactViews, MoeW1TcArgs,
-    MoeW1TcViews, MoeW1W2FusedArgs, MoeW1W2FusedViews, MoeW2Args, MoeW2SparseArgs,
-    MoeW2SparseViews, MoeW2TcArgs, MoeW2TcViews, MqaAttnArgs, MqaAttnBatchArgs, MqaAttnSplitkArgs,
-    MqaKvWriteArgs, MqaSharedKvArgs, MqaSplitkViews, NormArgs, Q4_BATCH_MAX_ROWS, Split4Views,
-    Split6Views, SuppressArgs, TARGET_Q4_SURVIVOR_CAP, V8_BATCH_MAX_ROWS, WideReadArgs,
-    WideWriteViews,
+    self, ARGMAX_STAGE1_BLOCKS, AbliterateProjectArgs, AbliterateProjectViews, ArgmaxArgs,
+    BatchRowMeta, BatchSessMeta, EmbedF32Args, EmbedWideArgs, FP8_MQA_KV_ROW_BYTES, FastCaps,
+    GatedNormArgs, GdpConvArgs, GdpConvQkvBatchArgs, GdpConvQkvBatchViews, GdpConvQkvPrefillViews,
+    GdpConvQkvSnapArgs, GdpConvQkvSnapViews, GdpPrefillPrepArgs, GdpPrefillPrepViews,
+    GdpPrefillScanArgs, GdpPrefillScanBatchArgs, GdpPrefillScanBatchViews, GdpPrefillScanViews,
+    GdpRecBatchArgs, GdpRecBatchViews, GdpRecSnapArgs, GdpRecurrenceArgs, GdpRecurrenceViews,
+    IDX_TOPK_MULTIBLOCK_MIN_SEQ, IdxKCacheArgs, IdxQQuantArgs, IdxScoresArgs, IdxScoresBatchArgs,
+    IdxTopkArgs, IdxTopkBatchArgs, IdxTopkMbViews, KvWriteBatchArgs, KvWriteDposArgs,
+    LM_XPACK_STRIDE_U32, LinearArgs, LinearRelu2Args, LinearSplit2Args, LinearSplit4Args,
+    LinearSplit6Args, LinearWideWriteArgs, LinearWideWriteViews, LmHeadQ4GreedyViews, LmScreenArgs,
+    MOE_PREFILL_GROUP_ROWS, MOE_W1W2_K_SPLITS_MAX, MQA_SPLITK_SPLITS, MoeGroupedViews, MoePlanArgs,
+    MoePlanPrefillArgs, MoeReduceSplitArgs, MoeRouteArgs, MoeW1Args, MoeW1CompactArgs,
+    MoeW1CompactViews, MoeW1TcArgs, MoeW1TcViews, MoeW1W2FusedArgs, MoeW1W2FusedViews, MoeW2Args,
+    MoeW2SparseArgs, MoeW2SparseViews, MoeW2TcArgs, MoeW2TcViews, MqaAttnArgs, MqaAttnBatchArgs,
+    MqaAttnSplitkArgs, MqaKvWriteArgs, MqaSharedKvArgs, MqaSplitkViews, NormArgs,
+    Q4_BATCH_MAX_ROWS, Split4Views, Split6Views, SuppressArgs, TARGET_Q4_SURVIVOR_CAP,
+    V8_BATCH_MAX_ROWS, WideReadArgs, WideWriteViews,
 };
 use super::weights::{
-    BlockWeights, ConsolidatedDir, FfnWeights, GdpWeights, MixerWeights, MoeFfnWeights,
-    NemoChonkWeights, SparseMqaWeights, WideConnWeights, load_weights,
+    AbliterationSidecar, BlockWeights, ConsolidatedDir, FfnWeights, GdpWeights, MixerWeights,
+    MoeFfnWeights, NemoChonkWeights, RuntimeAbliteration, SparseMqaWeights, WideConnWeights,
+    load_runtime_abliteration, load_weights,
 };
 
 /// Per-pass token window metadata passed through block helpers.
 #[derive(Clone, Copy)]
-struct PassWindow {
+struct PassWindow<'a> {
     rows: u32,
     pos0: u32,
     kv_cap: u32,
     caps: FastCaps,
     use_pos_dev: bool,
+    ablat: Option<&'a RuntimeAbliteration>,
 }
 
 /// Output mode for [`NemoChonkModel::forward_already_embedded`].
@@ -163,6 +165,8 @@ struct SessionState {
     kv_cap: u32,
     /// Maximum token capacity for this session (`info.context_capacity`).
     max_kv_cap: u32,
+    /// Whether this session applies a loaded runtime directional-ablation edit.
+    abliteration: bool,
     /// One entry per GDP block (`0..cfg.num_gdp_blocks`).
     gdp: Vec<GdpSessionState>,
     /// One entry per Sparse MQA block (`0..cfg.num_mqa_blocks`).
@@ -290,6 +294,8 @@ struct BatchedPassCtx<'a> {
     caps: FastCaps,
     sessions: &'a [SessionId],
     row_meta_host: &'a [BatchRowMeta],
+    ablat: Option<&'a RuntimeAbliteration>,
+    ablat_masked: bool,
 }
 
 /// Per-row GDP rollback snapshots captured during a speculative verify pass.
@@ -465,6 +471,8 @@ struct Scratch {
     batch_ptrs: Option<DeviceBuffer>,
     batch_sess_meta: Option<DeviceBuffer>,
     batch_row_meta: Option<DeviceBuffer>,
+    /// Optional per-row abliteration mask (`U8 [batch_row_cap]`) for mixed batches.
+    ablat_row_mask: Option<DeviceBuffer>,
 }
 
 impl Scratch {
@@ -611,6 +619,7 @@ impl Scratch {
             batch_ptrs: None,
             batch_sess_meta: None,
             batch_row_meta: None,
+            ablat_row_mask: None,
         })
     }
 
@@ -722,6 +731,18 @@ impl Scratch {
         Ok(())
     }
 
+    fn ensure_ablat_mask(&mut self, backend: &Arc<dyn Backend>, rows: u32) -> CoreResult<()> {
+        let need = u64::from(rows).max(4);
+        if self.ablat_row_mask.as_ref().is_none_or(|b| b.len() < need) {
+            self.ablat_row_mask = Some(alloc_tagged(
+                backend,
+                MemTag::Activations,
+                need.next_power_of_two(),
+            )?);
+        }
+        Ok(())
+    }
+
     fn ensure_idx_scores(&mut self, backend: &Arc<dyn Backend>, bytes: u64) -> CoreResult<()> {
         let need = bytes.max(4);
         if self.idx_scores.as_ref().is_none_or(|b| b.len() < need) {
@@ -824,6 +845,8 @@ pub struct NemoChonkModel {
     suppressed: Option<(DeviceBuffer, u32)>,
     /// Bitset view of suppressed control tokens (`U32 [vocab.div_ceil(32)]`) for screened LM heads.
     suppressed_mask: Option<DeviceBuffer>,
+    /// Optional runtime directional-ablation edit loaded via `--abliteration-edit`.
+    runtime_abliteration: Option<RuntimeAbliteration>,
 }
 
 impl NemoChonkModel {
@@ -930,6 +953,17 @@ impl NemoChonkModel {
         }
         let t0 = Instant::now();
         let mut st_dir = ConsolidatedDir::open_model(dir)?;
+        if let Some(sidecar) = st_dir.abliteration_sidecar() {
+            sidecar.validate_for_config(&config)?;
+            tracing::info!(
+                blocks = sidecar.blocks,
+                block_range = format_args!("{}..={}", sidecar.min_block, sidecar.max_block),
+                dim = sidecar.dim,
+                rank = sidecar.rank,
+                tensors = sidecar.tensor_count,
+                "validated abliteration_edit.safetensors provenance sidecar; edit is already baked into consolidated shards and is not re-applied"
+            );
+        }
         st_dir.configure(&backend, &config, spec_k > 0, policy)?;
         let weights = load_weights(&backend, &st_dir, &config)?;
         let (mtp, gdp_snaps) = if spec_k > 0 {
@@ -989,7 +1023,62 @@ impl NemoChonkModel {
             pending_verify_batch: None,
             suppressed: None,
             suppressed_mask: None,
+            runtime_abliteration: None,
         })
+    }
+
+    /// Loads an `abliteration_edit.safetensors` file onto the device for runtime
+    /// per-request directional ablation on top of base checkpoint weights.
+    ///
+    /// When `always` is `true`, every session activates the edit without a
+    /// request header; otherwise only sessions toggled via
+    /// [`Model::set_session_abliteration`] apply it.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Unsupported`] if the active backend lacks the runtime
+    /// abliteration projection kernel; [`CoreError::InvalidValue`] if the file
+    /// is missing, malformed, or incompatible with this checkpoint's geometry;
+    /// [`CoreError::Backend`] on device upload failure.
+    pub fn load_runtime_abliteration(
+        &mut self,
+        edit_path: &Path,
+        always: bool,
+    ) -> CoreResult<AbliterationSidecar> {
+        if !self.caps.abliterate {
+            return Err(CoreError::Unsupported {
+                what: "runtime abliteration projection kernel",
+                backend: "nemochonk",
+            });
+        }
+        let rt = load_runtime_abliteration(&self.backend, edit_path, &self.config, always)?;
+        let meta = rt.meta;
+        self.runtime_abliteration = Some(rt);
+        if always {
+            for sess in self.sessions.values_mut() {
+                sess.abliteration = true;
+            }
+        }
+        self.invalidate_graphs();
+        tracing::info!(
+            path = %edit_path.display(),
+            blocks = meta.blocks,
+            block_range = format_args!("{}..={}", meta.min_block, meta.max_block),
+            dim = meta.dim,
+            rank = meta.rank,
+            always,
+            "loaded runtime directional-ablation edit onto device"
+        );
+        Ok(meta)
+    }
+
+    /// Returns whether `session` will apply a loaded runtime directional-ablation edit.
+    fn session_abliterates(&self, session: SessionId) -> bool {
+        self.runtime_abliteration.is_some()
+            && self
+                .sessions
+                .get(&session)
+                .is_some_and(|sess| sess.abliteration)
     }
 
     /// Returns the parsed checkpoint configuration.
@@ -1176,9 +1265,11 @@ impl NemoChonkModel {
             self.backend
                 .copy_h2d(self.scratch.pos_dev.slice(0, 4)?, cast_slice(&pos_raw))?;
             let has_sup = u64::from(self.suppressed.as_ref().is_some_and(|(_, n)| *n > 0));
+            let ablat_bit = u64::from(self.session_abliterates(session));
             let key = GraphKey::new(
                 ((session.get().get() & 0xFFFF_FFFF_FFFF) << 16)
                     | (kind << 12)
+                    | (ablat_bit << 9)
                     | (has_sup << 8)
                     | u64::from(rows),
             );
@@ -1269,12 +1360,17 @@ impl NemoChonkModel {
         } else {
             None
         };
+        let ablat_ref = sess
+            .abliteration
+            .then_some(self.runtime_abliteration.as_ref())
+            .flatten();
         let pass = PassWindow {
             rows,
             pos0,
             kv_cap,
             caps: self.caps,
             use_pos_dev: true,
+            ablat: ablat_ref,
         };
         for (spec, blk) in self.config.blocks.iter().zip(&self.weights.blocks) {
             run_block(
@@ -1501,12 +1597,17 @@ impl NemoChonkModel {
         } else {
             None
         };
+        let ablat_ref = sess
+            .abliteration
+            .then_some(self.runtime_abliteration.as_ref())
+            .flatten();
         let pass = PassWindow {
             rows,
             pos0,
             kv_cap,
             caps: self.caps,
             use_pos_dev: false,
+            ablat: ablat_ref,
         };
         for (spec, blk) in self.config.blocks.iter().zip(&self.weights.blocks) {
             run_block(
@@ -2095,6 +2196,40 @@ impl NemoChonkModel {
         }
 
         // 6. Execute all 40 folded hybrid blocks across all `total_rows`.
+        let (batch_ablat, batch_ablat_masked) = if let Some(rt) = self.runtime_abliteration.as_ref()
+        {
+            let mut any_on = false;
+            let mut all_on = true;
+            for &sid in &sessions {
+                let on = self.sessions.get(&sid).is_some_and(|s| s.abliteration);
+                any_on |= on;
+                all_on &= on;
+            }
+            if !any_on {
+                (None, false)
+            } else if all_on {
+                (Some(rt), false)
+            } else {
+                self.scratch.ensure_ablat_mask(&self.backend, total_rows)?;
+                let mask_host: Vec<u8> = row_meta_host
+                    .iter()
+                    .map(|rm| {
+                        let sid = sessions[rm.sess_idx as usize];
+                        u8::from(self.sessions.get(&sid).is_some_and(|s| s.abliteration))
+                    })
+                    .collect();
+                let mask_buf = self
+                    .scratch
+                    .ablat_row_mask
+                    .as_ref()
+                    .expect("allocated by ensure_ablat_mask");
+                self.backend
+                    .copy_h2d(mask_buf.slice(0, mask_host.len() as u64)?, &mask_host)?;
+                (Some(rt), true)
+            }
+        } else {
+            (None, false)
+        };
         let ctx = BatchedPassCtx {
             n_sessions,
             total_rows,
@@ -2104,6 +2239,8 @@ impl NemoChonkModel {
             caps: self.caps,
             sessions: &sessions,
             row_meta_host: &row_meta_host,
+            ablat: batch_ablat,
+            ablat_masked: batch_ablat_masked,
         };
         let snaps_ref = if save_snaps {
             self.gdp_snaps.as_ref()
@@ -2503,7 +2640,7 @@ fn run_block(
     sess: &SessionState,
     scratch: &Scratch,
     gdp_snaps: Option<&GdpVerifySnapshots>,
-    pass: PassWindow,
+    pass: PassWindow<'_>,
 ) -> CoreResult<()> {
     let rows = pass.rows;
     let caps = pass.caps;
@@ -2561,9 +2698,13 @@ fn run_block(
         scratch.normed.view(),
     )?;
 
-    // Mixer execution (fuses `wo` + in-place `wide_write` on decode when `fused_mega` is available).
+    // Mixer execution (fuses `wo` + in-place `wide_write` on decode when `fused_mega` is available
+    // and no runtime abliteration edit applies to this block).
+    let blk_ablat = pass
+        .ablat
+        .and_then(|rt| rt.block(spec.block_index).map(|w| (w, rt.meta.rank as u32)));
     let v8_lim = v8_row_limit(caps);
-    let fused_mixer_ww = if rows <= v8_lim && caps.fused_mega {
+    let fused_mixer_ww = if rows <= v8_lim && caps.fused_mega && blk_ablat.is_none() {
         Some(&blk.attn_conn)
     } else {
         None
@@ -2604,6 +2745,25 @@ fn run_block(
 
     // Write mixer output into wide residual streams if not already fused into `wo`.
     if fused_mixer_ww.is_none() {
+        if let Some((ab_w, ab_rank)) = blk_ablat {
+            ops::abliterate_project_f32(
+                backend,
+                AbliterateProjectArgs {
+                    rows,
+                    dim: d,
+                    rank: ab_rank,
+                    has_extra: 0,
+                    has_mask: 0,
+                },
+                &AbliterateProjectViews {
+                    y: scratch.mixer_out.view(),
+                    extra: None,
+                    basis: ab_w.basis.view(),
+                    strength: ab_w.strength.view(),
+                    row_mask: None,
+                },
+            )?;
+        }
         ops::wide_write_f32(
             backend,
             rows,
@@ -2641,7 +2801,7 @@ fn run_block(
                 norm.view(),
                 scratch.normed.view(),
             )?;
-            if rows <= v8_lim && caps.fused_mega {
+            if rows <= v8_lim && caps.fused_mega && blk_ablat.is_none() {
                 ops::linear_bf16_v8_relu2(
                     backend,
                     LinearRelu2Args {
@@ -2707,6 +2867,25 @@ fn run_block(
                     dense_w.w2.view(),
                     scratch.ffn_out.view(),
                 )?;
+                if let Some((ab_w, ab_rank)) = blk_ablat {
+                    ops::abliterate_project_f32(
+                        backend,
+                        AbliterateProjectArgs {
+                            rows,
+                            dim: d,
+                            rank: ab_rank,
+                            has_extra: 0,
+                            has_mask: 0,
+                        },
+                        &AbliterateProjectViews {
+                            y: scratch.ffn_out.view(),
+                            extra: None,
+                            basis: ab_w.basis.view(),
+                            strength: ab_w.strength.view(),
+                            row_mask: None,
+                        },
+                    )?;
+                }
                 ops::wide_write_f32(
                     backend,
                     rows,
@@ -2773,7 +2952,7 @@ fn run_block(
                     scratch.ffn_out.view(),
                 )?;
                 backend.join()?;
-                // L2-hot RMSNorm(moe_latent_out) -> fused 8-warp up_proj + wide_write(+shared_out).
+                // L2-hot RMSNorm(moe_latent_out) -> up_proj + wide_write(+shared_out).
                 ops::rmsnorm_bf16(
                     backend,
                     NormArgs { rows, dim: ld, eps },
@@ -2781,27 +2960,96 @@ fn run_block(
                     moe_w.routed_expert_norm.view(),
                     scratch.moe_latent_normed.view(),
                 )?;
-                ops::linear_bf16_v8_wide_write(
-                    backend,
-                    LinearWideWriteArgs {
+                if let Some((ab_w, ab_rank)) = blk_ablat {
+                    fast_linear(
+                        backend,
+                        caps,
+                        LinearArgs {
+                            rows,
+                            in_dim: ld,
+                            out_dim: d,
+                        },
+                        scratch.moe_latent_normed.view(),
+                        scratch.x_bf16.view(),
+                        moe_w.up_proj.view(),
+                        scratch.moe_routed_out.view(),
+                    )?;
+                    ops::abliterate_project_f32(
+                        backend,
+                        AbliterateProjectArgs {
+                            rows,
+                            dim: d,
+                            rank: ab_rank,
+                            has_extra: 1,
+                            has_mask: 0,
+                        },
+                        &AbliterateProjectViews {
+                            y: scratch.moe_routed_out.view(),
+                            extra: Some(scratch.ffn_out.view()),
+                            basis: ab_w.basis.view(),
+                            strength: ab_w.strength.view(),
+                            row_mask: None,
+                        },
+                    )?;
+                    ops::wide_write_f32(
+                        backend,
                         rows,
-                        in_dim: ld,
-                        out_dim: d,
+                        d,
                         num_streams,
-                        has_extra: 1,
                         max_forget,
-                    },
-                    &LinearWideWriteViews {
-                        x: scratch.moe_latent_normed.view(),
-                        w: moe_w.up_proj.view(),
-                        streams: scratch.streams.view(),
-                        extra_update: Some(scratch.ffn_out.view()),
-                        write_logit: conn.write_logit.view(),
-                        retention_logit: conn.retention_logit.view(),
-                    },
-                )?;
+                        &WideWriteViews {
+                            streams: scratch.streams.view(),
+                            update: scratch.moe_routed_out.view(),
+                            extra_update: None,
+                            write_logit: conn.write_logit.view(),
+                            retention_logit: conn.retention_logit.view(),
+                        },
+                    )?;
+                } else {
+                    ops::linear_bf16_v8_wide_write(
+                        backend,
+                        LinearWideWriteArgs {
+                            rows,
+                            in_dim: ld,
+                            out_dim: d,
+                            num_streams,
+                            has_extra: 1,
+                            max_forget,
+                        },
+                        &LinearWideWriteViews {
+                            x: scratch.moe_latent_normed.view(),
+                            w: moe_w.up_proj.view(),
+                            streams: scratch.streams.view(),
+                            extra_update: Some(scratch.ffn_out.view()),
+                            write_logit: conn.write_logit.view(),
+                            retention_logit: conn.retention_logit.view(),
+                        },
+                    )?;
+                }
             } else {
                 run_shortcut_moe(backend, cfg, moe_w, scratch, rows, caps)?;
+                let extra = if let Some((ab_w, ab_rank)) = blk_ablat {
+                    ops::abliterate_project_f32(
+                        backend,
+                        AbliterateProjectArgs {
+                            rows,
+                            dim: d,
+                            rank: ab_rank,
+                            has_extra: 1,
+                            has_mask: 0,
+                        },
+                        &AbliterateProjectViews {
+                            y: scratch.moe_routed_out.view(),
+                            extra: Some(scratch.ffn_out.view()),
+                            basis: ab_w.basis.view(),
+                            strength: ab_w.strength.view(),
+                            row_mask: None,
+                        },
+                    )?;
+                    None
+                } else {
+                    Some(scratch.ffn_out.view())
+                };
                 ops::wide_write_f32(
                     backend,
                     rows,
@@ -2811,7 +3059,7 @@ fn run_block(
                     &WideWriteViews {
                         streams: scratch.streams.view(),
                         update: scratch.moe_routed_out.view(),
-                        extra_update: Some(scratch.ffn_out.view()),
+                        extra_update: extra,
                         write_logit: conn.write_logit.view(),
                         retention_logit: conn.retention_logit.view(),
                     },
@@ -2834,7 +3082,7 @@ fn run_gdp(
     st: &GdpSessionState,
     snap_target: Option<&GdpBlockSnaps>,
     scratch: &Scratch,
-    pass: PassWindow,
+    pass: PassWindow<'_>,
     fused_ww: Option<&WideConnWeights>,
 ) -> CoreResult<()> {
     let rows = pass.rows;
@@ -3450,7 +3698,7 @@ fn run_sparse_mqa(
     w: &SparseMqaWeights,
     st: &MqaSessionState,
     scratch: &Scratch,
-    pass: PassWindow,
+    pass: PassWindow<'_>,
     fused_ww: Option<&WideConnWeights>,
 ) -> CoreResult<()> {
     let PassWindow {
@@ -3459,6 +3707,7 @@ fn run_sparse_mqa(
         kv_cap,
         caps,
         use_pos_dev,
+        ablat: _,
     } = pass;
     let dsa = cfg.dsa.as_ref().ok_or_else(|| CoreError::ConfigMissing {
         key: "dsa".to_owned(),
@@ -4641,8 +4890,17 @@ fn run_block_batched(
         scratch.normed.view(),
     )?;
 
+    let blk_ablat = ctx
+        .ablat
+        .and_then(|rt| rt.block(spec.block_index).map(|w| (w, rt.meta.rank as u32)));
+    let ablat_mask = ctx
+        .ablat_masked
+        .then(|| scratch.ablat_row_mask.as_ref().map(DeviceBuffer::view))
+        .flatten();
+    let has_mask = u32::from(ablat_mask.is_some());
+
     let v8_lim = v8_row_limit(caps);
-    let fused_mixer_ww = if rows <= v8_lim && caps.fused_mega {
+    let fused_mixer_ww = if rows <= v8_lim && caps.fused_mega && blk_ablat.is_none() {
         Some(&blk.attn_conn)
     } else {
         None
@@ -4683,6 +4941,25 @@ fn run_block_batched(
     }
 
     if fused_mixer_ww.is_none() {
+        if let Some((ab_w, ab_rank)) = blk_ablat {
+            ops::abliterate_project_f32(
+                backend,
+                AbliterateProjectArgs {
+                    rows,
+                    dim: d,
+                    rank: ab_rank,
+                    has_extra: 0,
+                    has_mask,
+                },
+                &AbliterateProjectViews {
+                    y: scratch.mixer_out.view(),
+                    extra: None,
+                    basis: ab_w.basis.view(),
+                    strength: ab_w.strength.view(),
+                    row_mask: ablat_mask,
+                },
+            )?;
+        }
         ops::wide_write_f32(
             backend,
             rows,
@@ -4719,7 +4996,7 @@ fn run_block_batched(
                 norm.view(),
                 scratch.normed.view(),
             )?;
-            if rows <= v8_lim && caps.fused_mega {
+            if rows <= v8_lim && caps.fused_mega && blk_ablat.is_none() {
                 ops::linear_bf16_v8_relu2(
                     backend,
                     LinearRelu2Args {
@@ -4785,6 +5062,25 @@ fn run_block_batched(
                     dense_w.w2.view(),
                     scratch.ffn_out.view(),
                 )?;
+                if let Some((ab_w, ab_rank)) = blk_ablat {
+                    ops::abliterate_project_f32(
+                        backend,
+                        AbliterateProjectArgs {
+                            rows,
+                            dim: d,
+                            rank: ab_rank,
+                            has_extra: 0,
+                            has_mask,
+                        },
+                        &AbliterateProjectViews {
+                            y: scratch.ffn_out.view(),
+                            extra: None,
+                            basis: ab_w.basis.view(),
+                            strength: ab_w.strength.view(),
+                            row_mask: ablat_mask,
+                        },
+                    )?;
+                }
                 ops::wide_write_f32(
                     backend,
                     rows,
@@ -4879,7 +5175,7 @@ fn run_block_batched(
                     moe_w.routed_expert_norm.view(),
                     scratch.moe_latent_normed.view(),
                 )?;
-                if rows <= v8_lim && caps.fused_mega {
+                if rows <= v8_lim && caps.fused_mega && blk_ablat.is_none() {
                     ops::linear_bf16_v8_wide_write(
                         backend,
                         LinearWideWriteArgs {
@@ -4913,6 +5209,28 @@ fn run_block_batched(
                         moe_w.up_proj.view(),
                         scratch.moe_routed_out.view(),
                     )?;
+                    let extra = if let Some((ab_w, ab_rank)) = blk_ablat {
+                        ops::abliterate_project_f32(
+                            backend,
+                            AbliterateProjectArgs {
+                                rows,
+                                dim: d,
+                                rank: ab_rank,
+                                has_extra: 1,
+                                has_mask,
+                            },
+                            &AbliterateProjectViews {
+                                y: scratch.moe_routed_out.view(),
+                                extra: Some(scratch.ffn_out.view()),
+                                basis: ab_w.basis.view(),
+                                strength: ab_w.strength.view(),
+                                row_mask: ablat_mask,
+                            },
+                        )?;
+                        None
+                    } else {
+                        Some(scratch.ffn_out.view())
+                    };
                     ops::wide_write_f32(
                         backend,
                         rows,
@@ -4922,7 +5240,7 @@ fn run_block_batched(
                         &WideWriteViews {
                             streams: scratch.streams.view(),
                             update: scratch.moe_routed_out.view(),
-                            extra_update: Some(scratch.ffn_out.view()),
+                            extra_update: extra,
                             write_logit: conn.write_logit.view(),
                             retention_logit: conn.retention_logit.view(),
                         },
@@ -4930,6 +5248,28 @@ fn run_block_batched(
                 }
             } else {
                 run_shortcut_moe(backend, cfg, moe_w, scratch, rows, caps)?;
+                let extra = if let Some((ab_w, ab_rank)) = blk_ablat {
+                    ops::abliterate_project_f32(
+                        backend,
+                        AbliterateProjectArgs {
+                            rows,
+                            dim: d,
+                            rank: ab_rank,
+                            has_extra: 1,
+                            has_mask,
+                        },
+                        &AbliterateProjectViews {
+                            y: scratch.moe_routed_out.view(),
+                            extra: Some(scratch.ffn_out.view()),
+                            basis: ab_w.basis.view(),
+                            strength: ab_w.strength.view(),
+                            row_mask: ablat_mask,
+                        },
+                    )?;
+                    None
+                } else {
+                    Some(scratch.ffn_out.view())
+                };
                 ops::wide_write_f32(
                     backend,
                     rows,
@@ -4939,7 +5279,7 @@ fn run_block_batched(
                     &WideWriteViews {
                         streams: scratch.streams.view(),
                         update: scratch.moe_routed_out.view(),
-                        extra_update: Some(scratch.ffn_out.view()),
+                        extra_update: extra,
                         write_logit: conn.write_logit.view(),
                         retention_logit: conn.retention_logit.view(),
                     },
@@ -6159,17 +6499,38 @@ impl Model for NemoChonkModel {
         if let Some(mtp) = &mut self.mtp {
             mtp.open_session(id, max_kv_cap)?;
         }
+        let default_ablat = self
+            .runtime_abliteration
+            .as_ref()
+            .is_some_and(|rt| rt.always);
         self.sessions.insert(
             id,
             SessionState {
                 pos: 0,
                 kv_cap,
                 max_kv_cap,
+                abliteration: default_ablat,
                 gdp,
                 mqa,
             },
         );
         Ok(id)
+    }
+
+    fn set_session_abliteration(&mut self, session: SessionId, enabled: bool) -> CoreResult<()> {
+        let Some(rt) = self.runtime_abliteration.as_ref() else {
+            return Ok(());
+        };
+        let effective = enabled || rt.always;
+        let sess = self
+            .sessions
+            .get_mut(&session)
+            .ok_or(CoreError::UnknownSession(session))?;
+        if sess.abliteration != effective {
+            sess.abliteration = effective;
+            self.invalidate_graphs();
+        }
+        Ok(())
     }
 
     fn close_session(&mut self, session: SessionId) -> CoreResult<()> {

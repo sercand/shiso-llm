@@ -9,6 +9,7 @@
 //! and handlers of each surface live beside them, one module per family:
 //! [`crate::openai`] and [`crate::anthropic`].
 
+pub mod abliteration;
 pub mod misc_handlers;
 pub use shiso_runtime::api::{blocking, inference_types, pipeline};
 pub mod service_tier;

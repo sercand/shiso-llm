@@ -183,6 +183,9 @@ pub struct GenerateRequest {
     /// How many top candidate log-probabilities to collect per prompt position.
     /// `None` disables prompt log-probabilities.
     pub prompt_logprobs: Option<u32>,
+    /// Whether the caller asked to activate the loaded runtime abliteration
+    /// edit for this request.
+    pub abliteration: bool,
 }
 
 impl GenerateRequest {
@@ -207,6 +210,7 @@ impl GenerateRequest {
             tool_scaffold: Arc::default(),
             service_class: ServiceClass::Standard,
             prompt_logprobs: None,
+            abliteration: false,
         }
     }
 
@@ -263,6 +267,13 @@ impl GenerateRequest {
     #[must_use]
     pub const fn with_prompt_logprobs(mut self, top_k: Option<u32>) -> Self {
         self.prompt_logprobs = top_k;
+        self
+    }
+
+    /// The same generation, with runtime directional abliteration toggled.
+    #[must_use]
+    pub const fn with_abliteration(mut self, enabled: bool) -> Self {
+        self.abliteration = enabled;
         self
     }
 

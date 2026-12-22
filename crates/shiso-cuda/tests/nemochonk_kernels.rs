@@ -5523,3 +5523,1094 @@ fn batched_prefill_model_matches_solo_prefill() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Real-checkpoint CUDA smoke test covering 1M-context loading, embedded MTP
+/// depth-3 greedy parity against `spec_k = 0`, optional provenance sidecar
+/// validation, and native vision-tower + `MediaModel::prefill_media` execution.
+///
+/// Run with:
+/// `SHISO_CUDA_COMPILE=1 SHISO_CUDA_IMPL=nvidia SHISO_CUDA_ARCH=compute_121a SHISO_TEST_MODEL_NEMOCHONK=<dir> cargo test --release --locked -p shiso-cuda --test nemochonk_kernels real_checkpoint_cuda_text_mtp_and_vision_smoke -- --ignored --nocapture`
+#[test]
+#[ignore = "requires a CUDA device and SHISO_TEST_MODEL_NEMOCHONK"]
+#[expect(
+    clippy::print_stderr,
+    reason = "real-checkpoint GPU test reports skip reason and diagnostic metrics on stderr"
+)]
+fn real_checkpoint_cuda_text_mtp_and_vision_smoke() {
+    use std::path::PathBuf;
+
+    use shiso_core::{
+        DecodeStep, MediaModel, Model, PadTokens, Speculating, TokenId, VisionPrefill,
+    };
+    use shiso_models::nemochonk::{NemoChonkConfig, NemoChonkModel, NemoChonkVisionTower};
+    use shiso_vision::{VisionTower, pack_rgb};
+
+    let Ok(dir_str) = std::env::var("SHISO_TEST_MODEL_NEMOCHONK") else {
+        eprintln!(
+            "skipping real_checkpoint_cuda_text_mtp_and_vision_smoke: SHISO_TEST_MODEL_NEMOCHONK unset"
+        );
+        return;
+    };
+    let dir = PathBuf::from(&dir_str);
+    if !dir.join("params.json").is_file() {
+        eprintln!(
+            "skipping real_checkpoint_cuda_text_mtp_and_vision_smoke: params.json missing in {dir_str}"
+        );
+        return;
+    }
+    let Some(gpu) = open_gpu() else { return };
+    let backend = Arc::clone(gpu.device());
+
+    let cfg = NemoChonkConfig::from_dir(&dir).expect("parse real params.json");
+    let has_vision = cfg.vision.is_some();
+
+    let mut model = NemoChonkModel::load_with_options(Arc::clone(&backend), &dir, 1_048_576, 3)
+        .expect("load real NemoChonk checkpoint with 1M ctx and spec_k=3");
+    assert_eq!(model.info().context_capacity, 1_048_576);
+    assert!(model.spec_mut().is_some());
+
+    let read_pick = |backend: &Arc<dyn Backend>, logits: shiso_core::Logits<'_>| -> TokenId {
+        let mut pb = [0u8; 4];
+        backend
+            .copy_d2h(logits.picks().expect("picks"), &mut pb)
+            .expect("d2h pick");
+        let id = i32::from_le_bytes(pb);
+        assert!(id >= 0 && (id as u32) < cfg.vocab_size, "invalid pick {id}");
+        TokenId::new(id as u32)
+    };
+
+    // Tekken v15 minimal prompt: <s> [INST] "Hi" [/INST]
+    let prompt: Vec<TokenId> = [1u32, 3, 21164, 4].into_iter().map(TokenId::new).collect();
+
+    // 1. Greedy decode via embedded MTP depth-3 `speculate`.
+    let s_spec = model.open_session().expect("open s_spec");
+    let first_spec = {
+        let logits = model
+            .prefill_last(s_spec, &prompt)
+            .expect("prefill_last s_spec");
+        read_pick(&backend, logits)
+    };
+    let mut spec_tokens = vec![first_spec];
+    let mut cur = first_spec;
+    while spec_tokens.len() < 12 {
+        let out = model.speculate(s_spec, cur).expect("speculate");
+        assert_eq!(out.drafted, 3);
+        assert!(!out.produced.is_empty());
+        for &tok in &out.produced {
+            assert!(tok.get() < cfg.vocab_size);
+            spec_tokens.push(tok);
+            cur = tok;
+            if spec_tokens.len() >= 12 {
+                break;
+            }
+        }
+    }
+    model.close_session(s_spec).expect("close s_spec");
+
+    // 2. Greedy decode step-by-step via `decode_batch` on the same loaded model.
+    let s_base = model.open_session().expect("open s_base");
+    let first_base = {
+        let logits = model
+            .prefill_last(s_base, &prompt)
+            .expect("prefill_last s_base");
+        read_pick(&backend, logits)
+    };
+    let mut base_tokens = vec![first_base];
+    let mut tok = first_base;
+    while base_tokens.len() < 12 {
+        let logits = model
+            .decode_batch(&[DecodeStep {
+                session: s_base,
+                token: tok,
+            }])
+            .expect("decode_batch");
+        tok = read_pick(&backend, logits);
+        base_tokens.push(tok);
+    }
+    model.close_session(s_base).expect("close s_base");
+    assert_eq!(
+        spec_tokens, base_tokens,
+        "MTP spec_k=3 greedy sequence must match non-speculative decode_batch bit-for-bit"
+    );
+    eprintln!("real checkpoint greedy tokens (12, spec_k=3 == base): {spec_tokens:?}");
+
+    // 3. Native vision tower + multimodal prefill if checkpoint declares vision_encoder.
+    if has_vision {
+        let tower = NemoChonkVisionTower::load_from_dir(&backend, &dir).expect("load vision tower");
+        let w = 224u32;
+        let h = 224u32;
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 3) as usize;
+                if (64..160).contains(&x) && (64..160).contains(&y) {
+                    rgb[idx] = 240;
+                    rgb[idx + 1] = 20;
+                    rgb[idx + 2] = 20;
+                } else {
+                    rgb[idx] = 20;
+                    rgb[idx + 1] = 60;
+                    rgb[idx + 2] = 230;
+                }
+            }
+        }
+        let item = pack_rgb(&rgb, w, h, tower.preprocess()).expect("pack_rgb 224x224");
+        let encoded = tower.encode(&backend, &[item]).expect("vision encode");
+        assert_eq!(encoded.pad_total(), 64);
+        let dim = tower.out_hidden();
+        let mut sample_bytes = vec![0u8; (dim * 4) as usize];
+        backend
+            .copy_d2h(
+                encoded
+                    .rows
+                    .view()
+                    .slice(0, u64::from(dim) * 4)
+                    .expect("row0"),
+                &mut sample_bytes,
+            )
+            .expect("d2h vision row 0");
+        for chunk in sample_bytes.chunks_exact(4) {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            assert!(v.is_finite(), "non-finite vision embedding value {v}");
+        }
+
+        // 224x224 -> 16x16 patches -> 8x8 merged grid: 8 rows of (8 [IMG] + 1 [IMG_BREAK]) - last break + [IMG_END]
+        let mut mm_toks: Vec<TokenId> = vec![TokenId::new(1), TokenId::new(3)];
+        for r in 0..8 {
+            for _ in 0..8 {
+                mm_toks.push(TokenId::new(10));
+            }
+            if r < 7 {
+                mm_toks.push(TokenId::new(12));
+            }
+        }
+        mm_toks.push(TokenId::new(13));
+        mm_toks.push(TokenId::new(4));
+
+        let s_mm = model.open_session().expect("open s_mm");
+        let pads = PadTokens::new(Some(TokenId::new(10)), None);
+        let prefill = VisionPrefill::new(encoded.rows.view(), &encoded.grids, pads, dim)
+            .expect("VisionPrefill");
+        let mm_first = {
+            let logits = model
+                .prefill_media(s_mm, &mm_toks, &prefill)
+                .expect("prefill_media");
+            read_pick(&backend, logits)
+        };
+        let mm_spec = model
+            .speculate(s_mm, mm_first)
+            .expect("speculate after prefill_media");
+        assert_eq!(mm_spec.drafted, 3);
+        assert!(!mm_spec.produced.is_empty());
+        model.close_session(s_mm).expect("close s_mm");
+        eprintln!(
+            "real checkpoint vision+MTP smoke ok: mm_first={mm_first:?}, mm_spec={:?}",
+            mm_spec.produced
+        );
+    }
+
+    model.teardown().expect("teardown");
+}
+
+/// GPU oracle test for `kernel_nemochonk_abliterate_project_f32`: verifies
+/// unmasked projection, fused `y + extra` projection, and per-row masked
+/// mixed-batch projection against an exact plain-Rust `f64` reference.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn abliterate_project_f32_matches_f64_oracle() {
+    use shiso_core::{MemTag, alloc_tagged};
+    use shiso_models::nemochonk::ops::{
+        AbliterateProjectArgs, AbliterateProjectViews, abliterate_project_f32,
+    };
+
+    let Some(gpu) = open_gpu() else { return };
+    let backend = Arc::clone(gpu.device());
+
+    let f32s_to_bytes =
+        |vals: &[f32]| -> Vec<u8> { vals.iter().copied().flat_map(f32::to_le_bytes).collect() };
+
+    let rows = 5usize;
+    let dim = 3072usize;
+    let rank = 3usize;
+
+    // Construct an exact orthonormal [dim, rank] basis via Gram-Schmidt in f64.
+    let mut cols = vec![vec![0.0_f64; dim]; rank];
+    for k in 0..rank {
+        for (d, slot) in cols[k].iter_mut().enumerate() {
+            *slot = (((d * (k + 3) + k * 17) as f64) * 0.013).sin();
+        }
+        for prev in 0..k {
+            let dot: f64 = (0..dim).map(|d| cols[k][d] * cols[prev][d]).sum();
+            for d in 0..dim {
+                cols[k][d] -= dot * cols[prev][d];
+            }
+        }
+        let norm: f64 = cols[k].iter().map(|v| v * v).sum::<f64>().sqrt();
+        for v in &mut cols[k] {
+            *v /= norm;
+        }
+    }
+    let mut basis_f32 = vec![0.0_f32; dim * rank];
+    for d in 0..dim {
+        for k in 0..rank {
+            basis_f32[d * rank + k] = cols[k][d] as f32;
+        }
+    }
+    let strength_f32 = [1.15_f32, 0.85_f32, 1.30_f32];
+    let y_init: Vec<f32> = (0..rows * dim)
+        .map(|i| ((i as f32) * 0.017).sin() * 1.3)
+        .collect();
+    let extra_init: Vec<f32> = (0..rows * dim)
+        .map(|i| ((i as f32) * 0.023 + 0.5).cos() * 0.9)
+        .collect();
+    let mask_u8: Vec<u8> = vec![1, 0, 1, 0, 1];
+
+    let b_dev = alloc_tagged(&backend, MemTag::WeightsOther, (basis_f32.len() * 4) as u64)
+        .expect("alloc basis");
+    backend
+        .copy_h2d(b_dev.view(), &f32s_to_bytes(&basis_f32))
+        .expect("h2d basis");
+    let s_dev = alloc_tagged(&backend, MemTag::WeightsOther, 16).expect("alloc s");
+    backend
+        .copy_h2d(
+            s_dev.slice(0, 12).expect("s"),
+            &f32s_to_bytes(&strength_f32),
+        )
+        .expect("h2d s");
+    let y_dev =
+        alloc_tagged(&backend, MemTag::Activations, (y_init.len() * 4) as u64).expect("alloc y");
+    let e_dev = alloc_tagged(&backend, MemTag::Activations, (extra_init.len() * 4) as u64)
+        .expect("alloc extra");
+    backend
+        .copy_h2d(e_dev.view(), &f32s_to_bytes(&extra_init))
+        .expect("h2d extra");
+    let m_dev = alloc_tagged(&backend, MemTag::Activations, 8).expect("alloc mask");
+    backend
+        .copy_h2d(m_dev.slice(0, rows as u64).expect("mask"), &mask_u8)
+        .expect("h2d mask");
+
+    let y_init_bytes = f32s_to_bytes(&y_init);
+    for (has_extra, has_mask) in [(false, false), (true, false), (true, true)] {
+        backend
+            .copy_h2d(y_dev.view(), &y_init_bytes)
+            .expect("reset y");
+        abliterate_project_f32(
+            backend.as_ref(),
+            AbliterateProjectArgs {
+                rows: rows as u32,
+                dim: dim as u32,
+                rank: rank as u32,
+                has_extra: u32::from(has_extra),
+                has_mask: u32::from(has_mask),
+            },
+            &AbliterateProjectViews {
+                y: y_dev.view(),
+                extra: has_extra.then(|| e_dev.view()),
+                basis: b_dev.view(),
+                strength: s_dev.view(),
+                row_mask: has_mask.then(|| m_dev.view()),
+            },
+        )
+        .expect("launch abliterate_project_f32");
+
+        let mut got_bytes = vec![0u8; y_init.len() * 4];
+        backend
+            .copy_d2h(y_dev.view(), &mut got_bytes)
+            .expect("d2h y");
+        let got: Vec<f32> = got_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+
+        let mut max_abs = 0.0_f64;
+        for r in 0..rows {
+            let apply = !has_mask || mask_u8[r] != 0;
+            let mut row_vals = vec![0.0_f64; dim];
+            for d in 0..dim {
+                let mut v = f64::from(y_init[r * dim + d]);
+                if has_extra {
+                    v += f64::from(extra_init[r * dim + d]);
+                }
+                row_vals[d] = v;
+            }
+            if apply {
+                let mut dots = vec![0.0_f64; rank];
+                for d in 0..dim {
+                    for k in 0..rank {
+                        dots[k] += row_vals[d] * f64::from(basis_f32[d * rank + k]);
+                    }
+                }
+                for d in 0..dim {
+                    for k in 0..rank {
+                        row_vals[d] -= f64::from(strength_f32[k])
+                            * dots[k]
+                            * f64::from(basis_f32[d * rank + k]);
+                    }
+                }
+            }
+            for d in 0..dim {
+                let diff = (f64::from(got[r * dim + d]) - row_vals[d]).abs();
+                max_abs = max_abs.max(diff);
+            }
+        }
+        assert!(
+            max_abs < 1e-5,
+            "abliterate_project_f32 (extra={has_extra}, mask={has_mask}) max_abs={max_abs}"
+        );
+    }
+}
+
+/// End-to-end synthetic CUDA parity test verifying:
+/// 1. Base model + `load_runtime_abliteration(..., always=false)` + `set_session_abliteration(s, true)`
+///    matches a checkpoint with `W' = W - B diag(s) B^T W` baked directly into the BF16 weights.
+/// 2. Mixed batches (`prefill_last_many` and `decode_batch`) with one normal session and one
+///    abliterated session match their respective solo references with zero cross-session bleed.
+/// 3. `always=true` applies abliteration to newly opened sessions without calling `set_session_abliteration`.
+/// 4. A model without a loaded edit ignores `set_session_abliteration(s, true)` without error.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn runtime_abliteration_matches_baked_weights_and_mixed_batch_synthetic() {
+    use half::bf16;
+    use shiso_core::{DecodeStep, Model, TokenId, model::PromptRun};
+    use shiso_models::nemochonk::NemoChonkModel;
+
+    let Some(gpu) = open_gpu() else { return };
+    let backend = Arc::clone(gpu.device());
+
+    let dim = 128usize;
+    let hidden_dim = 256usize;
+    let vocab = 128usize;
+    let n_streams = 3usize;
+    let n_qk = 2usize;
+    let qk_d = 64usize;
+    let v_d = 32usize;
+    let num_hh = 2usize;
+    let conv_k = 4usize;
+    let n_heads = 16usize;
+    let head_dim = 256usize;
+    let idx_h = 4usize;
+    let idx_d = 128usize;
+    let ne = 8usize;
+    let ld = 64usize;
+    let eh = 128usize;
+    let rank = 3usize;
+
+    let params_json = r#"{
+        "dim": 128, "n_layers": 5, "head_dim": 256, "hidden_dim": 256,
+        "n_heads": 16, "n_kv_heads": 1, "norm_eps": 1e-5, "vocab_size": 128,
+        "tied_embeddings": false, "max_position_embeddings": 256,
+        "nope": "nope", "ffn_type": "squared_relu",
+        "squared_relu_tanh_clamp_scale": 16.0, "unemb_logits_in_fp32": true,
+        "hybrid_layer_pattern": "M-M*E",
+        "gdp": {
+            "n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 64, "v_head_dim": 32,
+            "conv_kernel_size": 4, "output_gate": "mamba2",
+            "decay": { "activation": "softplus", "lower_bound": null },
+            "num_householder": 2
+        },
+        "dsa": {
+            "topk": 64, "n_heads": 4, "head_dim": 128, "rope_head_dim": 0,
+            "ssmax_scaling": false, "norm_eps": 1e-6,
+            "sharing": "off,off,off,full,off",
+            "fp8_indexer": true, "fp8_kv_cache": true
+        },
+        "moe": {
+            "num_experts": 8, "num_experts_per_tok": 2, "routed_scale": 3.16,
+            "expert_hidden_dim": 128, "num_shared_experts": 1, "expert_latent_dim": 64,
+            "expert_latent_rms_norm": true, "shortcut_moe_pos1": true,
+            "experts_fake_quant": "mxfp4", "renorm_strategy": "NORMALIZED_SIGMOID",
+            "use_load_balancing_bias": true, "router_bias_space": "score"
+        },
+        "residual": {
+            "residual_discount": null,
+            "wide_residual": { "num_residuals": 3, "wide_embedding": false, "retention": { "max_forget": 0.1 } }
+        }
+    }"#;
+
+    // Build orthonormal bases B.0, B.1, B.2 ([dim, rank]) and strengths s.0, s.1, s.2 ([rank])
+    // covering Dense block 0, GDP-only block 1, and SparseMQA+MoE block 2!
+    let make_basis = |seed: usize| -> Vec<f32> {
+        let mut cols = vec![vec![0.0_f64; dim]; rank];
+        for k in 0..rank {
+            for (d, slot) in cols[k].iter_mut().enumerate() {
+                *slot = (((d * (k + 2) + seed * 31 + k * 7) as f64) * 0.19).sin();
+            }
+            for prev in 0..k {
+                let dot: f64 = (0..dim).map(|d| cols[k][d] * cols[prev][d]).sum();
+                for d in 0..dim {
+                    cols[k][d] -= dot * cols[prev][d];
+                }
+            }
+            let norm = cols[k].iter().map(|v| v * v).sum::<f64>().sqrt();
+            for v in &mut cols[k] {
+                *v /= norm;
+            }
+        }
+        let mut out = vec![0.0_f32; dim * rank];
+        for d in 0..dim {
+            for k in 0..rank {
+                out[d * rank + k] = cols[k][d] as f32;
+            }
+        }
+        out
+    };
+    let bases = [make_basis(1), make_basis(2), make_basis(3)];
+    let strengths = [[1.15_f32; 3], [1.15_f32; 3], [1.15_f32; 3]];
+
+    let ablate_matrix = |w_bf16: &[u8], cols: usize, blk: usize| -> Vec<u8> {
+        let mut w = vec![0.0_f64; dim * cols];
+        for i in 0..dim * cols {
+            let bits = u16::from_le_bytes([w_bf16[2 * i], w_bf16[2 * i + 1]]);
+            w[i] = f64::from(bf16::from_bits(bits).to_f32());
+        }
+        let b = &bases[blk];
+        let s = &strengths[blk];
+        let mut proj = vec![0.0_f64; rank * cols];
+        for r in 0..dim {
+            for k in 0..rank {
+                let brk = f64::from(b[r * rank + k]);
+                for c in 0..cols {
+                    proj[k * cols + c] += brk * w[r * cols + c];
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(dim * cols * 2);
+        for r in 0..dim {
+            for c in 0..cols {
+                let mut v = w[r * cols + c];
+                for k in 0..rank {
+                    v -= f64::from(s[k]) * f64::from(b[r * rank + k]) * proj[k * cols + c];
+                }
+                out.extend_from_slice(&bf16::from_f32(v as f32).to_bits().to_le_bytes());
+            }
+        }
+        out
+    };
+
+    let build_checkpoint = |dir: &std::path::Path, baked: bool| {
+        std::fs::create_dir_all(dir).expect("mkdir");
+        std::fs::write(dir.join("params.json"), params_json).expect("write params");
+        let mut entries: Vec<(String, String, Vec<u64>, Vec<u8>)> = Vec::new();
+        let mut seed_counter = 1u64;
+        let mut gen_bf16 = |rows: usize, cols: usize, scale: f32| -> Vec<u8> {
+            let mut st = seed_counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            seed_counter += 1;
+            let mut out = Vec::with_capacity(rows * cols * 2);
+            for _ in 0..(rows * cols) {
+                st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let u = ((st >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+                out.extend_from_slice(&bf16::from_f32(u * scale).to_bits().to_le_bytes());
+            }
+            out
+        };
+        let gen_ones_bf16 = |n: usize| -> Vec<u8> {
+            let one = bf16::from_f32(1.0).to_bits().to_le_bytes();
+            let mut out = Vec::with_capacity(n * 2);
+            for _ in 0..n {
+                out.extend_from_slice(&one);
+            }
+            out
+        };
+        let gen_zeros_bf16 = |n: usize| vec![0u8; n * 2];
+
+        entries.push((
+            "tok_embeddings.weight".into(),
+            "BF16".into(),
+            vec![vocab as u64, dim as u64],
+            gen_bf16(vocab, dim, 0.4),
+        ));
+        entries.push((
+            "wide_residual_readout.read_logit".into(),
+            "BF16".into(),
+            vec![n_streams as u64],
+            gen_zeros_bf16(n_streams),
+        ));
+        entries.push((
+            "norm.weight".into(),
+            "BF16".into(),
+            vec![dim as u64],
+            gen_ones_bf16(dim),
+        ));
+        entries.push((
+            "output.weight".into(),
+            "BF16".into(),
+            vec![vocab as u64, dim as u64],
+            gen_bf16(vocab, dim, 0.25),
+        ));
+
+        let add_conn = |entries: &mut Vec<(String, String, Vec<u64>, Vec<u8>)>, p: &str| {
+            entries.push((
+                format!("{p}.reader.read_logit"),
+                "BF16".into(),
+                vec![n_streams as u64],
+                gen_zeros_bf16(n_streams),
+            ));
+            entries.push((
+                format!("{p}.writer.write_logit"),
+                "BF16".into(),
+                vec![n_streams as u64],
+                gen_zeros_bf16(n_streams),
+            ));
+            entries.push((
+                format!("{p}.writer.discount.retention_logit"),
+                "BF16".into(),
+                vec![n_streams as u64],
+                gen_zeros_bf16(n_streams),
+            ));
+        };
+
+        // Block 0 (sublayer 0: GDP, sublayer 1: Dense) and Block 1 (sublayer 2: GDP)
+        for &(sub, blk) in &[(0usize, 0usize), (2usize, 1usize)] {
+            let p = format!("layers.{sub}");
+            add_conn(&mut entries, &format!("{p}.attention_connection"));
+            entries.push((
+                format!("{p}.attention_norm.weight"),
+                "BF16".into(),
+                vec![dim as u64],
+                gen_ones_bf16(dim),
+            ));
+            let q_dim = n_qk * qk_d;
+            let k_dim = q_dim * num_hh;
+            let v_out = n_qk * v_d;
+            let v_dim = v_out * num_hh;
+            let nb = n_qk * num_hh;
+            entries.push((
+                format!("{p}.attention.wq.weight"),
+                "BF16".into(),
+                vec![q_dim as u64, dim as u64],
+                gen_bf16(q_dim, dim, 0.12),
+            ));
+            entries.push((
+                format!("{p}.attention.wk.weight"),
+                "BF16".into(),
+                vec![k_dim as u64, dim as u64],
+                gen_bf16(k_dim, dim, 0.12),
+            ));
+            entries.push((
+                format!("{p}.attention.wv.weight"),
+                "BF16".into(),
+                vec![v_dim as u64, dim as u64],
+                gen_bf16(v_dim, dim, 0.12),
+            ));
+            entries.push((
+                format!("{p}.attention.wo_gate.weight"),
+                "BF16".into(),
+                vec![v_out as u64, dim as u64],
+                gen_bf16(v_out, dim, 0.12),
+            ));
+            entries.push((
+                format!("{p}.attention.w_decay.weight"),
+                "BF16".into(),
+                vec![n_qk as u64, dim as u64],
+                gen_bf16(n_qk, dim, 0.1),
+            ));
+            entries.push((
+                format!("{p}.attention.w_beta.weight"),
+                "BF16".into(),
+                vec![nb as u64, dim as u64],
+                gen_bf16(nb, dim, 0.1),
+            ));
+            entries.push((
+                format!("{p}.attention.q_conv1d.weight"),
+                "BF16".into(),
+                vec![q_dim as u64, conv_k as u64],
+                gen_bf16(q_dim, conv_k, 0.2),
+            ));
+            entries.push((
+                format!("{p}.attention.k_conv1d.weight"),
+                "BF16".into(),
+                vec![k_dim as u64, conv_k as u64],
+                gen_bf16(k_dim, conv_k, 0.2),
+            ));
+            entries.push((
+                format!("{p}.attention.v_conv1d.weight"),
+                "BF16".into(),
+                vec![v_dim as u64, conv_k as u64],
+                gen_bf16(v_dim, conv_k, 0.2),
+            ));
+            entries.push((
+                format!("{p}.attention.decay.A_log"),
+                "BF16".into(),
+                vec![n_qk as u64],
+                gen_zeros_bf16(n_qk),
+            ));
+            entries.push((
+                format!("{p}.attention.decay.dt_bias"),
+                "BF16".into(),
+                vec![n_qk as u64],
+                gen_zeros_bf16(n_qk),
+            ));
+            entries.push((
+                format!("{p}.attention.o_norm.weight"),
+                "BF16".into(),
+                vec![v_out as u64],
+                gen_ones_bf16(v_out),
+            ));
+            let mut wo = gen_bf16(dim, v_out, 0.18);
+            if baked {
+                wo = ablate_matrix(&wo, v_out, blk);
+            }
+            entries.push((
+                format!("{p}.attention.wo.weight"),
+                "BF16".into(),
+                vec![dim as u64, v_out as u64],
+                wo,
+            ));
+        }
+
+        // Dense FFN sublayer 1 (belongs to block 0)
+        add_conn(&mut entries, "layers.1.ffn_connection");
+        entries.push((
+            "layers.1.ffn_norm.weight".into(),
+            "BF16".into(),
+            vec![dim as u64],
+            gen_ones_bf16(dim),
+        ));
+        entries.push((
+            "layers.1.ffn.ffn.w1.weight".into(),
+            "BF16".into(),
+            vec![hidden_dim as u64, dim as u64],
+            gen_bf16(hidden_dim, dim, 0.15),
+        ));
+        let mut dense_w2 = gen_bf16(dim, hidden_dim, 0.15);
+        if baked {
+            dense_w2 = ablate_matrix(&dense_w2, hidden_dim, 0);
+        }
+        entries.push((
+            "layers.1.ffn.ffn.w2.weight".into(),
+            "BF16".into(),
+            vec![dim as u64, hidden_dim as u64],
+            dense_w2,
+        ));
+
+        // Block 2 (sublayer 3: Sparse MQA + MoE)
+        let q_dim = n_heads * head_dim;
+        let kv_dim = head_dim;
+        add_conn(&mut entries, "layers.3.attention_connection");
+        entries.push((
+            "layers.3.attention_norm.weight".into(),
+            "BF16".into(),
+            vec![dim as u64],
+            gen_ones_bf16(dim),
+        ));
+        entries.push((
+            "layers.3.attention.wq.weight".into(),
+            "BF16".into(),
+            vec![q_dim as u64, dim as u64],
+            gen_bf16(q_dim, dim, 0.08),
+        ));
+        entries.push((
+            "layers.3.attention.wk.weight".into(),
+            "BF16".into(),
+            vec![kv_dim as u64, dim as u64],
+            gen_bf16(kv_dim, dim, 0.1),
+        ));
+        entries.push((
+            "layers.3.attention.wv.weight".into(),
+            "BF16".into(),
+            vec![kv_dim as u64, dim as u64],
+            gen_bf16(kv_dim, dim, 0.1),
+        ));
+        let mut mqa_wo = gen_bf16(dim, q_dim, 0.08);
+        if baked {
+            mqa_wo = ablate_matrix(&mqa_wo, q_dim, 2);
+        }
+        entries.push((
+            "layers.3.attention.wo.weight".into(),
+            "BF16".into(),
+            vec![dim as u64, q_dim as u64],
+            mqa_wo,
+        ));
+        entries.push((
+            "layers.3.attention.indexer.q_input_norm.weight".into(),
+            "BF16".into(),
+            vec![dim as u64],
+            gen_ones_bf16(dim),
+        ));
+        entries.push((
+            "layers.3.attention.indexer.q_input_norm.bias".into(),
+            "BF16".into(),
+            vec![dim as u64],
+            gen_zeros_bf16(dim),
+        ));
+        entries.push((
+            "layers.3.attention.indexer.wq_b.weight".into(),
+            "BF16".into(),
+            vec![(idx_h * idx_d) as u64, dim as u64],
+            gen_bf16(idx_h * idx_d, dim, 0.1),
+        ));
+        entries.push((
+            "layers.3.attention.indexer.wk.weight".into(),
+            "BF16".into(),
+            vec![idx_d as u64, dim as u64],
+            gen_bf16(idx_d, dim, 0.1),
+        ));
+        entries.push((
+            "layers.3.attention.indexer.k_norm.weight".into(),
+            "BF16".into(),
+            vec![idx_d as u64],
+            gen_ones_bf16(idx_d),
+        ));
+        entries.push((
+            "layers.3.attention.indexer.k_norm.bias".into(),
+            "BF16".into(),
+            vec![idx_d as u64],
+            gen_zeros_bf16(idx_d),
+        ));
+        entries.push((
+            "layers.3.attention.indexer.weights_proj.weight".into(),
+            "BF16".into(),
+            vec![idx_h as u64, dim as u64],
+            gen_bf16(idx_h, dim, 0.1),
+        ));
+
+        add_conn(&mut entries, "layers.3.ffn_connection");
+        entries.push((
+            "layers.3.ffn_norm.weight".into(),
+            "BF16".into(),
+            vec![dim as u64],
+            gen_ones_bf16(dim),
+        ));
+        entries.push((
+            "layers.3.shortcut_moe_reader.read_logit".into(),
+            "BF16".into(),
+            vec![n_streams as u64],
+            gen_zeros_bf16(n_streams),
+        ));
+        entries.push((
+            "layers.3.shortcut_moe_pre_norm.weight".into(),
+            "BF16".into(),
+            vec![dim as u64],
+            gen_ones_bf16(dim),
+        ));
+        entries.push((
+            "layers.3.gate.weight".into(),
+            "BF16".into(),
+            vec![ne as u64, dim as u64],
+            gen_bf16(ne, dim, 0.15),
+        ));
+        entries.push((
+            "layers.3.router_biases".into(),
+            "F32".into(),
+            vec![ne as u64],
+            vec![0u8; ne * 4],
+        ));
+        entries.push((
+            "layers.3.routed_expert_down_proj.weight".into(),
+            "BF16".into(),
+            vec![ld as u64, dim as u64],
+            gen_bf16(ld, dim, 0.15),
+        ));
+        entries.push((
+            "layers.3.routed_expert_norm.weight".into(),
+            "BF16".into(),
+            vec![ld as u64],
+            gen_ones_bf16(ld),
+        ));
+        let mut up_proj = gen_bf16(dim, ld, 0.18);
+        if baked {
+            up_proj = ablate_matrix(&up_proj, ld, 2);
+        }
+        entries.push((
+            "layers.3.routed_expert_up_proj.weight".into(),
+            "BF16".into(),
+            vec![dim as u64, ld as u64],
+            up_proj,
+        ));
+        entries.push((
+            "layers.3.shared_experts.w1.weight".into(),
+            "BF16".into(),
+            vec![eh as u64, dim as u64],
+            gen_bf16(eh, dim, 0.15),
+        ));
+        let mut shared_w2 = gen_bf16(dim, eh, 0.18);
+        if baked {
+            shared_w2 = ablate_matrix(&shared_w2, eh, 2);
+        }
+        entries.push((
+            "layers.3.shared_experts.w2.weight".into(),
+            "BF16".into(),
+            vec![dim as u64, eh as u64],
+            shared_w2,
+        ));
+
+        for e in 0..ne {
+            let w1_pack = vec![0x21u8; eh * (ld / 2)];
+            let w1_scale = vec![125u8; eh * (ld / 32)];
+            let w2_pack = vec![0x13u8; ld * (eh / 2)];
+            let w2_scale = vec![125u8; ld * (eh / 32)];
+            entries.push((
+                format!("layers.3.experts.{e}.w1.weight"),
+                "U8".into(),
+                vec![eh as u64, (ld / 2) as u64],
+                w1_pack,
+            ));
+            entries.push((
+                format!("layers.3.experts.{e}.w1.weight_scale"),
+                "U8".into(),
+                vec![eh as u64, (ld / 32) as u64],
+                w1_scale,
+            ));
+            entries.push((
+                format!("layers.3.experts.{e}.w2.weight"),
+                "U8".into(),
+                vec![ld as u64, (eh / 2) as u64],
+                w2_pack,
+            ));
+            entries.push((
+                format!("layers.3.experts.{e}.w2.weight_scale"),
+                "U8".into(),
+                vec![ld as u64, (eh / 32) as u64],
+                w2_scale,
+            ));
+        }
+
+        let mut hdr = serde_json::Map::new();
+        let mut payload = Vec::new();
+        for (name, dtype, shape, bytes) in entries {
+            let s0 = payload.len();
+            payload.extend_from_slice(&bytes);
+            let s1 = payload.len();
+            hdr.insert(
+                name,
+                serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [s0, s1]}),
+            );
+        }
+        let hb = serde_json::to_vec(&hdr).expect("hdr");
+        let mut out = Vec::with_capacity(8 + hb.len() + payload.len());
+        out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+        out.extend_from_slice(&hb);
+        out.extend_from_slice(&payload);
+        std::fs::write(dir.join("consolidated.safetensors"), out).expect("write st");
+    };
+
+    let root = std::env::temp_dir().join(format!(
+        "shiso_nemochonk_ablat_parity_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let base_dir = root.join("base");
+    let baked_dir = root.join("baked");
+    let edit_path = root.join("abliteration_edit.safetensors");
+    build_checkpoint(&base_dir, false);
+    build_checkpoint(&baked_dir, true);
+
+    // Write edit safetensors
+    {
+        let mut hdr = serde_json::Map::new();
+        let mut payload = Vec::new();
+        for blk in 0..3 {
+            let b_bytes: Vec<u8> = bases[blk].iter().flat_map(|f| f.to_le_bytes()).collect();
+            let s0 = payload.len();
+            payload.extend_from_slice(&b_bytes);
+            let s1 = payload.len();
+            hdr.insert(
+                format!("B.{blk}"),
+                serde_json::json!({"dtype": "F32", "shape": [dim, rank], "data_offsets": [s0, s1]}),
+            );
+            let s_bytes: Vec<u8> = strengths[blk]
+                .iter()
+                .flat_map(|f| f.to_le_bytes())
+                .collect();
+            let o0 = payload.len();
+            payload.extend_from_slice(&s_bytes);
+            let o1 = payload.len();
+            hdr.insert(
+                format!("s.{blk}"),
+                serde_json::json!({"dtype": "F32", "shape": [rank], "data_offsets": [o0, o1]}),
+            );
+        }
+        let hb = serde_json::to_vec(&hdr).expect("edit hdr");
+        let mut out = Vec::with_capacity(8 + hb.len() + payload.len());
+        out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+        out.extend_from_slice(&hb);
+        out.extend_from_slice(&payload);
+        std::fs::write(&edit_path, out).expect("write edit");
+    }
+
+    let read_row =
+        |backend: &Arc<dyn Backend>, logits: &shiso_core::Logits<'_>, row: u32| -> Vec<f32> {
+            let mut bytes = vec![0u8; vocab * 4];
+            backend
+                .copy_d2h(logits.row(row).expect("row"), &mut bytes)
+                .expect("d2h row");
+            bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+    let cosine = |a: &[f32], b: &[f32]| -> f64 {
+        let (mut dot, mut na, mut nb) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (&x, &y) in a.iter().zip(b) {
+            dot += f64::from(x) * f64::from(y);
+            na += f64::from(x) * f64::from(x);
+            nb += f64::from(y) * f64::from(y);
+        }
+        dot / (na.sqrt() * nb.sqrt())
+    };
+
+    let prompt: Vec<TokenId> = [3u32, 11, 27, 42, 5, 19]
+        .into_iter()
+        .map(TokenId::new)
+        .collect();
+    let next_tok = TokenId::new(7);
+
+    // 1. Baked model reference (prefill + 1 decode step).
+    let mut baked_model =
+        NemoChonkModel::load(Arc::clone(&backend), &baked_dir, 64).expect("load baked");
+    let sb = baked_model.open_session().expect("sb");
+    let baked_prefill = {
+        let l = baked_model
+            .prefill_last(sb, &prompt)
+            .expect("baked prefill");
+        read_row(&backend, &l, 0)
+    };
+    let baked_decode = {
+        let l = baked_model
+            .decode_batch(&[DecodeStep {
+                session: sb,
+                token: next_tok,
+            }])
+            .expect("baked decode");
+        read_row(&backend, &l, 0)
+    };
+    baked_model.teardown().expect("td baked");
+
+    // 2. Unedited base model without edit loaded: `set_session_abliteration(true)` must be a no-op!
+    let mut plain_model =
+        NemoChonkModel::load(Arc::clone(&backend), &base_dir, 64).expect("load base");
+    let sp0 = plain_model.open_session().expect("sp0");
+    let plain_prefill = {
+        let l = plain_model
+            .prefill_last(sp0, &prompt)
+            .expect("plain prefill");
+        read_row(&backend, &l, 0)
+    };
+    let plain_decode = {
+        let l = plain_model
+            .decode_batch(&[DecodeStep {
+                session: sp0,
+                token: next_tok,
+            }])
+            .expect("plain decode");
+        read_row(&backend, &l, 0)
+    };
+    let sp1 = plain_model.open_session().expect("sp1");
+    plain_model
+        .set_session_abliteration(sp1, true)
+        .expect("no edit loaded must not error");
+    let noop_prefill = {
+        let l = plain_model
+            .prefill_last(sp1, &prompt)
+            .expect("noop prefill");
+        read_row(&backend, &l, 0)
+    };
+    assert_eq!(
+        noop_prefill, plain_prefill,
+        "no edit loaded must leave logits identical"
+    );
+    // Confirm baked weights actually moved logits meaningfully away from plain base.
+    let cos_plain_vs_baked = cosine(&plain_decode, &baked_decode);
+    assert!(
+        cos_plain_vs_baked < 0.99,
+        "synthetic edit did not move logits enough (cos={cos_plain_vs_baked})"
+    );
+
+    // 3. Base model + runtime edit (`always = false`): test solo abliterated, solo normal,
+    //    AND mixed concurrent batch (session A normal, session B abliterated)!
+    plain_model
+        .load_runtime_abliteration(&edit_path, false)
+        .expect("load runtime abliteration");
+    let sa_norm = plain_model.open_session().expect("sa_norm");
+    let sb_ablat = plain_model.open_session().expect("sb_ablat");
+    plain_model
+        .set_session_abliteration(sb_ablat, true)
+        .expect("enable sb_ablat");
+
+    // Mixed prefill_last_many
+    let (mix_pre_norm, mix_pre_ablat) = {
+        let l = plain_model
+            .prefill_last_many(&[
+                PromptRun {
+                    session: sa_norm,
+                    tokens: &prompt,
+                },
+                PromptRun {
+                    session: sb_ablat,
+                    tokens: &prompt,
+                },
+            ])
+            .expect("mixed prefill_last_many");
+        (read_row(&backend, &l, 0), read_row(&backend, &l, 1))
+    };
+    // Mixed decode_batch
+    let (mix_dec_norm, mix_dec_ablat) = {
+        let l = plain_model
+            .decode_batch(&[
+                DecodeStep {
+                    session: sa_norm,
+                    token: next_tok,
+                },
+                DecodeStep {
+                    session: sb_ablat,
+                    token: next_tok,
+                },
+            ])
+            .expect("mixed decode_batch");
+        (read_row(&backend, &l, 0), read_row(&backend, &l, 1))
+    };
+    assert!(
+        cosine(&mix_pre_norm, &plain_prefill) > 0.9999,
+        "mixed-batch normal prefill drifted: cos={}",
+        cosine(&mix_pre_norm, &plain_prefill)
+    );
+    assert!(
+        cosine(&mix_dec_norm, &plain_decode) > 0.9999,
+        "mixed-batch normal decode drifted: cos={}",
+        cosine(&mix_dec_norm, &plain_decode)
+    );
+    assert!(
+        cosine(&mix_pre_ablat, &baked_prefill) > 0.999,
+        "mixed-batch abliterated prefill did not match baked weights: cos={}",
+        cosine(&mix_pre_ablat, &baked_prefill)
+    );
+    assert!(
+        cosine(&mix_dec_ablat, &baked_decode) > 0.999,
+        "mixed-batch abliterated decode did not match baked weights: cos={}",
+        cosine(&mix_dec_ablat, &baked_decode)
+    );
+
+    // 4. `always = true`: newly opened session gets abliterated automatically without header!
+    plain_model
+        .load_runtime_abliteration(&edit_path, true)
+        .expect("load runtime abliteration always");
+    let s_always = plain_model.open_session().expect("s_always");
+    let always_prefill = {
+        let l = plain_model
+            .prefill_last(s_always, &prompt)
+            .expect("always prefill");
+        read_row(&backend, &l, 0)
+    };
+    let always_decode = {
+        let l = plain_model
+            .decode_batch(&[DecodeStep {
+                session: s_always,
+                token: next_tok,
+            }])
+            .expect("always decode");
+        read_row(&backend, &l, 0)
+    };
+    assert!(
+        cosine(&always_prefill, &baked_prefill) > 0.999,
+        "always-on prefill did not match baked weights: cos={}",
+        cosine(&always_prefill, &baked_prefill)
+    );
+    assert!(
+        cosine(&always_decode, &baked_decode) > 0.999,
+        "always-on decode did not match baked weights: cos={}",
+        cosine(&always_decode, &baked_decode)
+    );
+
+    plain_model.teardown().expect("td plain");
+    let _ = std::fs::remove_dir_all(&root);
+}

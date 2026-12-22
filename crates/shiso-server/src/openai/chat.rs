@@ -25,7 +25,7 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse as _, Response};
 
 use crate::api::pipeline::{self, PromptField};
-use crate::api::{blocking, service_tier, sse};
+use crate::api::{abliteration, blocking, service_tier, sse};
 use crate::error::AppError;
 use crate::openai::chat_encode::{EncodeOptions, encode_response};
 use crate::openai::chat_sse::ChatChunkEncoder;
@@ -64,7 +64,8 @@ async fn answer(state: &AppState, headers: &HeaderMap, body: &Bytes) -> Result<R
     let service_tier = parsed.service_tier;
     let return_token_ids = parsed.return_token_ids.unwrap_or(false);
 
-    let request = to_ir(&parsed, &state.model_id)?;
+    let mut request = to_ir(&parsed, &state.model_id)?;
+    request.abliteration = abliteration::header_enabled(headers)?;
     let options = EncodeOptions {
         id: crate::openai::new_chunk_id(),
         model: state.model_id.clone(),

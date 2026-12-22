@@ -439,3 +439,74 @@ fn a_remover_alone_answers_to_the_recipe_and_brings_its_kind() {
     assert_eq!(args.image_matte, Some(own));
     assert_eq!(args.image_matte_kind, None);
 }
+
+#[test]
+fn abliteration_edit_role_and_always_default_resolve_into_serve_options() {
+    let recipe: Recipe = serde_json::from_str(
+        r#"{
+          "schema_version": 1,
+          "name": "ablat-test",
+          "family": "nemochonk",
+          "min_shiso_version": "0.2.5",
+          "description": "test recipe with hub-hosted abliteration edit",
+          "tasks": ["chat"],
+          "modalities": {"inputs": ["text"], "outputs": ["text"]},
+          "features": {},
+          "variants": [{
+            "key": "cuda",
+            "backends": ["cuda"],
+            "quant": "bf16",
+            "requirements": {"min_ram_bytes": 1, "disk_bytes": 20},
+            "server_defaults": {"abliteration_always": true},
+            "components": {
+              "base": {
+                "provider": "huggingface",
+                "repo": "org/model",
+                "revision": "0123456789abcdef0123456789abcdef01234567",
+                "files": [{"name": "params.json", "size": 10,
+                  "sha256": "4b6f1e3a479a044b7d1be20042a969f6e01a88ccb21f37e19392e2d9b69b567a"}]
+              },
+              "abliteration_edit": {
+                "provider": "shiso",
+                "entry": "abliteration_edit.safetensors",
+                "files": [{"name": "abliteration_edit.safetensors", "size": 10,
+                  "sha256": "4b6f1e3a479a044b7d1be20042a969f6e01a88ccb21f37e19392e2d9b69b567a"}]
+              }
+            }
+          }]
+        }"#,
+    )
+    .expect("recipe parses");
+    validate_recipe(&recipe, ValidationMode::Strict).expect("recipe validates");
+
+    let vdir = Path::new("/hub/models/ablat-test/cuda");
+    let mut args = ServeOptions::default();
+    fill_options_from_variant(&mut args, vdir, &recipe.variants[0], &recipe.name)
+        .expect("populates");
+    apply_recipe_defaults_unless_set(
+        &mut args,
+        &ExplicitlySet::default(),
+        recipe.variants[0]
+            .server_defaults
+            .as_ref()
+            .expect("defaults"),
+    );
+    assert_eq!(
+        args.abliteration_edit,
+        Some(
+            vdir.join("abliteration_edit")
+                .join("abliteration_edit.safetensors")
+        )
+    );
+    assert!(args.abliteration_always);
+
+    // Operator's explicit --abliteration-edit wins over the recipe's component.
+    let own = PathBuf::from("/custom/edit.safetensors");
+    let mut override_args = ServeOptions {
+        abliteration_edit: Some(own.clone()),
+        ..ServeOptions::default()
+    };
+    fill_options_from_variant(&mut override_args, vdir, &recipe.variants[0], &recipe.name)
+        .expect("populates");
+    assert_eq!(override_args.abliteration_edit, Some(own));
+}

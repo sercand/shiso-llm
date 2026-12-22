@@ -665,7 +665,7 @@ fn load_nemochonk(
         },
     };
     let cfg = NemoChonkConfig::from_dir(path).map_err(FactoryError::Load)?;
-    let model = NemoChonkModel::load_with_residency(
+    let mut model = NemoChonkModel::load_with_residency(
         Arc::clone(backend),
         path,
         cfg,
@@ -674,6 +674,15 @@ fn load_nemochonk(
         residency,
     )
     .map_err(FactoryError::Load)?;
+    if let Some(edit_path) = args.abliteration_edit.as_deref() {
+        model
+            .load_runtime_abliteration(edit_path, args.abliteration_always)
+            .map_err(FactoryError::Load)?;
+    } else if args.abliteration_always {
+        tracing::info!(
+            "--abliteration-always set without --abliteration-edit; running checkpoint unmodified"
+        );
+    }
     Ok(Loaded {
         model: Box::new(model),
         open_tower: open_nemochonk_tower,

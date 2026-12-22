@@ -52,6 +52,8 @@ pub struct FastCaps {
     /// shared-KV TC FP8 MQA attention, parallel GDP conv1d + Gram-staged scan,
     /// TC DSA indexer scoring, vectorized wide-write, and 2-pass exact BF16 cast).
     pub prefill_fast: bool,
+    /// Runtime per-row directional-ablation projection kernel.
+    pub abliterate: bool,
 }
 
 impl FastCaps {
@@ -126,6 +128,7 @@ impl FastCaps {
                 && has("kernel_nemochonk_gdp_prefill_scan")
                 && has("kernel_nemochonk_gdp_prefill_scan_batch")
                 && has("kernel_nemochonk_idx_scores_tc"),
+            abliterate: has("kernel_nemochonk_abliterate_project_f32"),
         }
     }
 }
@@ -4723,6 +4726,70 @@ pub fn idx_scores_tc(
                 KernelArg::Buffer(weights),
                 KernelArg::Buffer(k_cache),
                 KernelArg::Buffer(scores),
+            ],
+        ),
+    )
+}
+
+/// Arguments for `kernel_nemochonk_abliterate_project_f32`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct AbliterateProjectArgs {
+    /// Number of token rows.
+    pub rows: u32,
+    /// Residual stream width (`dim`).
+    pub dim: u32,
+    /// Orthonormal basis rank (`k`).
+    pub rank: u32,
+    /// Non-zero when `extra` should be added into `y` before projection.
+    pub has_extra: u32,
+    /// Non-zero when `row_mask[r]` gates whether row `r` is abliterated.
+    pub has_mask: u32,
+}
+
+/// Buffer views for [`abliterate_project_f32`].
+#[derive(Debug)]
+pub struct AbliterateProjectViews<'a> {
+    /// Primary residual-writer output (`F32 [rows, dim]`), updated in place.
+    pub y: DeviceView<'a>,
+    /// Optional second residual-writer output summed into `y` before projection (`F32 [rows, dim]`).
+    pub extra: Option<DeviceView<'a>>,
+    /// Per-block orthonormal basis (`F32 [dim, rank]`).
+    pub basis: DeviceView<'a>,
+    /// Per-block ablation strength vector (`F32 [rank]`).
+    pub strength: DeviceView<'a>,
+    /// Optional per-row activation mask (`U8 [rows]`; non-zero enables projection).
+    pub row_mask: Option<DeviceView<'a>>,
+}
+
+/// Applies the per-block runtime directional-ablation projection
+/// `y <- (y + extra) - B diag(s) (B^T (y + extra))` in place on `y`.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn abliterate_project_f32(
+    backend: &dyn Backend,
+    args: AbliterateProjectArgs,
+    views: &AbliterateProjectViews<'_>,
+) -> CoreResult<()> {
+    if args.rows == 0 {
+        return Ok(());
+    }
+    let extra = views.extra.unwrap_or(views.y);
+    let mask = views.row_mask.unwrap_or(views.strength);
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_abliterate_project_f32"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.y),
+                KernelArg::Buffer(extra),
+                KernelArg::Buffer(views.basis),
+                KernelArg::Buffer(views.strength),
+                KernelArg::Buffer(mask),
             ],
         ),
     )

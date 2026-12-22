@@ -9131,3 +9131,110 @@ extern "C" __global__ void __launch_bounds__(128, 4) kernel_nemochonk_idx_scores
     (void)args; (void)q_fp8; (void)weights; (void)k_cache; (void)scores;
 #endif
 }
+
+// ---- 11. Runtime Directional-Ablation Residual Projection ------------------
+
+struct nc_args_abliterate_project {
+    u32 rows;
+    u32 dim;
+    u32 rank;
+    u32 has_extra;
+    u32 has_mask;
+};
+
+// In-place directional ablation of residual writer output `y` (optionally
+// adding `extra` first so `shared_experts.w2 + routed_expert_up_proj` are
+// combined and projected in one pass):
+//
+//   sum = (has_extra ? y[r] + extra[r] : y[r])
+//   if (!has_mask || row_mask[r] != 0):
+//       y[r] = sum - B diag(s) (B^T sum)
+//   else:
+//       y[r] = sum
+//
+// `basis` is row-major F32 [dim, rank], `strength` is F32 [rank],
+// `row_mask` is U8 [rows] (ignored when has_mask == 0).
+// Grid: (rows, 1, 1), Block: (256, 1, 1).
+extern "C" __global__ void __launch_bounds__(256) kernel_nemochonk_abliterate_project_f32(
+    nc_args_abliterate_project args,
+    float* __restrict__ y,
+    const float* __restrict__ extra,
+    const float* __restrict__ basis,
+    const float* __restrict__ strength,
+    const u8* __restrict__ row_mask
+) {
+    const u32 r = blockIdx.x;
+    if (r >= args.rows) return;
+    const u32 tid = threadIdx.x;
+    const u32 dim = args.dim;
+    const u32 rank = args.rank;
+    float* __restrict__ yr = y + u64(r) * u64(dim);
+    const float* __restrict__ er = extra + u64(r) * u64(dim);
+
+    const bool apply = (args.has_mask == 0u) || (row_mask[r] != 0u);
+    if (!apply) {
+        if (args.has_extra != 0u) {
+            for (u32 d = tid; d < dim; d += 256u) {
+                yr[d] += er[d];
+            }
+        }
+        return;
+    }
+
+    __shared__ double smem[8][8];
+    __shared__ double s_coeff[8];
+    const u32 lane = tid & 31u;
+    const u32 wid = tid >> 5;
+
+    for (u32 k0 = 0u; k0 < rank; k0 += 8u) {
+        const u32 k_cnt = (rank - k0 < 8u) ? (rank - k0) : 8u;
+        double acc[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+        for (u32 d = tid; d < dim; d += 256u) {
+            double v = (double)yr[d];
+            if (k0 == 0u && args.has_extra != 0u) {
+                v += (double)er[d];
+                yr[d] = (float)v;
+            }
+            const float* brow = basis + u64(d) * u64(rank) + k0;
+            #pragma unroll
+            for (u32 j = 0u; j < 8u; ++j) {
+                if (j < k_cnt) {
+                    acc[j] += v * (double)brow[j];
+                }
+            }
+        }
+        #pragma unroll
+        for (u32 j = 0u; j < 8u; ++j) {
+            if (j < k_cnt) {
+                double val = acc[j];
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    val += __shfl_down_sync(0xffffffffu, val, off);
+                }
+                if (lane == 0u) smem[j][wid] = val;
+            }
+        }
+        __syncthreads();
+        if (tid < k_cnt) {
+            double total = 0.0;
+            #pragma unroll
+            for (u32 w = 0u; w < 8u; ++w) total += smem[tid][w];
+            s_coeff[tid] = total * (double)strength[k0 + tid];
+        }
+        __syncthreads();
+        for (u32 d = tid; d < dim; d += 256u) {
+            double v = (double)yr[d];
+            const float* brow = basis + u64(d) * u64(rank) + k0;
+            #pragma unroll
+            for (u32 j = 0u; j < 8u; ++j) {
+                if (j < k_cnt) {
+                    v -= s_coeff[j] * (double)brow[j];
+                }
+            }
+            yr[d] = (float)v;
+        }
+        if (k0 + 8u < rank) {
+            __syncthreads();
+        }
+    }
+}

@@ -711,6 +711,22 @@ impl Coordinator {
         let Some(session) = self.open_session_for(&sink) else {
             return;
         };
+        if request.abliteration
+            && let Err(error) = self
+                .model
+                .as_model_mut()
+                .set_session_abliteration(session, true)
+        {
+            tracing::warn!(error = %error.chain(), "session abliteration could not be enabled");
+            self.release(session);
+            send_event(
+                &sink,
+                StreamEvent::Failed {
+                    message: error.to_string(),
+                },
+            );
+            return;
+        }
         self.stats.admit();
 
         let now = self.cfg.clock.now();

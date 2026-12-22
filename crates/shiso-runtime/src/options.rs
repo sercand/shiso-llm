@@ -514,6 +514,24 @@ pub struct ServeOptions {
     #[cfg_attr(feature = "clap", arg(long, env = "SHISO_NGRAM"))]
     pub ngram: Option<PathBuf>,
 
+    /// Optional runtime directional-ablation edit file (`abliteration_edit.safetensors`).
+    ///
+    /// When set on a supported model, loads the per-block orthonormal bases
+    /// (`B.<block>`) and strengths (`s.<block>`) onto the device and activates
+    /// the edit on requests carrying `X-Shiso-Abliteration: true` (or on every
+    /// request when `--abliteration-always` is also set). When unset, requests
+    /// carrying the header run the model unmodified without error.
+    #[cfg_attr(feature = "clap", arg(long, env = "SHISO_ABLITERATION_EDIT"))]
+    pub abliteration_edit: Option<PathBuf>,
+
+    /// Apply the loaded `--abliteration-edit` file to every request without
+    /// requiring the `X-Shiso-Abliteration` request header.
+    ///
+    /// When no `--abliteration-edit` file is loaded, the model runs unmodified
+    /// without error.
+    #[cfg_attr(feature = "clap", arg(long, env = "SHISO_ABLITERATION_ALWAYS"))]
+    pub abliteration_always: bool,
+
     /// The vision tower: a sidecar weights file, a multimodal-projector GGUF
     /// (`mmproj-*.gguf`), or a checkpoint directory whose config names its
     /// tower shard.
@@ -1165,6 +1183,8 @@ impl Default for ServeOptions {
             expert_slots: 0,
             expert_prefetch: true,
             ngram: None,
+            abliteration_edit: None,
+            abliteration_always: false,
             vision: None,
             speech_encoder: None,
             speech_encoder_resident: false,

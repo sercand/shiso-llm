@@ -563,6 +563,66 @@ fn ngram_role_names_its_flag_and_must_name_a_file() {
     validate_recipe(&recipe, ValidationMode::Strict).unwrap();
 }
 
+#[test]
+fn abliteration_edit_role_names_its_flag_and_must_name_a_file() {
+    assert_eq!(
+        "abliteration_edit".parse::<Role>().unwrap(),
+        Role::AbliterationEdit
+    );
+    assert_eq!(Role::AbliterationEdit.flag_name(), "--abliteration-edit");
+    assert_eq!(Role::AbliterationEdit.as_str(), "abliteration_edit");
+
+    let mut variant = single_repo_variant();
+    let base = variant.components.get_mut(&Role::Base).unwrap();
+    base.files.push(FileEntry {
+        name: "abliteration_edit.safetensors".to_string(),
+        size: 10,
+        sha256: base.files[0].sha256.clone(),
+        binds: Some(Role::AbliterationEdit),
+    });
+    variant.requirements.disk_bytes += 10;
+    variant
+        .server_defaults
+        .as_mut()
+        .unwrap()
+        .abliteration_always = Some(true);
+    assert_eq!(
+        variant.role_paths().unwrap()[&Role::AbliterationEdit].file,
+        Some("abliteration_edit.safetensors")
+    );
+    let mut recipe = make_test_recipe();
+    recipe.variants = vec![variant];
+    validate_recipe(&recipe, ValidationMode::Strict).unwrap();
+
+    // A directory-only abliteration_edit component (no entry/binds) must fail validation.
+    let mut bad_variant = single_repo_variant();
+    let sha = bad_variant.components[&Role::Base].files[0].sha256.clone();
+    bad_variant.components.insert(
+        Role::AbliterationEdit,
+        Component {
+            provider: Provider::Shiso,
+            serve_as: None,
+            matte_kind: None,
+            repo: None,
+            revision: None,
+            entry: None,
+            files: vec![FileEntry {
+                name: "abliteration_edit.safetensors".to_string(),
+                size: 10,
+                sha256: sha,
+                binds: None,
+            }],
+        },
+    );
+    bad_variant.requirements.disk_bytes += 10;
+    let mut bad_recipe = make_test_recipe();
+    bad_recipe.variants = vec![bad_variant];
+    assert!(validate_recipe(&bad_recipe, ValidationMode::Strict).is_err());
+
+    let parsed: ServerDefaults = serde_json::from_str(r#"{"abliteration_always": true}"#).unwrap();
+    assert_eq!(parsed.abliteration_always, Some(true));
+}
+
 /// An FP8 transformer file from one repository and the BF16 tree's text
 /// encoder, VAE and tokenizer from another, as a directory.
 fn image_variant() -> Variant {

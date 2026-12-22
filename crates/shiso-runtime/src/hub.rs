@@ -1140,6 +1140,11 @@ fn fill_options_from_variant(
             Role::Diarization => options.diarization_model = Some(target),
             Role::Config => options.config = Some(target),
             Role::Ngram => options.ngram = Some(target),
+            Role::AbliterationEdit => {
+                if options.abliteration_edit.is_none() {
+                    options.abliteration_edit = Some(target);
+                }
+            }
             Role::Image => options.image_model = Some(target),
             Role::ImageAssets => options.image_assets_dir = Some(target),
             Role::ImageTextEncoder => options.image_text_encoder = Some(target),
