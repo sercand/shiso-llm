@@ -1596,8 +1596,8 @@ fn moe_dead_weight_compacted_sparse_matches_dense_baseline() {
 fn lm_head_q4_greedy_and_q2_draft_match_bf16_oracle() {
     use shiso_models::nemochonk::ops::{
         self, ArgmaxArgs, DRAFT_Q2_SCREEN_BLOCKS, LM_XPACK_STRIDE_U32, LinearArgs, LmHeadPackViews,
-        LmHeadQ2DraftViews, LmHeadQ4GreedyViews, LmPackArgs, LmScreenArgs, SuppressArgs,
-        TARGET_Q4_SURVIVOR_CAP,
+        LmHeadQ2DraftViews, LmHeadQ4GreedyViews, LmPackArgs, LmScreenArgs, Q4_REFINE_STAGE1_BLOCKS,
+        SuppressArgs, TARGET_Q4_SURVIVOR_CAP,
     };
 
     let Some(gpu) = open_gpu() else { return };
@@ -1625,9 +1625,8 @@ fn lm_head_q4_greedy_and_q2_draft_match_bf16_oracle() {
     let s4 =
         shiso_core::alloc(&backend, u64::from(vocab) * u64::from(in_dim / 64) * 2).expect("s4");
     let err_norm = shiso_core::alloc(&backend, u64::from(vocab) * 8).expect("en");
-    let q2 = shiso_core::alloc(&backend, u64::from(vocab) * u64::from(in_dim / 4)).expect("q2");
-    let s2 =
-        shiso_core::alloc(&backend, u64::from(vocab) * u64::from(in_dim / 64) * 2).expect("s2");
+    let q2 = shiso_core::alloc(&backend, u64::from(vocab) * u64::from(in_dim / 8)).expect("q2");
+    let s2 = shiso_core::alloc(&backend, u64::from(vocab) * 2).expect("s2");
 
     ops::lm_head_pack_shadows(
         backend.as_ref(),
@@ -1676,6 +1675,10 @@ fn lm_head_q4_greedy_and_q2_draft_match_bf16_oracle() {
     let surv =
         shiso_core::alloc(&backend, u64::from(rows * TARGET_Q4_SURVIVOR_CAP) * 4).expect("sv");
     let scnt = shiso_core::alloc(&backend, u64::from(rows) * 4).expect("sc");
+    let q4_pval =
+        shiso_core::alloc(&backend, u64::from(rows * Q4_REFINE_STAGE1_BLOCKS) * 4).expect("pv");
+    let q4_pidx =
+        shiso_core::alloc(&backend, u64::from(rows * Q4_REFINE_STAGE1_BLOCKS) * 4).expect("pi");
     let picks_q4 = shiso_core::alloc(&backend, u64::from(rows) * 4).expect("pq");
     let dummy_mask = upload_u32(&backend, &[0u32]);
 
@@ -1701,6 +1704,8 @@ fn lm_head_q4_greedy_and_q2_draft_match_bf16_oracle() {
             ub: ub.view(),
             survivors: surv.view(),
             surv_count: scnt.view(),
+            part_val: q4_pval.view(),
+            part_idx: q4_pidx.view(),
             picks: picks_q4.view(),
         },
     )
@@ -1762,6 +1767,8 @@ fn lm_head_q4_greedy_and_q2_draft_match_bf16_oracle() {
             ub: ub.view(),
             survivors: surv.view(),
             surv_count: scnt.view(),
+            part_val: q4_pval.view(),
+            part_idx: q4_pidx.view(),
             picks: picks_q4.view(),
         },
     )
@@ -1802,6 +1809,445 @@ fn lm_head_q4_greedy_and_q2_draft_match_bf16_oracle() {
     let step_out = read_i32(&backend, &step_tokens, 2);
     assert_eq!(
         step_out[1], want_sup[0],
-        "Q2 draft 512-candidate refinement should match exact row-0 top-1 on 8K vocab"
+        "Q1 draft 512-candidate refinement should match exact row-0 top-1 on 8K vocab"
     );
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn fused_megakernels_match_unfused_baseline() {
+    use shiso_models::nemochonk::ops::{
+        self, LinearArgs, LinearRelu2Args, LinearWideWriteArgs, LinearWideWriteViews, MoePlanArgs,
+        MoeReduceSplitArgs, MoeW1Args, MoeW1W2FusedArgs, MoeW1W2FusedViews, MoeW2Args,
+        WideWriteViews,
+    };
+
+    let Some(gpu) = open_gpu() else { return };
+    let backend = Arc::clone(gpu.device());
+
+    // 1. Verify `linear_bf16_v8_relu2` and `linear_bf16_v8_wide_write` (with & without extra)
+    //    for rows = 1 and rows = 4.
+    let d_in = 768u32;
+    let d_out = 512u32;
+    let num_streams = 3u32;
+    let max_forget = 0.1_f32;
+    let clamp_scale = 16.0_f32;
+
+    let w_f32 = deterministic_vec((d_out * d_in) as usize, 801, 0.08);
+    let w_bf16: Vec<u16> = w_f32.iter().copied().map(bf16_from_f32).collect();
+    let w_dev = upload_u16(&backend, &w_bf16);
+    let wl: Vec<u16> = vec![bf16_from_f32(-0.3), bf16_from_f32(0.2), bf16_from_f32(0.7)];
+    let rl: Vec<u16> = vec![bf16_from_f32(0.5), bf16_from_f32(-0.4), bf16_from_f32(0.1)];
+    let wl_dev = upload_u16(&backend, &wl);
+    let rl_dev = upload_u16(&backend, &rl);
+
+    for rows in [1u32, 4u32] {
+        let x_host = deterministic_vec((rows * d_in) as usize, 810 + u64::from(rows), 0.25);
+        let x_dev = upload_f32(&backend, &x_host);
+        let extra_host = deterministic_vec((rows * d_out) as usize, 820 + u64::from(rows), 0.2);
+        let extra_dev = upload_f32(&backend, &extra_host);
+        let streams_init = deterministic_vec(
+            (rows * num_streams * d_out) as usize,
+            830 + u64::from(rows),
+            0.3,
+        );
+
+        // (a) linear_bf16_v8_relu2 vs linear_bf16_v8 + clamped_relu2_f32
+        let ref_lin = shiso_core::alloc(&backend, u64::from(rows * d_out) * 4).expect("rl");
+        let got_relu2 = shiso_core::alloc(&backend, u64::from(rows * d_out) * 4).expect("gr");
+        ops::linear_bf16_v8(
+            backend.as_ref(),
+            LinearArgs {
+                rows,
+                in_dim: d_in,
+                out_dim: d_out,
+            },
+            x_dev.view(),
+            w_dev.view(),
+            ref_lin.view(),
+        )
+        .expect("ref lin");
+        ops::clamped_relu2_f32(
+            backend.as_ref(),
+            rows * d_out,
+            clamp_scale,
+            ref_lin.view(),
+            ref_lin.view(),
+        )
+        .expect("ref relu2");
+        ops::linear_bf16_v8_relu2(
+            backend.as_ref(),
+            LinearRelu2Args {
+                rows,
+                in_dim: d_in,
+                out_dim: d_out,
+                clamp_scale,
+            },
+            x_dev.view(),
+            w_dev.view(),
+            got_relu2.view(),
+        )
+        .expect("fused relu2");
+        let d_relu = max_abs_diff(
+            &read_f32(&backend, &got_relu2, (rows * d_out) as usize),
+            &read_f32(&backend, &ref_lin, (rows * d_out) as usize),
+        );
+        assert!(
+            d_relu < 1e-5,
+            "linear_bf16_v8_relu2 mismatch (rows={rows}, diff={d_relu})"
+        );
+
+        // (b) linear_bf16_v8_wide_write without extra_update
+        let st_ref = upload_f32(&backend, &streams_init);
+        let st_got = upload_f32(&backend, &streams_init);
+        ops::linear_bf16_v8(
+            backend.as_ref(),
+            LinearArgs {
+                rows,
+                in_dim: d_in,
+                out_dim: d_out,
+            },
+            x_dev.view(),
+            w_dev.view(),
+            ref_lin.view(),
+        )
+        .expect("ref lin2");
+        ops::wide_write_f32(
+            backend.as_ref(),
+            rows,
+            d_out,
+            num_streams,
+            max_forget,
+            &WideWriteViews {
+                streams: st_ref.view(),
+                update: ref_lin.view(),
+                extra_update: None,
+                write_logit: wl_dev.view(),
+                retention_logit: rl_dev.view(),
+            },
+        )
+        .expect("ref ww");
+        ops::linear_bf16_v8_wide_write(
+            backend.as_ref(),
+            LinearWideWriteArgs {
+                rows,
+                in_dim: d_in,
+                out_dim: d_out,
+                num_streams,
+                has_extra: 0,
+                max_forget,
+            },
+            &LinearWideWriteViews {
+                x: x_dev.view(),
+                w: w_dev.view(),
+                streams: st_got.view(),
+                extra_update: None,
+                write_logit: wl_dev.view(),
+                retention_logit: rl_dev.view(),
+            },
+        )
+        .expect("fused ww");
+        let d_ww = max_abs_diff(
+            &read_f32(&backend, &st_got, streams_init.len()),
+            &read_f32(&backend, &st_ref, streams_init.len()),
+        );
+        assert!(
+            d_ww < 1e-5,
+            "linear_bf16_v8_wide_write mismatch (rows={rows}, diff={d_ww})"
+        );
+
+        // (c) linear_bf16_v8_wide_write with extra_update
+        let st_ref2 = upload_f32(&backend, &streams_init);
+        let st_got2 = upload_f32(&backend, &streams_init);
+        ops::wide_write_f32(
+            backend.as_ref(),
+            rows,
+            d_out,
+            num_streams,
+            max_forget,
+            &WideWriteViews {
+                streams: st_ref2.view(),
+                update: ref_lin.view(),
+                extra_update: Some(extra_dev.view()),
+                write_logit: wl_dev.view(),
+                retention_logit: rl_dev.view(),
+            },
+        )
+        .expect("ref ww2");
+        ops::linear_bf16_v8_wide_write(
+            backend.as_ref(),
+            LinearWideWriteArgs {
+                rows,
+                in_dim: d_in,
+                out_dim: d_out,
+                num_streams,
+                has_extra: 1,
+                max_forget,
+            },
+            &LinearWideWriteViews {
+                x: x_dev.view(),
+                w: w_dev.view(),
+                streams: st_got2.view(),
+                extra_update: Some(extra_dev.view()),
+                write_logit: wl_dev.view(),
+                retention_logit: rl_dev.view(),
+            },
+        )
+        .expect("fused ww extra");
+        let d_ww2 = max_abs_diff(
+            &read_f32(&backend, &st_got2, streams_init.len()),
+            &read_f32(&backend, &st_ref2, streams_init.len()),
+        );
+        assert!(
+            d_ww2 < 1e-5,
+            "linear_bf16_v8_wide_write (extra) mismatch (rows={rows}, diff={d_ww2})"
+        );
+    }
+
+    // 2. Verify fused single-launch MXFP4 W1+ReLU²+W2 + split reduce vs dense W1+W2+reduce.
+    let ne = 4usize;
+    let ld = 768usize;
+    let eh = 256usize;
+    let n_blks = eh / 32;
+    let w1_row_bytes = ld / 2;
+    let s1_row_bytes = ld / 32;
+    let half_eh = eh / 2;
+
+    let mut w1_dense = Vec::new();
+    let mut s1_dense = Vec::new();
+    let mut w2_dense = Vec::new();
+    let mut s2_dense = Vec::new();
+    let mut w1_comp = Vec::new();
+    let mut s1_comp = Vec::new();
+    let mut w2_col = Vec::new();
+    let mut s2_blk = Vec::new();
+    let mut live_blk_idx = Vec::new();
+    let mut meta = Vec::new();
+    let mut rng = 0x51a7_92c3_1104_88ef_u64;
+    let mut next_u8 = || -> u8 {
+        rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (rng >> 56) as u8
+    };
+    let mut offset = 0u32;
+    for e in 0..ne {
+        let mut w1_e = vec![0u8; eh * w1_row_bytes];
+        let mut s1_e = vec![125u8; eh * s1_row_bytes];
+        let mut w2_e = vec![0u8; ld * half_eh];
+        let mut s2_e = vec![125u8; ld * n_blks];
+        for b in &mut w1_e {
+            *b = next_u8();
+        }
+        for b in &mut s1_e {
+            *b = 123 + (next_u8() % 5);
+        }
+        for b in &mut w2_e {
+            *b = next_u8();
+        }
+        for b in &mut s2_e {
+            *b = 123 + (next_u8() % 5);
+        }
+        let dead_start = (e * 19) % (eh - 32);
+        for c in dead_start..dead_start + 27 {
+            let cb = c >> 1;
+            let mask = if (c & 1) == 0 { 0xF0u8 } else { 0x0Fu8 };
+            for r in 0..ld {
+                w2_e[r * half_eh + cb] &= mask;
+            }
+        }
+        let mut live = Vec::new();
+        for c in 0..eh {
+            let cb = c >> 1;
+            let sh = (c & 1) * 4;
+            let is_dead = (0..ld).all(|r| (w2_e[r * half_eh + cb] >> sh).trailing_zeros() >= 3);
+            if !is_dead {
+                live.push(c);
+            }
+        }
+        meta.push(ops::ExpertMeta {
+            offset,
+            n_live: live.len() as u32,
+        });
+        offset += live.len() as u32;
+        w1_dense.extend_from_slice(&w1_e);
+        s1_dense.extend_from_slice(&s1_e);
+        w2_dense.extend_from_slice(&w2_e);
+        s2_dense.extend_from_slice(&s2_e);
+        for &c in &live {
+            w1_comp.extend_from_slice(&w1_e[c * w1_row_bytes..(c + 1) * w1_row_bytes]);
+            s1_comp.extend_from_slice(&s1_e[c * s1_row_bytes..(c + 1) * s1_row_bytes]);
+            live_blk_idx.push((c >> 5) as u8);
+            let cb = c >> 1;
+            let sh = (c & 1) * 4;
+            for k in 0..w1_row_bytes {
+                let n0 = (w2_e[(2 * k) * half_eh + cb] >> sh) & 0x0F;
+                let n1 = (w2_e[(2 * k + 1) * half_eh + cb] >> sh) & 0x0F;
+                w2_col.push(n0 | (n1 << 4));
+            }
+        }
+        for b in 0..n_blks {
+            for r in 0..ld {
+                s2_blk.push(s2_e[r * n_blks + b]);
+            }
+        }
+    }
+
+    let w1_dense_d = upload_u8(&backend, &w1_dense);
+    let s1_dense_d = upload_u8(&backend, &s1_dense);
+    let w2_dense_d = upload_u8(&backend, &w2_dense);
+    let s2_dense_d = upload_u8(&backend, &s2_dense);
+    let w1_comp_d = upload_u8(&backend, &w1_comp);
+    let s1_comp_d = upload_u8(&backend, &s1_comp);
+    let w2_col_d = upload_u8(&backend, &w2_col);
+    let s2_blk_d = upload_u8(&backend, &s2_blk);
+    let blk_idx_d = upload_u8(&backend, &live_blk_idx);
+    let meta_bytes: Vec<u8> = meta
+        .iter()
+        .flat_map(|m| [m.offset.to_le_bytes(), m.n_live.to_le_bytes()].concat())
+        .collect();
+    let meta_d = upload_u8(&backend, &meta_bytes);
+
+    for (rows, top_k, k_splits, ids) in [
+        (1u32, 2u32, 8u32, vec![1u32, 3]),
+        (4u32, 2u32, 6u32, vec![0u32, 2, 2, 1, 3, 0, 1, 2]),
+    ] {
+        let total_pairs = rows * top_k;
+        let x_d = upload_f32(
+            &backend,
+            &deterministic_vec(rows as usize * ld, 901 + u64::from(rows), 0.15),
+        );
+        let ids_d = upload_u32(&backend, &ids);
+        let wts_d = upload_f32(
+            &backend,
+            &deterministic_vec(total_pairs as usize, 911 + u64::from(rows), 0.5)
+                .into_iter()
+                .map(|v| v.abs() + 0.1)
+                .collect::<Vec<_>>(),
+        );
+        let act_ref =
+            shiso_core::alloc(&backend, u64::from(total_pairs) * eh as u64 * 4).expect("act");
+        let slots_ref =
+            shiso_core::alloc(&backend, u64::from(total_pairs) * ld as u64 * 4).expect("sr");
+        let out_ref = shiso_core::alloc(&backend, u64::from(rows) * ld as u64 * 4).expect("or");
+        let slots_part =
+            shiso_core::alloc(&backend, u64::from(total_pairs * k_splits) * ld as u64 * 4)
+                .expect("sp");
+        let out_fused = shiso_core::alloc(&backend, u64::from(rows) * ld as u64 * 4).expect("of");
+        let sorted = shiso_core::alloc(&backend, u64::from(total_pairs) * 4).expect("srt");
+        let items = shiso_core::alloc(&backend, u64::from(total_pairs) * 16).expect("it");
+        let num_items = shiso_core::alloc(&backend, 4).expect("ni");
+
+        ops::moe_mxfp4_w1(
+            backend.as_ref(),
+            MoeW1Args {
+                rows,
+                top_k,
+                in_dim: ld as u32,
+                out_dim: eh as u32,
+                clamp_scale,
+            },
+            x_d.view(),
+            w1_dense_d.view(),
+            s1_dense_d.view(),
+            ids_d.view(),
+            act_ref.view(),
+        )
+        .expect("dense w1");
+        ops::moe_mxfp4_w2(
+            backend.as_ref(),
+            MoeW2Args {
+                rows,
+                top_k,
+                in_dim: eh as u32,
+                out_dim: ld as u32,
+            },
+            act_ref.view(),
+            w2_dense_d.view(),
+            s2_dense_d.view(),
+            ids_d.view(),
+            slots_ref.view(),
+        )
+        .expect("dense w2");
+        ops::moe_reduce_topk(
+            backend.as_ref(),
+            MoeW2Args {
+                rows,
+                top_k,
+                in_dim: eh as u32,
+                out_dim: ld as u32,
+            },
+            slots_ref.view(),
+            wts_d.view(),
+            out_ref.view(),
+        )
+        .expect("dense reduce");
+
+        ops::moe_plan_groups(
+            backend.as_ref(),
+            MoePlanArgs {
+                rows,
+                top_k,
+                n_experts: ne as u32,
+                max_items: total_pairs,
+            },
+            ids_d.view(),
+            sorted.view(),
+            items.view(),
+            num_items.view(),
+        )
+        .expect("plan");
+        ops::moe_mxfp4_w1w2_fused(
+            backend.as_ref(),
+            MoeW1W2FusedArgs {
+                rows,
+                top_k,
+                in_dim: ld as u32,
+                out_dim: ld as u32,
+                orig_k_blocks: n_blks as u32,
+                k_splits,
+                clamp_scale,
+            },
+            total_pairs,
+            &MoeW1W2FusedViews {
+                input: x_d.view(),
+                w1_compact: w1_comp_d.view(),
+                s1_compact: s1_comp_d.view(),
+                w2_col: w2_col_d.view(),
+                s2_blk: s2_blk_d.view(),
+                live_blk_idx: blk_idx_d.view(),
+                meta: meta_d.view(),
+                sorted_pairs: sorted.view(),
+                items: items.view(),
+                num_items: num_items.view(),
+                slots_part: slots_part.view(),
+            },
+        )
+        .expect("fused w1w2");
+        ops::moe_reduce_topk_split(
+            backend.as_ref(),
+            MoeReduceSplitArgs {
+                rows,
+                top_k,
+                dim: ld as u32,
+                k_splits,
+            },
+            slots_part.view(),
+            wts_d.view(),
+            out_fused.view(),
+        )
+        .expect("split reduce");
+
+        let got = read_f32(&backend, &out_fused, (rows as usize) * ld);
+        let want = read_f32(&backend, &out_ref, (rows as usize) * ld);
+        let max_abs = max_abs_diff(&got, &want);
+        let rms = (want
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum::<f64>()
+            / want.len() as f64)
+            .sqrt() as f32;
+        assert!(
+            max_abs / rms.max(1.0) < 1e-5,
+            "fused W1+ReLU²+W2 MoE diverged from dense baseline (rows={rows}, max_abs={max_abs}, rms={rms})"
+        );
+    }
 }

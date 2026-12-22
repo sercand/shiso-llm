@@ -44,16 +44,17 @@ use super::ops::{
     FastCaps, GatedNormArgs, GdpConvArgs, GdpConvQkvSnapArgs, GdpConvQkvSnapViews, GdpRecSnapArgs,
     GdpRecurrenceArgs, GdpRecurrenceViews, IDX_TOPK_MULTIBLOCK_MIN_SEQ, IdxKCacheArgs,
     IdxQQuantArgs, IdxScoresArgs, IdxTopkArgs, IdxTopkMbViews, KvWriteDposArgs,
-    LM_XPACK_STRIDE_U32, LinearArgs, LinearSplit2Args, LinearSplit4Args, LinearSplit6Args,
-    LmHeadQ4GreedyViews, LmScreenArgs, MQA_SPLITK_SPLITS, MoeGroupedViews, MoePlanArgs,
-    MoeRouteArgs, MoeW1Args, MoeW1CompactArgs, MoeW1CompactViews, MoeW2Args, MoeW2SparseArgs,
-    MoeW2SparseViews, MqaAttnArgs, MqaAttnSplitkArgs, MqaKvWriteArgs, MqaSharedKvArgs,
-    MqaSplitkViews, NormArgs, Split4Views, Split6Views, SuppressArgs, TARGET_Q4_SURVIVOR_CAP,
-    WideReadArgs, WideWriteViews,
+    LM_XPACK_STRIDE_U32, LinearArgs, LinearRelu2Args, LinearSplit2Args, LinearSplit4Args,
+    LinearSplit6Args, LinearWideWriteArgs, LinearWideWriteViews, LmHeadQ4GreedyViews, LmScreenArgs,
+    MOE_W1W2_K_SPLITS_MAX, MQA_SPLITK_SPLITS, MoeGroupedViews, MoePlanArgs, MoeReduceSplitArgs,
+    MoeRouteArgs, MoeW1Args, MoeW1CompactArgs, MoeW1CompactViews, MoeW1W2FusedArgs,
+    MoeW1W2FusedViews, MoeW2Args, MoeW2SparseArgs, MoeW2SparseViews, MqaAttnArgs,
+    MqaAttnSplitkArgs, MqaKvWriteArgs, MqaSharedKvArgs, MqaSplitkViews, NormArgs, Split4Views,
+    Split6Views, SuppressArgs, TARGET_Q4_SURVIVOR_CAP, WideReadArgs, WideWriteViews,
 };
 use super::weights::{
     BlockWeights, ConsolidatedDir, FfnWeights, GdpWeights, MixerWeights, MoeFfnWeights,
-    NemoChonkWeights, SparseMqaWeights, load_weights,
+    NemoChonkWeights, SparseMqaWeights, WideConnWeights, load_weights,
 };
 
 /// Per-pass token window metadata passed through block helpers.
@@ -474,7 +475,12 @@ impl Scratch {
             topk_weights: alloc_tagged(backend, moe_tag, total_pairs * f32b)?,
             moe_latent_in: alloc_tagged(backend, moe_tag, r * latent_d * f32b)?,
             moe_act: alloc_tagged(backend, moe_tag, total_pairs * expert_h * f32b)?,
-            moe_w2_slots: alloc_tagged(backend, moe_tag, total_pairs * latent_d * f32b)?,
+            moe_w2_slots: alloc_tagged(
+                backend,
+                moe_tag,
+                (total_pairs * latent_d * f32b)
+                    .max(4 * top_k * u64::from(MOE_W1W2_K_SPLITS_MAX) * latent_d * f32b),
+            )?,
             moe_latent_out: alloc_tagged(backend, moe_tag, r * latent_d * f32b)?,
             moe_latent_normed: alloc_tagged(backend, moe_tag, r * latent_d * f32b)?,
             moe_routed_out: alloc_tagged(backend, moe_tag, r * d * f32b)?,
@@ -1145,6 +1151,8 @@ impl NemoChonkModel {
                             ub: self.scratch.lm_ub.view(),
                             survivors: self.scratch.lm_survivors.view(),
                             surv_count: self.scratch.lm_surv_count.view(),
+                            part_val: self.scratch.argmax_part_val.view(),
+                            part_idx: self.scratch.argmax_part_idx.view(),
                             picks: verify_picks.view(),
                         },
                     )?;
@@ -1436,6 +1444,8 @@ impl NemoChonkModel {
                             ub: self.scratch.lm_ub.view(),
                             survivors: self.scratch.lm_survivors.view(),
                             surv_count: self.scratch.lm_surv_count.view(),
+                            part_val: self.scratch.argmax_part_val.view(),
+                            part_idx: self.scratch.argmax_part_idx.view(),
                             picks: verify_picks.view(),
                         },
                     )?;
@@ -1562,6 +1572,7 @@ fn run_block(
     let eps = cfg.norm_eps;
 
     // Pre-mixer shortcut readout for MoE blocks MUST happen BEFORE the mixer writes to streams.
+    let mut forked_moe_side = false;
     if let FfnWeights::Moe { weights: moe_w, .. } = &blk.ffn {
         ops::wide_read_rmsnorm_bf16(
             backend,
@@ -1576,6 +1587,22 @@ fn run_block(
             moe_w.shortcut_pre_norm.view(),
             scratch.shortcut_normed.view(),
         )?;
+        // Architectural overlap: ShortcutMoE routed path depends ONLY on pre-mixer
+        // `shortcut_normed` and uses 100%-disjoint scratch buffers from the mixer + shared
+        // expert, so fork it onto the backend's side stream to overlap compute with DRAM reads.
+        if rows <= 4
+            && caps.fused_mega
+            && caps.linear_v8
+            && moe_w.bank.compacted().is_some()
+            && let Some(moe) = &cfg.moe
+            && moe.expert_latent_dim <= 768
+            && moe.expert_latent_dim.is_multiple_of(32)
+        {
+            backend.fork()?;
+            run_shortcut_moe_routed_fused(backend, cfg, moe_w, scratch, rows)?;
+            backend.resume()?;
+            forked_moe_side = true;
+        }
     }
 
     // Mixer input readout + RMSNorm.
@@ -1593,7 +1620,12 @@ fn run_block(
         scratch.normed.view(),
     )?;
 
-    // Mixer execution.
+    // Mixer execution (fuses `wo` + in-place `wide_write` on decode when `fused_mega` is available).
+    let fused_mixer_ww = if rows <= 4 && caps.fused_mega {
+        Some(&blk.attn_conn)
+    } else {
+        None
+    };
     match &blk.mixer {
         MixerWeights::Gdp(gdp_w) => {
             let gdp_idx = spec.gdp_index.ok_or_else(|| CoreError::InvalidValue {
@@ -1608,6 +1640,7 @@ fn run_block(
                 gdp_snaps.map(|s| &s.blocks[gdp_idx]),
                 scratch,
                 pass,
+                fused_mixer_ww,
             )?;
         }
         MixerWeights::SparseMqa(mqa_w) => {
@@ -1615,25 +1648,35 @@ fn run_block(
                 key: "mqa_index",
                 value: format!("block {} missing mqa_index", spec.block_index),
             })?;
-            run_sparse_mqa(backend, cfg, mqa_w, &sess.mqa[mqa_idx], scratch, pass)?;
+            run_sparse_mqa(
+                backend,
+                cfg,
+                mqa_w,
+                &sess.mqa[mqa_idx],
+                scratch,
+                pass,
+                fused_mixer_ww,
+            )?;
         }
     }
 
-    // Write mixer output into wide residual streams.
-    ops::wide_write_f32(
-        backend,
-        rows,
-        d,
-        num_streams,
-        max_forget,
-        &WideWriteViews {
-            streams: scratch.streams.view(),
-            update: scratch.mixer_out.view(),
-            extra_update: None,
-            write_logit: blk.attn_conn.write_logit.view(),
-            retention_logit: blk.attn_conn.retention_logit.view(),
-        },
-    )?;
+    // Write mixer output into wide residual streams if not already fused into `wo`.
+    if fused_mixer_ww.is_none() {
+        ops::wide_write_f32(
+            backend,
+            rows,
+            d,
+            num_streams,
+            max_forget,
+            &WideWriteViews {
+                streams: scratch.streams.view(),
+                update: scratch.mixer_out.view(),
+                extra_update: None,
+                write_logit: blk.attn_conn.write_logit.view(),
+                retention_logit: blk.attn_conn.retention_logit.view(),
+            },
+        )?;
+    }
 
     // Feed-forward execution.
     match &blk.ffn {
@@ -1656,53 +1699,87 @@ fn run_block(
                 norm.view(),
                 scratch.normed.view(),
             )?;
-            fast_linear(
-                backend,
-                caps,
-                LinearArgs {
+            if rows <= 4 && caps.fused_mega {
+                ops::linear_bf16_v8_relu2(
+                    backend,
+                    LinearRelu2Args {
+                        rows,
+                        in_dim: d,
+                        out_dim: cfg.hidden_dim,
+                        clamp_scale: cfg.clamped_relu2_scale,
+                    },
+                    scratch.normed.view(),
+                    dense_w.w1.view(),
+                    scratch.ffn_hidden.view(),
+                )?;
+                ops::linear_bf16_v8_wide_write(
+                    backend,
+                    LinearWideWriteArgs {
+                        rows,
+                        in_dim: cfg.hidden_dim,
+                        out_dim: d,
+                        num_streams,
+                        has_extra: 0,
+                        max_forget,
+                    },
+                    &LinearWideWriteViews {
+                        x: scratch.ffn_hidden.view(),
+                        w: dense_w.w2.view(),
+                        streams: scratch.streams.view(),
+                        extra_update: None,
+                        write_logit: conn.write_logit.view(),
+                        retention_logit: conn.retention_logit.view(),
+                    },
+                )?;
+            } else {
+                fast_linear(
+                    backend,
+                    caps,
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim: cfg.hidden_dim,
+                    },
+                    scratch.normed.view(),
+                    scratch.x_bf16.view(),
+                    dense_w.w1.view(),
+                    scratch.ffn_hidden.view(),
+                )?;
+                ops::clamped_relu2_f32(
+                    backend,
+                    rows * cfg.hidden_dim,
+                    cfg.clamped_relu2_scale,
+                    scratch.ffn_hidden.view(),
+                    scratch.ffn_hidden.view(),
+                )?;
+                fast_linear(
+                    backend,
+                    caps,
+                    LinearArgs {
+                        rows,
+                        in_dim: cfg.hidden_dim,
+                        out_dim: d,
+                    },
+                    scratch.ffn_hidden.view(),
+                    scratch.x_bf16.view(),
+                    dense_w.w2.view(),
+                    scratch.ffn_out.view(),
+                )?;
+                ops::wide_write_f32(
+                    backend,
                     rows,
-                    in_dim: d,
-                    out_dim: cfg.hidden_dim,
-                },
-                scratch.normed.view(),
-                scratch.x_bf16.view(),
-                dense_w.w1.view(),
-                scratch.ffn_hidden.view(),
-            )?;
-            ops::clamped_relu2_f32(
-                backend,
-                rows * cfg.hidden_dim,
-                cfg.clamped_relu2_scale,
-                scratch.ffn_hidden.view(),
-                scratch.ffn_hidden.view(),
-            )?;
-            fast_linear(
-                backend,
-                caps,
-                LinearArgs {
-                    rows,
-                    in_dim: cfg.hidden_dim,
-                    out_dim: d,
-                },
-                scratch.ffn_hidden.view(),
-                scratch.x_bf16.view(),
-                dense_w.w2.view(),
-                scratch.ffn_out.view(),
-            )?;
-            ops::wide_write_f32(
-                backend,
-                rows,
-                d,
-                num_streams,
-                max_forget,
-                &WideWriteViews {
-                    streams: scratch.streams.view(),
-                    update: scratch.ffn_out.view(),
-                    extra_update: None,
-                    write_logit: conn.write_logit.view(),
-                    retention_logit: conn.retention_logit.view(),
-                },
-            )?;
+                    d,
+                    num_streams,
+                    max_forget,
+                    &WideWriteViews {
+                        streams: scratch.streams.view(),
+                        update: scratch.ffn_out.view(),
+                        extra_update: None,
+                        write_logit: conn.write_logit.view(),
+                        retention_logit: conn.retention_logit.view(),
+                    },
+                )?;
+            }
         }
         FfnWeights::Moe {
             conn,
@@ -1723,27 +1800,91 @@ fn run_block(
                 norm.view(),
                 scratch.normed.view(),
             )?;
-            run_shortcut_moe(backend, cfg, moe_w, scratch, rows, caps)?;
-            ops::wide_write_f32(
-                backend,
-                rows,
-                d,
-                num_streams,
-                max_forget,
-                &WideWriteViews {
-                    streams: scratch.streams.view(),
-                    update: scratch.moe_routed_out.view(),
-                    extra_update: Some(scratch.ffn_out.view()),
-                    write_logit: conn.write_logit.view(),
-                    retention_logit: conn.retention_logit.view(),
-                },
-            )?;
+            if forked_moe_side {
+                let moe = cfg.moe.as_ref().expect("checked before fork");
+                let eh = moe.expert_hidden_dim;
+                let ld = moe.expert_latent_dim;
+                // Shared expert on main stream while side stream finishes routed experts.
+                ops::linear_bf16_v8_relu2(
+                    backend,
+                    LinearRelu2Args {
+                        rows,
+                        in_dim: d,
+                        out_dim: eh,
+                        clamp_scale: cfg.clamped_relu2_scale,
+                    },
+                    scratch.normed.view(),
+                    moe_w.shared_w1.view(),
+                    scratch.ffn_hidden.view(),
+                )?;
+                fast_linear(
+                    backend,
+                    caps,
+                    LinearArgs {
+                        rows,
+                        in_dim: eh,
+                        out_dim: d,
+                    },
+                    scratch.ffn_hidden.view(),
+                    scratch.x_bf16.view(),
+                    moe_w.shared_w2.view(),
+                    scratch.ffn_out.view(),
+                )?;
+                backend.join()?;
+                // L2-hot RMSNorm(moe_latent_out) -> fused 8-warp up_proj + wide_write(+shared_out).
+                ops::rmsnorm_bf16(
+                    backend,
+                    NormArgs { rows, dim: ld, eps },
+                    scratch.moe_latent_out.view(),
+                    moe_w.routed_expert_norm.view(),
+                    scratch.moe_latent_normed.view(),
+                )?;
+                ops::linear_bf16_v8_wide_write(
+                    backend,
+                    LinearWideWriteArgs {
+                        rows,
+                        in_dim: ld,
+                        out_dim: d,
+                        num_streams,
+                        has_extra: 1,
+                        max_forget,
+                    },
+                    &LinearWideWriteViews {
+                        x: scratch.moe_latent_normed.view(),
+                        w: moe_w.up_proj.view(),
+                        streams: scratch.streams.view(),
+                        extra_update: Some(scratch.ffn_out.view()),
+                        write_logit: conn.write_logit.view(),
+                        retention_logit: conn.retention_logit.view(),
+                    },
+                )?;
+            } else {
+                run_shortcut_moe(backend, cfg, moe_w, scratch, rows, caps)?;
+                ops::wide_write_f32(
+                    backend,
+                    rows,
+                    d,
+                    num_streams,
+                    max_forget,
+                    &WideWriteViews {
+                        streams: scratch.streams.view(),
+                        update: scratch.moe_routed_out.view(),
+                        extra_update: Some(scratch.ffn_out.view()),
+                        write_logit: conn.write_logit.view(),
+                        retention_logit: conn.retention_logit.view(),
+                    },
+                )?;
+            }
         }
     }
 
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal mixer helper forwards borrowed weights, state, snapshots, and optional fused wide-write target"
+)]
 fn run_gdp(
     backend: &dyn Backend,
     cfg: &NemoChonkConfig,
@@ -1752,6 +1893,7 @@ fn run_gdp(
     snap_target: Option<&GdpBlockSnaps>,
     scratch: &Scratch,
     pass: PassWindow,
+    fused_ww: Option<&WideConnWeights>,
 ) -> CoreResult<()> {
     let rows = pass.rows;
     let caps = pass.caps;
@@ -2081,19 +2223,41 @@ fn run_gdp(
         scratch.gdp_norm_out.view(),
     )?;
 
-    fast_linear(
-        backend,
-        caps,
-        LinearArgs {
-            rows,
-            in_dim: v_out,
-            out_dim: d,
-        },
-        scratch.gdp_norm_out.view(),
-        scratch.x_bf16.view(),
-        w.wo.view(),
-        scratch.mixer_out.view(),
-    )
+    if let Some(conn) = fused_ww {
+        ops::linear_bf16_v8_wide_write(
+            backend,
+            LinearWideWriteArgs {
+                rows,
+                in_dim: v_out,
+                out_dim: d,
+                num_streams: cfg.wide_residual.num_residuals,
+                has_extra: 0,
+                max_forget: cfg.wide_residual.max_forget,
+            },
+            &LinearWideWriteViews {
+                x: scratch.gdp_norm_out.view(),
+                w: w.wo.view(),
+                streams: scratch.streams.view(),
+                extra_update: None,
+                write_logit: conn.write_logit.view(),
+                retention_logit: conn.retention_logit.view(),
+            },
+        )
+    } else {
+        fast_linear(
+            backend,
+            caps,
+            LinearArgs {
+                rows,
+                in_dim: v_out,
+                out_dim: d,
+            },
+            scratch.gdp_norm_out.view(),
+            scratch.x_bf16.view(),
+            w.wo.view(),
+            scratch.mixer_out.view(),
+        )
+    }
 }
 
 fn run_sparse_mqa(
@@ -2103,6 +2267,7 @@ fn run_sparse_mqa(
     st: &MqaSessionState,
     scratch: &Scratch,
     pass: PassWindow,
+    fused_ww: Option<&WideConnWeights>,
 ) -> CoreResult<()> {
     let PassWindow {
         rows,
@@ -2442,18 +2607,147 @@ fn run_sparse_mqa(
             scratch.mqa_attn_out.view(),
         )?;
     }
-    fast_linear(
+    if let Some(conn) = fused_ww {
+        ops::linear_bf16_v8_wide_write(
+            backend,
+            LinearWideWriteArgs {
+                rows,
+                in_dim: q_dim,
+                out_dim: d,
+                num_streams: cfg.wide_residual.num_residuals,
+                has_extra: 0,
+                max_forget: cfg.wide_residual.max_forget,
+            },
+            &LinearWideWriteViews {
+                x: scratch.mqa_attn_out.view(),
+                w: w.wo.view(),
+                streams: scratch.streams.view(),
+                extra_update: None,
+                write_logit: conn.write_logit.view(),
+                retention_logit: conn.retention_logit.view(),
+            },
+        )
+    } else {
+        fast_linear(
+            backend,
+            caps,
+            LinearArgs {
+                rows,
+                in_dim: q_dim,
+                out_dim: d,
+            },
+            scratch.mqa_attn_out.view(),
+            scratch.x_bf16.view(),
+            w.wo.view(),
+            scratch.mixer_out.view(),
+        )
+    }
+}
+
+/// Executes the routed ShortcutMoE path (router + down_proj -> sigmoid routing ->
+/// group planning -> single-launch fused W1+ReLU²+W2 -> split top-k reduction)
+/// into `scratch.moe_latent_out`. Uses buffers strictly disjoint from mixer & shared expert.
+fn run_shortcut_moe_routed_fused(
+    backend: &dyn Backend,
+    cfg: &NemoChonkConfig,
+    w: &MoeFfnWeights,
+    scratch: &Scratch,
+    rows: u32,
+) -> CoreResult<()> {
+    let moe = cfg.moe.as_ref().ok_or_else(|| CoreError::ConfigMissing {
+        key: "moe".to_owned(),
+    })?;
+    let compacted = w.bank.compacted().ok_or(CoreError::Unsupported {
+        what: "compacted MXFP4 bank",
+        backend: "nemochonk",
+    })?;
+    let d = cfg.dim;
+    let eh = moe.expert_hidden_dim;
+    let ld = moe.expert_latent_dim;
+    let total_pairs = rows * moe.num_experts_per_tok;
+    let max_items = total_pairs.min(moe.num_experts + total_pairs / 8).max(1);
+    let k_splits = if rows == 1 {
+        MOE_W1W2_K_SPLITS_MAX
+    } else {
+        6u32.min(MOE_W1W2_K_SPLITS_MAX)
+    };
+
+    ops::linear_bf16_split2(
         backend,
-        caps,
-        LinearArgs {
+        LinearSplit2Args {
             rows,
-            in_dim: q_dim,
-            out_dim: d,
+            in_dim: d,
+            d0: moe.num_experts,
+            d1: ld,
         },
-        scratch.mqa_attn_out.view(),
-        scratch.x_bf16.view(),
-        w.wo.view(),
-        scratch.mixer_out.view(),
+        scratch.shortcut_normed.view(),
+        w.w_gate_down.view(),
+        scratch.router_logits.view(),
+        scratch.moe_latent_in.view(),
+    )?;
+    ops::moe_route_sigmoid_bias(
+        backend,
+        MoeRouteArgs {
+            rows,
+            n_experts: moe.num_experts,
+            top_k: moe.num_experts_per_tok,
+            routed_scale: moe.routed_scale,
+        },
+        scratch.router_logits.view(),
+        w.router_biases.view(),
+        scratch.topk_ids.view(),
+        scratch.topk_weights.view(),
+    )?;
+    ops::moe_plan_groups(
+        backend,
+        MoePlanArgs {
+            rows,
+            top_k: moe.num_experts_per_tok,
+            n_experts: moe.num_experts,
+            max_items,
+        },
+        scratch.topk_ids.view(),
+        scratch.moe_sorted_pairs.view(),
+        scratch.moe_work_items.view(),
+        scratch.moe_num_items.view(),
+    )?;
+    ops::moe_mxfp4_w1w2_fused(
+        backend,
+        MoeW1W2FusedArgs {
+            rows,
+            top_k: moe.num_experts_per_tok,
+            in_dim: ld,
+            out_dim: ld,
+            orig_k_blocks: eh / 32,
+            k_splits,
+            clamp_scale: cfg.clamped_relu2_scale,
+        },
+        max_items,
+        &MoeW1W2FusedViews {
+            input: scratch.moe_latent_in.view(),
+            w1_compact: compacted.w1_compact.view(),
+            s1_compact: compacted.s1_compact.view(),
+            w2_col: compacted.w2_col.view(),
+            s2_blk: compacted.s2_blk.view(),
+            live_blk_idx: compacted.live_blk_idx.view(),
+            meta: compacted.meta.view(),
+            sorted_pairs: scratch.moe_sorted_pairs.view(),
+            items: scratch.moe_work_items.view(),
+            num_items: scratch.moe_num_items.view(),
+            slots_part: scratch.moe_w2_slots.view(),
+        },
+    )?;
+    ops::moe_reduce_topk_split(
+        backend,
+        MoeReduceSplitArgs {
+            rows,
+            top_k: moe.num_experts_per_tok,
+            dim: ld,
+            k_splits,
+        },
+        scratch.moe_w2_slots.view(),
+        scratch.topk_weights.view(),
+        scratch.moe_latent_out.view(),
     )
 }
 

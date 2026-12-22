@@ -42,6 +42,9 @@ pub struct FastCaps {
     pub moe_compact_sparse: bool,
     /// Fused 3-in-1 QKV conv1d + single-launch GDP recurrence with inline snapshots.
     pub gdp_fused_snap: bool,
+    /// Fused mega-kernels (single-launch W1+ReLU²+W2 MoE, fused layer-boundary BF16
+    /// linear+ReLU²/wide-write/RMSNorm-up-wide-write).
+    pub fused_mega: bool,
 }
 
 impl FastCaps {
@@ -70,14 +73,19 @@ impl FastCaps {
                 && has("kernel_nemochonk_lm_head_q4_screen")
                 && has("kernel_nemochonk_lm_head_q4_anchor")
                 && has("kernel_nemochonk_lm_head_q4_collect")
-                && has("kernel_nemochonk_lm_head_q4_refine")
-                && has("kernel_nemochonk_lm_head_q2_screen")
+                && has("kernel_nemochonk_lm_head_q4_refine_p1")
+                && has("kernel_nemochonk_lm_head_q4_refine_p2")
+                && has("kernel_nemochonk_lm_head_q1_screen")
                 && has("kernel_nemochonk_lm_head_q2_refine_p1")
                 && has("kernel_nemochonk_lm_head_q2_refine_p2"),
             moe_compact_sparse: has("kernel_nemochonk_moe_mxfp4_w1_compact_grouped")
                 && has("kernel_nemochonk_moe_mxfp4_w2_colmajor_sparse"),
             gdp_fused_snap: has("kernel_nemochonk_gdp_conv1d_silu_qkv_snap")
                 && has("kernel_nemochonk_gdp_recurrence_snap"),
+            fused_mega: has("kernel_nemochonk_linear_bf16_v8_relu2")
+                && has("kernel_nemochonk_linear_bf16_v8_wide_write")
+                && has("kernel_nemochonk_moe_mxfp4_w1w2_fused")
+                && has("kernel_nemochonk_moe_reduce_topk_split"),
         }
     }
 }
@@ -85,8 +93,14 @@ impl FastCaps {
 /// Number of partial blocks used by two-stage parallel argmax.
 pub const ARGMAX_STAGE1_BLOCKS: u32 = 64;
 
-/// Number of screening blocks used by the 2-bit MTP draft LM head (`1` candidate per block).
-pub const DRAFT_Q2_SCREEN_BLOCKS: u32 = 512;
+/// Number of screening blocks used by the 1-bit MTP draft LM head (`1` candidate per block, `8 × 48 SMs`).
+pub const DRAFT_Q2_SCREEN_BLOCKS: u32 = 384;
+
+/// Number of parallel refinement blocks per row used by `lm_head_q4_greedy`.
+pub const Q4_REFINE_STAGE1_BLOCKS: u32 = 16;
+
+/// Maximum split-K factor used by `moe_mxfp4_w1w2_fused`.
+pub const MOE_W1W2_K_SPLITS_MAX: u32 = 8;
 
 /// Per-row packed int8 activation stride (in `u32` words) used by `lm_head_q4_greedy`.
 pub const LM_XPACK_STRIDE_U32: u32 = 1280;
@@ -2410,6 +2424,10 @@ pub struct LmHeadQ4GreedyViews<'a> {
     pub survivors: DeviceView<'a>,
     /// Scratch: per-row survivor counts (`U32 [rows]`).
     pub surv_count: DeviceView<'a>,
+    /// Scratch: stage-2b partial max values (`F32 [rows, Q4_REFINE_STAGE1_BLOCKS]`).
+    pub part_val: DeviceView<'a>,
+    /// Scratch: stage-2b partial winning indices (`I32 [rows, Q4_REFINE_STAGE1_BLOCKS]`).
+    pub part_idx: DeviceView<'a>,
     /// Output exact greedy token IDs (`I32 [rows]`; `-2` signals rare overflow fallback).
     pub picks: DeviceView<'a>,
 }
@@ -3003,9 +3021,9 @@ pub fn lm_head_q4_greedy(
         ),
     )?;
     backend.run(
-        KernelRef::new(MODULE, "kernel_nemochonk_lm_head_q4_refine"),
+        KernelRef::new(MODULE, "kernel_nemochonk_lm_head_q4_refine_p1"),
         &LaunchArgs::new(
-            Extent3::linear(args.rows),
+            Extent3::new(Q4_REFINE_STAGE1_BLOCKS, args.rows, 1),
             Extent3::linear(256),
             &[
                 KernelArg::Bytes(bytes_of(&c_args)),
@@ -3013,13 +3031,28 @@ pub fn lm_head_q4_greedy(
                 KernelArg::Buffer(views.w_bf16),
                 KernelArg::Buffer(views.survivors),
                 KernelArg::Buffer(views.surv_count),
+                KernelArg::Buffer(views.part_val),
+                KernelArg::Buffer(views.part_idx),
+            ],
+        ),
+    )?;
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_lm_head_q4_refine_p2"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows),
+            Extent3::linear(32),
+            &[
+                KernelArg::Bytes(bytes_of(&c_args)),
+                KernelArg::Buffer(views.surv_count),
+                KernelArg::Buffer(views.part_val),
+                KernelArg::Buffer(views.part_idx),
                 KernelArg::Buffer(views.picks),
             ],
         ),
     )
 }
 
-/// Fast 2-bit MTP draft LM head screening + exact BF16 candidate refinement,
+/// Fast 1-bit binary-sign MTP draft LM head screening + exact BF16 candidate refinement,
 /// writing the winning token ID directly into `views.step_tokens[out_slot]`.
 ///
 /// # Errors
@@ -3032,7 +3065,7 @@ pub fn lm_head_q2_draft(
     views: &LmHeadQ2DraftViews<'_>,
 ) -> CoreResult<()> {
     backend.run(
-        KernelRef::new(MODULE, "kernel_nemochonk_lm_head_q2_screen"),
+        KernelRef::new(MODULE, "kernel_nemochonk_lm_head_q1_screen"),
         &LaunchArgs::new(
             Extent3::linear(DRAFT_Q2_SCREEN_BLOCKS),
             Extent3::linear(256),
@@ -3077,6 +3110,240 @@ pub fn lm_head_q2_draft(
                 KernelArg::Buffer(views.part_val),
                 KernelArg::Buffer(views.part_idx),
                 KernelArg::Buffer(views.step_tokens),
+            ],
+        ),
+    )
+}
+
+// ---- Fused Layer-Boundary & Single-Launch MoE Mega-Kernels -----------------
+
+/// Arguments for `kernel_nemochonk_linear_bf16_v8_relu2`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct LinearRelu2Args {
+    /// Activation rows (`<= 4`).
+    pub rows: u32,
+    /// Input width.
+    pub in_dim: u32,
+    /// Output width.
+    pub out_dim: u32,
+    /// Clamped squared-ReLU clamp scale (`16.0`).
+    pub clamp_scale: f32,
+}
+const _: () = assert!(size_of::<LinearRelu2Args>() == 16);
+
+/// Arguments for `kernel_nemochonk_linear_bf16_v8_wide_write`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct LinearWideWriteArgs {
+    /// Activation rows (`<= 4`).
+    pub rows: u32,
+    /// Input width.
+    pub in_dim: u32,
+    /// Output width (residual hidden dim).
+    pub out_dim: u32,
+    /// Number of wide residual streams.
+    pub num_streams: u32,
+    /// Non-zero when `extra_update` should be summed before writing.
+    pub has_extra: u32,
+    /// Retention maximum forget fraction (`0.1`).
+    pub max_forget: f32,
+}
+const _: () = assert!(size_of::<LinearWideWriteArgs>() == 24);
+
+/// Arguments for `kernel_nemochonk_moe_mxfp4_w1w2_fused`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct MoeW1W2FusedArgs {
+    /// Token rows (`<= 4`).
+    pub rows: u32,
+    /// Active experts per token.
+    pub top_k: u32,
+    /// Latent input dim (`<= 768`, multiple of 32).
+    pub in_dim: u32,
+    /// Latent output dim (`<= 768`, multiple of 8).
+    pub out_dim: u32,
+    /// Original uncompacted W2 K-block count (`expert_hidden_dim / 32`).
+    pub orig_k_blocks: u32,
+    /// Number of parallel K splits across blocks (`1..=MOE_W1W2_K_SPLITS_MAX`).
+    pub k_splits: u32,
+    /// Clamped squared-ReLU clamp scale (`16.0`).
+    pub clamp_scale: f32,
+}
+const _: () = assert!(size_of::<MoeW1W2FusedArgs>() == 28);
+
+/// Arguments for `kernel_nemochonk_moe_reduce_topk_split`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct MoeReduceSplitArgs {
+    /// Token rows.
+    pub rows: u32,
+    /// Active experts per token.
+    pub top_k: u32,
+    /// Latent output dim.
+    pub dim: u32,
+    /// Number of K splits produced by [`moe_mxfp4_w1w2_fused`].
+    pub k_splits: u32,
+}
+const _: () = assert!(size_of::<MoeReduceSplitArgs>() == 16);
+
+/// Buffer views for [`linear_bf16_v8_wide_write`].
+#[derive(Debug)]
+pub struct LinearWideWriteViews<'a> {
+    /// Input activations (`F32 [rows, in_dim]`).
+    pub x: DeviceView<'a>,
+    /// BF16 linear weights (`BF16 [out_dim, in_dim]`).
+    pub w: DeviceView<'a>,
+    /// Wide residual streams updated in place (`F32 [rows, num_streams, out_dim]`).
+    pub streams: DeviceView<'a>,
+    /// Optional second update summed before writing (`F32 [rows, out_dim]`).
+    pub extra_update: Option<DeviceView<'a>>,
+    /// Per-stream write logits (`BF16 [num_streams]`).
+    pub write_logit: DeviceView<'a>,
+    /// Per-stream retention logits (`BF16 [num_streams]`).
+    pub retention_logit: DeviceView<'a>,
+}
+
+/// Buffer views for [`moe_mxfp4_w1w2_fused`].
+#[derive(Debug)]
+pub struct MoeW1W2FusedViews<'a> {
+    /// Latent input activations (`F32 [rows, in_dim]`).
+    pub input: DeviceView<'a>,
+    /// Compacted MXFP4 W1 weights (`U8 [total_live, in_dim / 2]`).
+    pub w1_compact: DeviceView<'a>,
+    /// Compacted MXFP4 W1 scales (`U8 [total_live, in_dim / 32]`).
+    pub s1_compact: DeviceView<'a>,
+    /// Compacted column-major MXFP4 W2 weights (`U8 [total_live, out_dim / 2]`).
+    pub w2_col: DeviceView<'a>,
+    /// Block-major UE8M0 W2 scales (`U8 [n_experts, orig_k_blocks, out_dim]`).
+    pub s2_blk: DeviceView<'a>,
+    /// Per-live-column original 32-col block index (`U8 [total_live]`).
+    pub live_blk_idx: DeviceView<'a>,
+    /// Per-expert `(offset, n_live)` table (`[n_experts]`).
+    pub meta: DeviceView<'a>,
+    /// Sorted pair indices (`U32 [rows * top_k]`).
+    pub sorted_pairs: DeviceView<'a>,
+    /// Grouped work items.
+    pub items: DeviceView<'a>,
+    /// Active work-item count (`U32 [1]`).
+    pub num_items: DeviceView<'a>,
+    /// Split partial latent outputs (`F32 [rows * top_k, k_splits, out_dim]`).
+    pub slots_part: DeviceView<'a>,
+}
+
+/// 8-warp streaming BF16 linear projection + fused Clamped-ReLU² (`rows <= 4`).
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn linear_bf16_v8_relu2(
+    backend: &dyn Backend,
+    args: LinearRelu2Args,
+    x: DeviceView<'_>,
+    w: DeviceView<'_>,
+    out: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_linear_bf16_v8_relu2"),
+        &LaunchArgs::new(
+            Extent3::new(args.out_dim.div_ceil(8), args.rows.div_ceil(4), 1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(x),
+                KernelArg::Buffer(w),
+                KernelArg::Buffer(out),
+            ],
+        ),
+    )
+}
+
+/// 8-warp streaming BF16 linear projection + coalesced in-place wide residual stream write (`rows <= 4`).
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn linear_bf16_v8_wide_write(
+    backend: &dyn Backend,
+    mut args: LinearWideWriteArgs,
+    views: &LinearWideWriteViews<'_>,
+) -> CoreResult<()> {
+    args.has_extra = u32::from(views.extra_update.is_some());
+    let extra = views.extra_update.unwrap_or(views.x);
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_linear_bf16_v8_wide_write"),
+        &LaunchArgs::new(
+            Extent3::new(args.out_dim.div_ceil(8), args.rows.div_ceil(4), 1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.x),
+                KernelArg::Buffer(views.w),
+                KernelArg::Buffer(views.streams),
+                KernelArg::Buffer(extra),
+                KernelArg::Buffer(views.write_logit),
+                KernelArg::Buffer(views.retention_logit),
+            ],
+        ),
+    )
+}
+
+/// Single-launch double-buffered MXFP4 W1 + Clamped-ReLU² + Dynamic-Sparse W2 mega-kernel.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn moe_mxfp4_w1w2_fused(
+    backend: &dyn Backend,
+    args: MoeW1W2FusedArgs,
+    max_items: u32,
+    views: &MoeW1W2FusedViews<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_moe_mxfp4_w1w2_fused"),
+        &LaunchArgs::new(
+            Extent3::new(args.k_splits.max(1), max_items.max(1), 1),
+            Extent3::linear(192),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.input),
+                KernelArg::Buffer(views.w1_compact),
+                KernelArg::Buffer(views.s1_compact),
+                KernelArg::Buffer(views.w2_col),
+                KernelArg::Buffer(views.s2_blk),
+                KernelArg::Buffer(views.live_blk_idx),
+                KernelArg::Buffer(views.meta),
+                KernelArg::Buffer(views.sorted_pairs),
+                KernelArg::Buffer(views.items),
+                KernelArg::Buffer(views.num_items),
+                KernelArg::Buffer(views.slots_part),
+            ],
+        ),
+    )
+}
+
+/// Deterministic weighted sum over split partial slots produced by [`moe_mxfp4_w1w2_fused`].
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn moe_reduce_topk_split(
+    backend: &dyn Backend,
+    args: MoeReduceSplitArgs,
+    slots_part: DeviceView<'_>,
+    topk_weights: DeviceView<'_>,
+    out: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_moe_reduce_topk_split"),
+        &LaunchArgs::new(
+            Extent3::new(args.dim.div_ceil(32).max(1), args.rows, 1),
+            Extent3::linear(32),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(slots_part),
+                KernelArg::Buffer(topk_weights),
+                KernelArg::Buffer(out),
             ],
         ),
     )

@@ -32,10 +32,12 @@ use super::ops::{
     self, ARGMAX_STAGE1_BLOCKS, ArgmaxArgs, BF16_MQA_KV_ROW_BYTES, DRAFT_Q2_SCREEN_BLOCKS,
     EmbedF32Args, FP8_MQA_KV_ROW_BYTES, FastCaps, IDX_TOPK_MULTIBLOCK_MIN_SEQ, IdxKCacheArgs,
     IdxQQuantArgs, IdxScoresArgs, IdxTopkArgs, IdxTopkMbViews, KvWriteDposArgs, LinearArgs,
-    LinearSplit2Args, LinearSplit4Args, LmHeadQ2DraftViews, LmScreenArgs, MQA_SPLITK_SPLITS,
-    MoeGroupedViews, MoePlanArgs, MoeRouteArgs, MoeW1Args, MoeW1CompactArgs, MoeW1CompactViews,
-    MoeW2Args, MoeW2SparseArgs, MoeW2SparseViews, MqaAttnArgs, MqaAttnSplitkArgs, MqaKvWriteArgs,
-    MqaSharedKvArgs, MqaSplitkViews, MtpFuseNormViews, NormArgs, Split4Views, SuppressArgs,
+    LinearRelu2Args, LinearSplit2Args, LinearSplit4Args, LmHeadQ2DraftViews, LmScreenArgs,
+    MOE_W1W2_K_SPLITS_MAX, MQA_SPLITK_SPLITS, MoeGroupedViews, MoePlanArgs, MoeReduceSplitArgs,
+    MoeRouteArgs, MoeW1Args, MoeW1CompactArgs, MoeW1CompactViews, MoeW1W2FusedArgs,
+    MoeW1W2FusedViews, MoeW2Args, MoeW2SparseArgs, MoeW2SparseViews, MqaAttnArgs,
+    MqaAttnSplitkArgs, MqaKvWriteArgs, MqaSharedKvArgs, MqaSplitkViews, MtpFuseNormViews, NormArgs,
+    Split4Views, SuppressArgs,
 };
 use super::weights::{
     ConsolidatedDir, DenseFfnWeights, ExpertStackDesc, IndexerWeights, LmHeadShadows,
@@ -260,7 +262,12 @@ impl MtpScratch {
             topk_weights: alloc_tagged(backend, tag, total_pairs * f32b)?,
             moe_latent_in: alloc_tagged(backend, tag, r * latent_d * f32b)?,
             moe_act: alloc_tagged(backend, tag, total_pairs * expert_h * f32b)?,
-            moe_w2_slots: alloc_tagged(backend, tag, total_pairs * latent_d * f32b)?,
+            moe_w2_slots: alloc_tagged(
+                backend,
+                tag,
+                (total_pairs * latent_d * f32b)
+                    .max(4 * top_k * u64::from(MOE_W1W2_K_SPLITS_MAX) * latent_d * f32b),
+            )?,
             moe_latent_out: alloc_tagged(backend, tag, r * latent_d * f32b)?,
             moe_latent_normed: alloc_tagged(backend, tag, r * latent_d * f32b)?,
             moe_routed_out: alloc_tagged(backend, tag, r * d * f32b)?,
@@ -1180,18 +1187,130 @@ impl NemoChonkMtpDrafter {
         let count = rows * d;
         let row_bytes = u64::from(d) * 4;
 
-        // Save pre-attention residual for `shortcut_moe`.
+        // Check if ShortcutMoE routed experts can run overlapped on the side stream
+        // while main stream executes Sparse MQA + shared expert.
+        let mut forked_moe_side = false;
         if need_layer_out && self.mtp.shortcut_moe {
-            self.backend.copy_d2d(
-                self.scratch
-                    .shortcut_in
-                    .view()
-                    .slice(0, u64::from(rows) * row_bytes)?,
-                self.scratch
-                    .residual
-                    .view()
-                    .slice(0, u64::from(rows) * row_bytes)?,
-            )?;
+            if rows <= 4
+                && self.caps.fused_mega
+                && self.caps.linear_v8
+                && let MtpFfnWeights::Moe(moe_w) = &self.weights.layers[layer_idx].ffn
+                && let Some(sc_norm) = &moe_w.shortcut_pre_norm
+                && let Some(compacted) = moe_w.bank.compacted()
+                && let Some(moe_cfg) = &self.cfg.moe
+                && moe_cfg.expert_latent_dim <= 768
+                && moe_cfg.expert_latent_dim.is_multiple_of(32)
+            {
+                let ne = moe_cfg.num_experts;
+                let top_k = moe_cfg.num_experts_per_tok;
+                let ld = moe_cfg.expert_latent_dim;
+                let eh = moe_cfg.expert_hidden_dim;
+                let total_pairs = rows * top_k;
+                let max_items = total_pairs.min(ne + total_pairs / 8).max(1);
+                let k_splits = if rows == 1 {
+                    MOE_W1W2_K_SPLITS_MAX
+                } else {
+                    6u32.min(MOE_W1W2_K_SPLITS_MAX)
+                };
+                ops::rmsnorm_bf16(
+                    self.backend.as_ref(),
+                    NormArgs { rows, dim: d, eps },
+                    self.scratch.residual.view(),
+                    sc_norm.view(),
+                    self.scratch.routed_in.view(),
+                )?;
+                self.backend.fork()?;
+                ops::linear_bf16_split2(
+                    self.backend.as_ref(),
+                    LinearSplit2Args {
+                        rows,
+                        in_dim: d,
+                        d0: ne,
+                        d1: ld,
+                    },
+                    self.scratch.routed_in.view(),
+                    moe_w.w_gate_down.view(),
+                    self.scratch.router_logits.view(),
+                    self.scratch.moe_latent_in.view(),
+                )?;
+                ops::moe_route_sigmoid_bias(
+                    self.backend.as_ref(),
+                    MoeRouteArgs {
+                        rows,
+                        n_experts: ne,
+                        top_k,
+                        routed_scale: moe_cfg.routed_scale,
+                    },
+                    self.scratch.router_logits.view(),
+                    moe_w.router_biases.view(),
+                    self.scratch.topk_ids.view(),
+                    self.scratch.topk_weights.view(),
+                )?;
+                ops::moe_plan_groups(
+                    self.backend.as_ref(),
+                    MoePlanArgs {
+                        rows,
+                        top_k,
+                        n_experts: ne,
+                        max_items,
+                    },
+                    self.scratch.topk_ids.view(),
+                    self.scratch.moe_sorted_pairs.view(),
+                    self.scratch.moe_work_items.view(),
+                    self.scratch.moe_num_items.view(),
+                )?;
+                ops::moe_mxfp4_w1w2_fused(
+                    self.backend.as_ref(),
+                    MoeW1W2FusedArgs {
+                        rows,
+                        top_k,
+                        in_dim: ld,
+                        out_dim: ld,
+                        orig_k_blocks: eh / 32,
+                        k_splits,
+                        clamp_scale: self.cfg.clamped_relu2_scale,
+                    },
+                    max_items,
+                    &MoeW1W2FusedViews {
+                        input: self.scratch.moe_latent_in.view(),
+                        w1_compact: compacted.w1_compact.view(),
+                        s1_compact: compacted.s1_compact.view(),
+                        w2_col: compacted.w2_col.view(),
+                        s2_blk: compacted.s2_blk.view(),
+                        live_blk_idx: compacted.live_blk_idx.view(),
+                        meta: compacted.meta.view(),
+                        sorted_pairs: self.scratch.moe_sorted_pairs.view(),
+                        items: self.scratch.moe_work_items.view(),
+                        num_items: self.scratch.moe_num_items.view(),
+                        slots_part: self.scratch.moe_w2_slots.view(),
+                    },
+                )?;
+                ops::moe_reduce_topk_split(
+                    self.backend.as_ref(),
+                    MoeReduceSplitArgs {
+                        rows,
+                        top_k,
+                        dim: ld,
+                        k_splits,
+                    },
+                    self.scratch.moe_w2_slots.view(),
+                    self.scratch.topk_weights.view(),
+                    self.scratch.moe_latent_out.view(),
+                )?;
+                self.backend.resume()?;
+                forked_moe_side = true;
+            } else {
+                self.backend.copy_d2d(
+                    self.scratch
+                        .shortcut_in
+                        .view()
+                        .slice(0, u64::from(rows) * row_bytes)?,
+                    self.scratch
+                        .residual
+                        .view()
+                        .slice(0, u64::from(rows) * row_bytes)?,
+                )?;
+            }
         }
 
         // Pre-attention RMSNorm.
@@ -1275,6 +1394,59 @@ impl NemoChonkMtpDrafter {
                     .ok_or_else(|| CoreError::ConfigMissing {
                         key: "moe".to_owned(),
                     })?;
+                let eh = moe_cfg.expert_hidden_dim;
+                let ld = moe_cfg.expert_latent_dim;
+                if forked_moe_side {
+                    ops::linear_bf16_v8_relu2(
+                        self.backend.as_ref(),
+                        LinearRelu2Args {
+                            rows,
+                            in_dim: d,
+                            out_dim: eh,
+                            clamp_scale: self.cfg.clamped_relu2_scale,
+                        },
+                        self.scratch.normed.view(),
+                        moe_w.shared_w1.view(),
+                        self.scratch.ffn_hidden.view(),
+                    )?;
+                    self.mtp_linear(
+                        LinearArgs {
+                            rows,
+                            in_dim: eh,
+                            out_dim: d,
+                        },
+                        self.scratch.ffn_hidden.view(),
+                        moe_w.shared_w2.view(),
+                        self.scratch.ffn_out.view(),
+                    )?;
+                    self.backend.join()?;
+                    ops::rmsnorm_bf16(
+                        self.backend.as_ref(),
+                        NormArgs { rows, dim: ld, eps },
+                        self.scratch.moe_latent_out.view(),
+                        moe_w.routed_expert_norm.view(),
+                        self.scratch.moe_latent_normed.view(),
+                    )?;
+                    self.mtp_linear(
+                        LinearArgs {
+                            rows,
+                            in_dim: ld,
+                            out_dim: d,
+                        },
+                        self.scratch.moe_latent_normed.view(),
+                        moe_w.up_proj.view(),
+                        self.scratch.moe_routed_out.view(),
+                    )?;
+                    ops::add3_f32(
+                        self.backend.as_ref(),
+                        count,
+                        self.scratch.residual.view(),
+                        self.scratch.moe_routed_out.view(),
+                        self.scratch.ffn_out.view(),
+                        self.scratch.residual.view(),
+                    )?;
+                    return Ok(());
+                }
                 if let Some(sc_norm) = &moe_w.shortcut_pre_norm {
                     ops::rmsnorm_bf16(
                         self.backend.as_ref(),

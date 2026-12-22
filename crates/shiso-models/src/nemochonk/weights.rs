@@ -1014,7 +1014,7 @@ pub fn load_weights(
     };
 
     let caps = FastCaps::probe(backend.as_ref());
-    let lm_shadows = if caps.lm_head_screen && cfg.dim.is_multiple_of(64) && cfg.dim <= 3072 {
+    let lm_shadows = if caps.lm_head_screen && cfg.dim.is_multiple_of(128) && cfg.dim <= 3072 {
         let lm_view = output
             .as_ref()
             .map_or_else(|| tok_embeddings.view(), DeviceBuffer::view);
@@ -1022,8 +1022,8 @@ pub fn load_weights(
         let q4 = alloc_tagged(backend, MemTag::WeightsHead, (v * (d / 2)).max(4))?;
         let s4 = alloc_tagged(backend, MemTag::WeightsHead, (v * n_blk * 2).max(4))?;
         let err_norm = alloc_tagged(backend, MemTag::WeightsHead, (v * 8).max(8))?;
-        let q2 = alloc_tagged(backend, MemTag::WeightsHead, (v * (d / 4)).max(4))?;
-        let s2 = alloc_tagged(backend, MemTag::WeightsHead, (v * n_blk * 2).max(4))?;
+        let q2 = alloc_tagged(backend, MemTag::WeightsHead, (v * (d / 8)).max(4))?;
+        let s2 = alloc_tagged(backend, MemTag::WeightsHead, (v * 2).max(4))?;
         ops::lm_head_pack_shadows(
             backend.as_ref(),
             LmPackArgs {
