@@ -930,6 +930,17 @@ impl NemoChonkModel {
         }
         let t0 = Instant::now();
         let mut st_dir = ConsolidatedDir::open_model(dir)?;
+        if let Some(sidecar) = st_dir.abliteration_sidecar() {
+            sidecar.validate_for_config(&config)?;
+            tracing::info!(
+                blocks = sidecar.blocks,
+                block_range = format_args!("{}..={}", sidecar.min_block, sidecar.max_block),
+                dim = sidecar.dim,
+                rank = sidecar.rank,
+                tensors = sidecar.tensor_count,
+                "validated abliteration_edit.safetensors provenance sidecar; edit is already baked into consolidated shards and is not re-applied"
+            );
+        }
         st_dir.configure(&backend, &config, spec_k > 0, policy)?;
         let weights = load_weights(&backend, &st_dir, &config)?;
         let (mtp, gdp_snaps) = if spec_k > 0 {

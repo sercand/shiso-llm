@@ -13,7 +13,7 @@
     reason = "checkpoint weight loader maps exact tensor names to typed device buffers"
 )]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,11 +24,64 @@ use shiso_modelfile::st_header::{RawTensor, Shard, StDType};
 use super::config::{BlockSpec, FfnKind, MixerKind, NemoChonkConfig};
 use super::ops::{self, FastCaps, LmHeadPackViews, LmPackArgs};
 
+/// Optional directional-ablation provenance sidecar shipped beside consolidated
+/// shards in abliterated checkpoints.
+///
+/// The directional-ablation transform (`W' = W - B diag(s) B^T W`) is already
+/// baked into the dense residual writers of the consolidated shards
+/// (`attention.wo`, `shared_experts.w2`, `routed_expert_up_proj`,
+/// `ffn.ffn.w2`). This sidecar is validated when present and intentionally
+/// never opened as a weight shard or re-applied at load time.
+pub const ABLITERATION_EDIT_FILE: &str = "abliteration_edit.safetensors";
+
+/// Validated metadata summary of an optional [`ABLITERATION_EDIT_FILE`]
+/// provenance sidecar found beside consolidated checkpoint shards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbliterationSidecar {
+    /// Total tensor entries stored in the sidecar (`2 * blocks`).
+    pub tensor_count: usize,
+    /// Number of transformer blocks recorded in the sidecar.
+    pub blocks: usize,
+    /// Lowest block index covered (inclusive).
+    pub min_block: usize,
+    /// Highest block index covered (inclusive).
+    pub max_block: usize,
+    /// Residual stream dimension (`B.<block>` row count).
+    pub dim: u64,
+    /// Orthonormal basis rank (`B.<block>` column count and `s.<block>` length).
+    pub rank: u64,
+}
+
+impl AbliterationSidecar {
+    /// Verifies that the sidecar's residual dimension and covered block range
+    /// fit `cfg`.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::InvalidValue`] if `dim != cfg.dim` or `max_block >= cfg.blocks.len()`.
+    pub fn validate_for_config(&self, cfg: &NemoChonkConfig) -> CoreResult<()> {
+        if self.dim != u64::from(cfg.dim) || self.max_block >= cfg.blocks.len() {
+            return Err(CoreError::InvalidValue {
+                key: ABLITERATION_EDIT_FILE,
+                value: format!(
+                    "sidecar geometry (dim={}, max_block={}) does not match checkpoint (dim={}, blocks={})",
+                    self.dim,
+                    self.max_block,
+                    cfg.dim,
+                    cfg.blocks.len()
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Multi-shard safetensors directory reader.
 pub struct ConsolidatedDir {
     pub(super) shards: Vec<Shard>,
     pub(super) pool: Option<Arc<super::stream::Pool>>,
     index: HashMap<String, (usize, StDType, Vec<u64>, [u64; 2])>,
+    abliteration_sidecar: Option<AbliterationSidecar>,
 }
 
 impl std::fmt::Debug for ConsolidatedDir {
@@ -37,6 +90,7 @@ impl std::fmt::Debug for ConsolidatedDir {
             .field("shards", &self.shards.len())
             .field("pool", &self.pool)
             .field("tensors", &self.index.len())
+            .field("abliteration_sidecar", &self.abliteration_sidecar)
             .finish()
     }
 }
@@ -82,6 +136,20 @@ impl ConsolidatedDir {
             let mut unique: Vec<String> = doc.weight_map.into_values().collect();
             unique.sort();
             unique.dedup();
+            if unique.is_empty() {
+                return Err(CoreError::InvalidValue {
+                    key: "safetensors.index.json",
+                    value: "weight_map is empty".to_owned(),
+                });
+            }
+            if unique.iter().any(|name| name == ABLITERATION_EDIT_FILE) {
+                return Err(CoreError::InvalidValue {
+                    key: "safetensors.index.json",
+                    value: format!(
+                        "{ABLITERATION_EDIT_FILE} is a provenance sidecar and must not appear in weight_map"
+                    ),
+                });
+            }
             unique.into_iter().map(|name| dir.join(name)).collect()
         } else {
             let candidates = [
@@ -99,7 +167,9 @@ impl ConsolidatedDir {
             })?;
             vec![found]
         };
-        Self::open_files(&shard_paths)
+        let mut opened = Self::open_files(&shard_paths)?;
+        opened.abliteration_sidecar = inspect_abliteration_sidecar(dir)?;
+        Ok(opened)
     }
 
     fn open_files(paths: &[PathBuf]) -> CoreResult<Self> {
@@ -126,7 +196,15 @@ impl ConsolidatedDir {
             shards,
             index,
             pool: None,
+            abliteration_sidecar: None,
         })
+    }
+
+    /// Returns the validated [`AbliterationSidecar`] summary when
+    /// [`ABLITERATION_EDIT_FILE`] is present in the checkpoint directory.
+    #[must_use]
+    pub const fn abliteration_sidecar(&self) -> Option<AbliterationSidecar> {
+        self.abliteration_sidecar
     }
 
     /// Returns `true` if `name` is present in the opened shards.
@@ -1094,4 +1172,584 @@ pub fn load_weights(
         output,
         lm_shadows,
     })
+}
+
+/// Validates [`ABLITERATION_EDIT_FILE`] when present beside consolidated
+/// shards; returns `Ok(None)` when the checkpoint directory carries no
+/// abliteration sidecar.
+///
+/// The sidecar holds per-block orthonormal basis matrices `B.<block>`
+/// (`F32 [dim, rank]`) and ablation strengths `s.<block>` (`F32 [rank]`)
+/// describing the directional-ablation edit already baked into the consolidated
+/// shards. Validating the schema ensures a corrupt download or an unrecognized
+/// sidecar format fails loudly rather than being silently ignored, while the
+/// sidecar mapping is dropped immediately and never merged into model weights.
+fn inspect_abliteration_sidecar(dir: &Path) -> CoreResult<Option<AbliterationSidecar>> {
+    let sidecar_path = dir.join(ABLITERATION_EDIT_FILE);
+    if !sidecar_path.is_file() {
+        return Ok(None);
+    }
+
+    let (shard, raw_tensors): (Shard, Vec<(String, RawTensor)>) =
+        Shard::open_untagged(&sidecar_path).map_err(|err| CoreError::InvalidValue {
+            key: ABLITERATION_EDIT_FILE,
+            value: format!("{}: {err}", sidecar_path.display()),
+        })?;
+    if raw_tensors.is_empty() {
+        return Err(CoreError::InvalidValue {
+            key: ABLITERATION_EDIT_FILE,
+            value: "sidecar contains no tensors".to_owned(),
+        });
+    }
+
+    let mut bases: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
+    let mut strengths: BTreeMap<usize, u64> = BTreeMap::new();
+
+    for (name, rt) in &raw_tensors {
+        let dtype = rt
+            .parsed_dtype(name)
+            .map_err(|err| CoreError::InvalidValue {
+                key: ABLITERATION_EDIT_FILE,
+                value: err.to_string(),
+            })?;
+        if dtype != StDType::F32 {
+            return Err(CoreError::InvalidValue {
+                key: ABLITERATION_EDIT_FILE,
+                value: format!("{name}: expected F32, got {dtype:?}"),
+            });
+        }
+        let payload = shard
+            .payload(rt.data_offsets[0], rt.data_offsets[1])
+            .map_err(|err| CoreError::InvalidValue {
+                key: ABLITERATION_EDIT_FILE,
+                value: format!("{name}: {err}"),
+            })?;
+
+        if let Some(rest) = name.strip_prefix("B.") {
+            let blk: usize = rest.parse().map_err(|_| CoreError::InvalidValue {
+                key: ABLITERATION_EDIT_FILE,
+                value: format!("{name}: invalid block index"),
+            })?;
+            if rt.shape.len() != 2 || rt.shape[0] == 0 || rt.shape[1] == 0 {
+                return Err(CoreError::InvalidValue {
+                    key: ABLITERATION_EDIT_FILE,
+                    value: format!("{name}: expected 2D [dim, rank], got {:?}", rt.shape),
+                });
+            }
+            let expected_bytes = rt.shape[0]
+                .checked_mul(rt.shape[1])
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| CoreError::InvalidValue {
+                    key: ABLITERATION_EDIT_FILE,
+                    value: format!("{name}: shape byte-size overflow"),
+                })?;
+            if payload.len() as u64 != expected_bytes {
+                return Err(CoreError::InvalidValue {
+                    key: ABLITERATION_EDIT_FILE,
+                    value: format!(
+                        "{name}: payload length {} != expected {expected_bytes}",
+                        payload.len()
+                    ),
+                });
+            }
+            bases.insert(blk, (rt.shape[0], rt.shape[1]));
+        } else if let Some(rest) = name.strip_prefix("s.") {
+            let blk: usize = rest.parse().map_err(|_| CoreError::InvalidValue {
+                key: ABLITERATION_EDIT_FILE,
+                value: format!("{name}: invalid block index"),
+            })?;
+            if rt.shape.len() != 1 || rt.shape[0] == 0 {
+                return Err(CoreError::InvalidValue {
+                    key: ABLITERATION_EDIT_FILE,
+                    value: format!("{name}: expected 1D [rank], got {:?}", rt.shape),
+                });
+            }
+            let expected_bytes =
+                rt.shape[0]
+                    .checked_mul(4)
+                    .ok_or_else(|| CoreError::InvalidValue {
+                        key: ABLITERATION_EDIT_FILE,
+                        value: format!("{name}: shape byte-size overflow"),
+                    })?;
+            if payload.len() as u64 != expected_bytes {
+                return Err(CoreError::InvalidValue {
+                    key: ABLITERATION_EDIT_FILE,
+                    value: format!(
+                        "{name}: payload length {} != expected {expected_bytes}",
+                        payload.len()
+                    ),
+                });
+            }
+            for chunk in payload.chunks_exact(4) {
+                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if !v.is_finite() {
+                    return Err(CoreError::InvalidValue {
+                        key: ABLITERATION_EDIT_FILE,
+                        value: format!("{name}: non-finite ablation strength {v}"),
+                    });
+                }
+            }
+            strengths.insert(blk, rt.shape[0]);
+        } else {
+            return Err(CoreError::InvalidValue {
+                key: ABLITERATION_EDIT_FILE,
+                value: format!("unexpected tensor {name:?} (expected B.<block> or s.<block>)"),
+            });
+        }
+    }
+
+    if bases.is_empty() || bases.len() != strengths.len() {
+        return Err(CoreError::InvalidValue {
+            key: ABLITERATION_EDIT_FILE,
+            value: format!(
+                "mismatched B/s tensor counts ({} bases vs {} strengths)",
+                bases.len(),
+                strengths.len()
+            ),
+        });
+    }
+
+    let (&min_block, &(dim, rank)) =
+        bases.iter().next().ok_or_else(|| CoreError::InvalidValue {
+            key: ABLITERATION_EDIT_FILE,
+            value: "no basis tensors found".to_owned(),
+        })?;
+    let (&max_block, _) = bases
+        .iter()
+        .next_back()
+        .ok_or_else(|| CoreError::InvalidValue {
+            key: ABLITERATION_EDIT_FILE,
+            value: "no basis tensors found".to_owned(),
+        })?;
+
+    for (&blk, &(b_dim, b_rank)) in &bases {
+        let Some(&s_rank) = strengths.get(&blk) else {
+            return Err(CoreError::InvalidValue {
+                key: ABLITERATION_EDIT_FILE,
+                value: format!("missing matching s.{blk} tensor for B.{blk}"),
+            });
+        };
+        if b_dim != dim || b_rank != rank || s_rank != rank {
+            return Err(CoreError::InvalidValue {
+                key: ABLITERATION_EDIT_FILE,
+                value: format!(
+                    "block {blk} shape mismatch: B.{blk}=[{b_dim}, {b_rank}], s.{blk}=[{s_rank}] (expected dim={dim}, rank={rank})"
+                ),
+            });
+        }
+    }
+
+    Ok(Some(AbliterationSidecar {
+        tensor_count: raw_tensors.len(),
+        blocks: bases.len(),
+        min_block,
+        max_block,
+        dim,
+        rank,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_safetensors(path: &Path, entries: &[(&str, &str, &[u64], &[u8])]) {
+        let mut header = serde_json::Map::new();
+        let mut payload = Vec::new();
+        for &(name, dtype, shape, bytes) in entries {
+            let start = payload.len();
+            payload.extend_from_slice(bytes);
+            let end = payload.len();
+            let mut obj = serde_json::Map::new();
+            obj.insert("dtype".to_owned(), serde_json::json!(dtype));
+            obj.insert("shape".to_owned(), serde_json::json!(shape));
+            obj.insert("data_offsets".to_owned(), serde_json::json!([start, end]));
+            header.insert(name.to_owned(), serde_json::Value::Object(obj));
+        }
+        let header_bytes = serde_json::to_vec(&header).expect("serialize safetensors header");
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        out.extend_from_slice(&payload);
+        std::fs::write(path, out).expect("write safetensors");
+    }
+
+    fn write_minimal_indexed_dir(dir: &Path) -> Vec<u8> {
+        let w_bytes: Vec<u8> = [
+            0x3F80_u16, 0xBF80, 0x4000, 0xC000, 0x3F00, 0xBF00, 0x4040, 0xC040,
+        ]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+        write_safetensors(
+            &dir.join("consolidated-00001-of-00001.safetensors"),
+            &[("layers.14.attention.wo.weight", "BF16", &[4, 2], &w_bytes)],
+        );
+        let idx = serde_json::json!({
+            "weight_map": {
+                "layers.14.attention.wo.weight": "consolidated-00001-of-00001.safetensors"
+            }
+        });
+        std::fs::write(
+            dir.join("consolidated.safetensors.index.json"),
+            serde_json::to_vec(&idx).expect("serialize index"),
+        )
+        .expect("write index");
+        w_bytes
+    }
+
+    fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+        vals.iter().copied().flat_map(f32::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn open_model_validates_abliteration_sidecar_without_loading_or_reapplying() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let w_bytes = write_minimal_indexed_dir(tmp.path());
+
+        let basis = f32_bytes(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+        let strength = f32_bytes(&[1.15, 1.15, 1.15]);
+        write_safetensors(
+            &tmp.path().join(ABLITERATION_EDIT_FILE),
+            &[
+                ("B.8", "F32", &[4, 3], &basis),
+                ("s.8", "F32", &[3], &strength),
+            ],
+        );
+
+        let dir = ConsolidatedDir::open_model(tmp.path()).expect("open_model with sidecar");
+        assert_eq!(
+            dir.abliteration_sidecar(),
+            Some(AbliterationSidecar {
+                tensor_count: 2,
+                blocks: 1,
+                min_block: 8,
+                max_block: 8,
+                dim: 4,
+                rank: 3,
+            })
+        );
+        assert!(
+            !dir.contains("B.8"),
+            "sidecar basis must not enter model index"
+        );
+        assert!(
+            !dir.contains("s.8"),
+            "sidecar strength must not enter model index"
+        );
+        let (_, _, loaded_bytes) = dir
+            .tensor_checked("layers.14.attention.wo.weight", StDType::Bf16, &[4, 2])
+            .expect("weight present");
+        assert_eq!(
+            loaded_bytes,
+            w_bytes.as_slice(),
+            "already-baked consolidated weights must be borrowed bit-exact without re-applying the sidecar"
+        );
+    }
+
+    #[test]
+    fn open_model_without_abliteration_sidecar_reports_none() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        write_minimal_indexed_dir(tmp.path());
+        let dir = ConsolidatedDir::open_model(tmp.path()).expect("open_model");
+        assert_eq!(dir.abliteration_sidecar(), None);
+        assert!(dir.contains("layers.14.attention.wo.weight"));
+    }
+
+    #[test]
+    fn open_model_rejects_malformed_or_unexpected_abliteration_sidecar() {
+        // 1. Corrupt / truncated safetensors bytes
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            write_minimal_indexed_dir(tmp.path());
+            std::fs::write(tmp.path().join(ABLITERATION_EDIT_FILE), b"not-safetensors")
+                .expect("write corrupt sidecar");
+            let err =
+                ConsolidatedDir::open_model(tmp.path()).expect_err("corrupt sidecar must fail");
+            assert!(matches!(
+                err,
+                CoreError::InvalidValue {
+                    key: ABLITERATION_EDIT_FILE,
+                    ..
+                }
+            ));
+        }
+
+        // 2. Unexpected tensor name (e.g. model weight inside sidecar)
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            write_minimal_indexed_dir(tmp.path());
+            let vals = f32_bytes(&[1.0; 8]);
+            write_safetensors(
+                &tmp.path().join(ABLITERATION_EDIT_FILE),
+                &[("layers.14.attention.wo.weight", "F32", &[4, 2], &vals)],
+            );
+            let err =
+                ConsolidatedDir::open_model(tmp.path()).expect_err("unexpected tensor must fail");
+            assert!(matches!(
+                err,
+                CoreError::InvalidValue {
+                    key: ABLITERATION_EDIT_FILE,
+                    ..
+                }
+            ));
+        }
+
+        // 3. Wrong dtype (BF16 instead of F32)
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            write_minimal_indexed_dir(tmp.path());
+            let b_bytes = vec![0u8; 4 * 3 * 2];
+            let s_bytes = f32_bytes(&[1.15; 3]);
+            write_safetensors(
+                &tmp.path().join(ABLITERATION_EDIT_FILE),
+                &[
+                    ("B.8", "BF16", &[4, 3], &b_bytes),
+                    ("s.8", "F32", &[3], &s_bytes),
+                ],
+            );
+            let err = ConsolidatedDir::open_model(tmp.path()).expect_err("BF16 sidecar must fail");
+            assert!(matches!(
+                err,
+                CoreError::InvalidValue {
+                    key: ABLITERATION_EDIT_FILE,
+                    ..
+                }
+            ));
+        }
+
+        // 4. Missing paired s.<block>
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            write_minimal_indexed_dir(tmp.path());
+            let basis = f32_bytes(&[0.0; 12]);
+            write_safetensors(
+                &tmp.path().join(ABLITERATION_EDIT_FILE),
+                &[("B.8", "F32", &[4, 3], &basis)],
+            );
+            let err = ConsolidatedDir::open_model(tmp.path()).expect_err("unpaired B.8 must fail");
+            assert!(matches!(
+                err,
+                CoreError::InvalidValue {
+                    key: ABLITERATION_EDIT_FILE,
+                    ..
+                }
+            ));
+        }
+
+        // 5. Rank mismatch between B.<block> and s.<block>
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            write_minimal_indexed_dir(tmp.path());
+            let basis = f32_bytes(&[0.0; 12]);
+            let strength = f32_bytes(&[1.15, 1.15]);
+            write_safetensors(
+                &tmp.path().join(ABLITERATION_EDIT_FILE),
+                &[
+                    ("B.8", "F32", &[4, 3], &basis),
+                    ("s.8", "F32", &[2], &strength),
+                ],
+            );
+            let err = ConsolidatedDir::open_model(tmp.path()).expect_err("rank mismatch must fail");
+            assert!(matches!(
+                err,
+                CoreError::InvalidValue {
+                    key: ABLITERATION_EDIT_FILE,
+                    ..
+                }
+            ));
+        }
+
+        // 6. Non-finite ablation strength
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            write_minimal_indexed_dir(tmp.path());
+            let basis = f32_bytes(&[0.0; 12]);
+            let strength = f32_bytes(&[1.15, f32::NAN, 1.15]);
+            write_safetensors(
+                &tmp.path().join(ABLITERATION_EDIT_FILE),
+                &[
+                    ("B.8", "F32", &[4, 3], &basis),
+                    ("s.8", "F32", &[3], &strength),
+                ],
+            );
+            let err = ConsolidatedDir::open_model(tmp.path()).expect_err("NaN strength must fail");
+            assert!(matches!(
+                err,
+                CoreError::InvalidValue {
+                    key: ABLITERATION_EDIT_FILE,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn open_model_rejects_missing_or_malformed_index_and_shards() {
+        // 1. Directory containing only abliteration_edit.safetensors (missing consolidated shards)
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let basis = f32_bytes(&[0.0; 12]);
+            let strength = f32_bytes(&[1.15; 3]);
+            write_safetensors(
+                &tmp.path().join(ABLITERATION_EDIT_FILE),
+                &[
+                    ("B.8", "F32", &[4, 3], &basis),
+                    ("s.8", "F32", &[3], &strength),
+                ],
+            );
+            let err =
+                ConsolidatedDir::open_model(tmp.path()).expect_err("sidecar-only dir must fail");
+            assert!(matches!(err, CoreError::InvalidValue { key: "model", .. }));
+        }
+
+        // 2. Malformed consolidated.safetensors.index.json
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            std::fs::write(
+                tmp.path().join("consolidated.safetensors.index.json"),
+                "{bad json",
+            )
+            .expect("write bad index");
+            let err =
+                ConsolidatedDir::open_model(tmp.path()).expect_err("malformed index must fail");
+            assert!(matches!(
+                err,
+                CoreError::InvalidValue {
+                    key: "safetensors.index.json",
+                    ..
+                }
+            ));
+        }
+
+        // 3. Empty weight_map
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            std::fs::write(
+                tmp.path().join("consolidated.safetensors.index.json"),
+                r#"{"weight_map":{}}"#,
+            )
+            .expect("write empty index");
+            let err =
+                ConsolidatedDir::open_model(tmp.path()).expect_err("empty weight_map must fail");
+            assert!(matches!(
+                err,
+                CoreError::InvalidValue {
+                    key: "safetensors.index.json",
+                    ..
+                }
+            ));
+        }
+
+        // 4. Index referencing a missing shard file
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            std::fs::write(
+                tmp.path().join("consolidated.safetensors.index.json"),
+                r#"{"weight_map":{"tok_embeddings.weight":"consolidated-00001-of-00004.safetensors"}}"#,
+            )
+            .expect("write missing-shard index");
+            let err = ConsolidatedDir::open_model(tmp.path()).expect_err("missing shard must fail");
+            assert!(matches!(
+                err,
+                CoreError::InvalidValue {
+                    key: "safetensors",
+                    ..
+                }
+            ));
+        }
+
+        // 5. Index erroneously referencing abliteration_edit.safetensors
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            std::fs::write(
+                tmp.path().join("consolidated.safetensors.index.json"),
+                r#"{"weight_map":{"B.8":"abliteration_edit.safetensors"}}"#,
+            )
+            .expect("write sidecar-in-index");
+            let err = ConsolidatedDir::open_model(tmp.path())
+                .expect_err("sidecar in weight_map must fail");
+            assert!(matches!(
+                err,
+                CoreError::InvalidValue {
+                    key: "safetensors.index.json",
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn abliteration_sidecar_validates_against_config_geometry() {
+        let cfg = NemoChonkConfig::from_json_str(super::super::config::tests::MINIMAL_PARAMS)
+            .expect("parse minimal config");
+        // MINIMAL_PARAMS has dim=64, blocks.len()=3 (indices 0..=2).
+        let ok = AbliterationSidecar {
+            tensor_count: 4,
+            blocks: 2,
+            min_block: 1,
+            max_block: 2,
+            dim: 64,
+            rank: 3,
+        };
+        ok.validate_for_config(&cfg)
+            .expect("matching geometry passes");
+
+        let bad_dim = AbliterationSidecar { dim: 3072, ..ok };
+        assert!(matches!(
+            bad_dim.validate_for_config(&cfg),
+            Err(CoreError::InvalidValue {
+                key: ABLITERATION_EDIT_FILE,
+                ..
+            })
+        ));
+
+        let bad_block = AbliterationSidecar { max_block: 3, ..ok };
+        assert!(matches!(
+            bad_block.validate_for_config(&cfg),
+            Err(CoreError::InvalidValue {
+                key: ABLITERATION_EDIT_FILE,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires SHISO_TEST_MODEL_NEMOCHONK pointing at a local checkpoint"]
+    #[expect(
+        clippy::print_stderr,
+        reason = "checkpoint test reports skip reason on stderr per AGENTS.md"
+    )]
+    fn real_checkpoint_opens_consolidated_dir_and_validates_sidecar() {
+        let Ok(dir_str) = std::env::var("SHISO_TEST_MODEL_NEMOCHONK") else {
+            eprintln!(
+                "skipping real_checkpoint_opens_consolidated_dir_and_validates_sidecar: SHISO_TEST_MODEL_NEMOCHONK unset"
+            );
+            return;
+        };
+        let path = Path::new(&dir_str);
+        if !path.join("consolidated.safetensors.index.json").is_file() {
+            eprintln!(
+                "skipping real_checkpoint_opens_consolidated_dir_and_validates_sidecar: consolidated.safetensors.index.json missing in {dir_str}"
+            );
+            return;
+        }
+        let opened = ConsolidatedDir::open_model(path).expect("open real consolidated checkpoint");
+        assert!(opened.contains("tok_embeddings.weight"));
+        assert!(opened.contains("layers.14.attention.wo.weight"));
+        assert!(!opened.contains("B.8"));
+        assert!(!opened.contains("s.8"));
+        if path.join(ABLITERATION_EDIT_FILE).is_file() {
+            let sidecar = opened
+                .abliteration_sidecar()
+                .expect("sidecar metadata must be populated when file is present");
+            assert_eq!(sidecar.dim, 3072);
+            assert!(sidecar.blocks > 0);
+            assert!(sidecar.rank > 0);
+            assert_eq!(sidecar.tensor_count, sidecar.blocks * 2);
+            eprintln!("validated real abliteration sidecar: {sidecar:?}");
+        } else {
+            assert_eq!(opened.abliteration_sidecar(), None);
+        }
+    }
 }

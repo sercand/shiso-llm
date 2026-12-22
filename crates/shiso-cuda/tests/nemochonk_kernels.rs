@@ -5523,3 +5523,191 @@ fn batched_prefill_model_matches_solo_prefill() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Real-checkpoint CUDA smoke test covering 1M-context loading, embedded MTP
+/// depth-3 greedy parity against `spec_k = 0`, optional provenance sidecar
+/// validation, and native vision-tower + `MediaModel::prefill_media` execution.
+///
+/// Run with:
+/// `SHISO_CUDA_COMPILE=1 SHISO_CUDA_IMPL=nvidia SHISO_CUDA_ARCH=compute_121a SHISO_TEST_MODEL_NEMOCHONK=<dir> cargo test --release --locked -p shiso-cuda --test nemochonk_kernels real_checkpoint_cuda_text_mtp_and_vision_smoke -- --ignored --nocapture`
+#[test]
+#[ignore = "requires a CUDA device and SHISO_TEST_MODEL_NEMOCHONK"]
+#[expect(
+    clippy::print_stderr,
+    reason = "real-checkpoint GPU test reports skip reason and diagnostic metrics on stderr"
+)]
+fn real_checkpoint_cuda_text_mtp_and_vision_smoke() {
+    use std::path::PathBuf;
+
+    use shiso_core::{
+        DecodeStep, MediaModel, Model, PadTokens, Speculating, TokenId, VisionPrefill,
+    };
+    use shiso_models::nemochonk::{NemoChonkConfig, NemoChonkModel, NemoChonkVisionTower};
+    use shiso_vision::{VisionTower, pack_rgb};
+
+    let Ok(dir_str) = std::env::var("SHISO_TEST_MODEL_NEMOCHONK") else {
+        eprintln!(
+            "skipping real_checkpoint_cuda_text_mtp_and_vision_smoke: SHISO_TEST_MODEL_NEMOCHONK unset"
+        );
+        return;
+    };
+    let dir = PathBuf::from(&dir_str);
+    if !dir.join("params.json").is_file() {
+        eprintln!(
+            "skipping real_checkpoint_cuda_text_mtp_and_vision_smoke: params.json missing in {dir_str}"
+        );
+        return;
+    }
+    let Some(gpu) = open_gpu() else { return };
+    let backend = Arc::clone(gpu.device());
+
+    let cfg = NemoChonkConfig::from_dir(&dir).expect("parse real params.json");
+    let has_vision = cfg.vision.is_some();
+
+    let mut model = NemoChonkModel::load_with_options(Arc::clone(&backend), &dir, 1_048_576, 3)
+        .expect("load real NemoChonk checkpoint with 1M ctx and spec_k=3");
+    assert_eq!(model.info().context_capacity, 1_048_576);
+    assert!(model.spec_mut().is_some());
+
+    let read_pick = |backend: &Arc<dyn Backend>, logits: shiso_core::Logits<'_>| -> TokenId {
+        let mut pb = [0u8; 4];
+        backend
+            .copy_d2h(logits.picks().expect("picks"), &mut pb)
+            .expect("d2h pick");
+        let id = i32::from_le_bytes(pb);
+        assert!(id >= 0 && (id as u32) < cfg.vocab_size, "invalid pick {id}");
+        TokenId::new(id as u32)
+    };
+
+    // Tekken v15 minimal prompt: <s> [INST] "Hi" [/INST]
+    let prompt: Vec<TokenId> = [1u32, 3, 21164, 4].into_iter().map(TokenId::new).collect();
+
+    // 1. Greedy decode via embedded MTP depth-3 `speculate`.
+    let s_spec = model.open_session().expect("open s_spec");
+    let first_spec = {
+        let logits = model
+            .prefill_last(s_spec, &prompt)
+            .expect("prefill_last s_spec");
+        read_pick(&backend, logits)
+    };
+    let mut spec_tokens = vec![first_spec];
+    let mut cur = first_spec;
+    while spec_tokens.len() < 12 {
+        let out = model.speculate(s_spec, cur).expect("speculate");
+        assert_eq!(out.drafted, 3);
+        assert!(!out.produced.is_empty());
+        for &tok in &out.produced {
+            assert!(tok.get() < cfg.vocab_size);
+            spec_tokens.push(tok);
+            cur = tok;
+            if spec_tokens.len() >= 12 {
+                break;
+            }
+        }
+    }
+    model.close_session(s_spec).expect("close s_spec");
+
+    // 2. Greedy decode step-by-step via `decode_batch` on the same loaded model.
+    let s_base = model.open_session().expect("open s_base");
+    let first_base = {
+        let logits = model
+            .prefill_last(s_base, &prompt)
+            .expect("prefill_last s_base");
+        read_pick(&backend, logits)
+    };
+    let mut base_tokens = vec![first_base];
+    let mut tok = first_base;
+    while base_tokens.len() < 12 {
+        let logits = model
+            .decode_batch(&[DecodeStep {
+                session: s_base,
+                token: tok,
+            }])
+            .expect("decode_batch");
+        tok = read_pick(&backend, logits);
+        base_tokens.push(tok);
+    }
+    model.close_session(s_base).expect("close s_base");
+    assert_eq!(
+        spec_tokens, base_tokens,
+        "MTP spec_k=3 greedy sequence must match non-speculative decode_batch bit-for-bit"
+    );
+    eprintln!("real checkpoint greedy tokens (12, spec_k=3 == base): {spec_tokens:?}");
+
+    // 3. Native vision tower + multimodal prefill if checkpoint declares vision_encoder.
+    if has_vision {
+        let tower = NemoChonkVisionTower::load_from_dir(&backend, &dir).expect("load vision tower");
+        let w = 224u32;
+        let h = 224u32;
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 3) as usize;
+                if (64..160).contains(&x) && (64..160).contains(&y) {
+                    rgb[idx] = 240;
+                    rgb[idx + 1] = 20;
+                    rgb[idx + 2] = 20;
+                } else {
+                    rgb[idx] = 20;
+                    rgb[idx + 1] = 60;
+                    rgb[idx + 2] = 230;
+                }
+            }
+        }
+        let item = pack_rgb(&rgb, w, h, tower.preprocess()).expect("pack_rgb 224x224");
+        let encoded = tower.encode(&backend, &[item]).expect("vision encode");
+        assert_eq!(encoded.pad_total(), 64);
+        let dim = tower.out_hidden();
+        let mut sample_bytes = vec![0u8; (dim * 4) as usize];
+        backend
+            .copy_d2h(
+                encoded
+                    .rows
+                    .view()
+                    .slice(0, u64::from(dim) * 4)
+                    .expect("row0"),
+                &mut sample_bytes,
+            )
+            .expect("d2h vision row 0");
+        for chunk in sample_bytes.chunks_exact(4) {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            assert!(v.is_finite(), "non-finite vision embedding value {v}");
+        }
+
+        // 224x224 -> 16x16 patches -> 8x8 merged grid: 8 rows of (8 [IMG] + 1 [IMG_BREAK]) - last break + [IMG_END]
+        let mut mm_toks: Vec<TokenId> = vec![TokenId::new(1), TokenId::new(3)];
+        for r in 0..8 {
+            for _ in 0..8 {
+                mm_toks.push(TokenId::new(10));
+            }
+            if r < 7 {
+                mm_toks.push(TokenId::new(12));
+            }
+        }
+        mm_toks.push(TokenId::new(13));
+        mm_toks.push(TokenId::new(4));
+
+        let s_mm = model.open_session().expect("open s_mm");
+        let pads = PadTokens::new(Some(TokenId::new(10)), None);
+        let prefill = VisionPrefill::new(encoded.rows.view(), &encoded.grids, pads, dim)
+            .expect("VisionPrefill");
+        let mm_first = {
+            let logits = model
+                .prefill_media(s_mm, &mm_toks, &prefill)
+                .expect("prefill_media");
+            read_pick(&backend, logits)
+        };
+        let mm_spec = model
+            .speculate(s_mm, mm_first)
+            .expect("speculate after prefill_media");
+        assert_eq!(mm_spec.drafted, 3);
+        assert!(!mm_spec.produced.is_empty());
+        model.close_session(s_mm).expect("close s_mm");
+        eprintln!(
+            "real checkpoint vision+MTP smoke ok: mm_first={mm_first:?}, mm_spec={:?}",
+            mm_spec.produced
+        );
+    }
+
+    model.teardown().expect("teardown");
+}

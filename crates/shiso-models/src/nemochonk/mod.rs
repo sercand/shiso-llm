@@ -21,6 +21,7 @@ pub use config::{
 };
 pub use model::NemoChonkModel;
 pub use vision::NemoChonkVisionTower;
+pub use weights::AbliterationSidecar;
 
 use crate::catalog::FamilyFacts;
 
