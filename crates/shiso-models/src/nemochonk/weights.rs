@@ -22,6 +22,7 @@ use shiso_core::{Backend, CoreError, CoreResult, DeviceBuffer, MemTag, alloc_tag
 use shiso_modelfile::st_header::{RawTensor, Shard, StDType};
 
 use super::config::{BlockSpec, FfnKind, MixerKind, NemoChonkConfig};
+use super::ops::{self, FastCaps, LmHeadPackViews, LmPackArgs};
 
 /// Multi-shard safetensors directory reader.
 pub struct ConsolidatedDir {
@@ -150,6 +151,41 @@ impl ConsolidatedDir {
         Ok(buf)
     }
 
+    /// Stacks several validated 2D BF16 projections row-wise into one contiguous
+    /// device buffer (zero extra memory, enables single-launch fused GEMV while
+    /// preserving zero-copy sub-matrix slices for prefill BLAS).
+    pub(crate) fn upload_stacked_bf16(
+        &self,
+        backend: &Arc<dyn Backend>,
+        stage: &mut Vec<u8>,
+        tag: MemTag,
+        specs: &[(&str, [u64; 2])],
+    ) -> CoreResult<DeviceBuffer> {
+        let mut total: usize = 0;
+        let mut slices = Vec::with_capacity(specs.len());
+        for (name, shape) in specs {
+            let (_shard_idx, _range, bytes) = self.tensor_checked(name, StDType::Bf16, shape)?;
+            total = total
+                .checked_add(bytes.len())
+                .ok_or_else(|| CoreError::InvalidValue {
+                    key: "stacked_bf16",
+                    value: "byte count overflow".to_owned(),
+                })?;
+            slices.push(bytes);
+        }
+        stage.clear();
+        stage.reserve(total);
+        for bytes in slices {
+            stage.extend_from_slice(bytes);
+        }
+        let total_u64 = total as u64;
+        let buf = alloc_tagged(backend, tag, total_u64.max(4))?;
+        if total_u64 > 0 {
+            backend.copy_h2d(buf.view().slice(0, total_u64)?, stage)?;
+        }
+        Ok(buf)
+    }
+
     /// Packs `desc.count` per-expert tensors into a contiguous device buffer
     /// using one host staging buffer and one `copy_h2d` transfer instead of
     /// `count` tiny synchronous transfers.
@@ -267,18 +303,10 @@ pub struct WideConnWeights {
 /// Gated DeltaProduct mixer weights for one block.
 #[derive(Debug)]
 pub struct GdpWeights {
-    /// `BF16 [n_qk_heads * qk_head_dim, dim]`
-    pub wq: DeviceBuffer,
-    /// `BF16 [n_qk_heads * num_hh * qk_head_dim, dim]`
-    pub wk: DeviceBuffer,
-    /// `BF16 [n_v_heads * num_hh * v_head_dim, dim]`
-    pub wv: DeviceBuffer,
-    /// `BF16 [n_v_heads * v_head_dim, dim]`
-    pub wo_gate: DeviceBuffer,
-    /// `BF16 [n_v_heads, dim]`
-    pub w_decay: DeviceBuffer,
-    /// `BF16 [n_v_heads * num_hh, dim]`
-    pub w_beta: DeviceBuffer,
+    /// Stacked input projections `BF16 [q_dim + k_dim + v_dim + v_out + nh + nb, dim]`.
+    pub w_in: DeviceBuffer,
+    /// Byte offsets `(start, len)` for `[wq, wk, wv, wo_gate, w_decay, w_beta]` inside `w_in`.
+    pub w_in_slices: [(u64, u64); 6],
     /// `BF16 [n_qk_heads * qk_head_dim, conv_k]`
     pub q_conv1d: DeviceBuffer,
     /// `BF16 [n_qk_heads * num_hh * qk_head_dim, conv_k]`
@@ -295,6 +323,18 @@ pub struct GdpWeights {
     pub wo: DeviceBuffer,
 }
 
+impl GdpWeights {
+    /// Returns a zero-copy view of one stacked input projection (`0..6`: `q,k,v,gate,decay,beta`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates slice bounds errors.
+    pub fn in_slice(&self, idx: usize) -> CoreResult<shiso_core::DeviceView<'_>> {
+        let (off, len) = self.w_in_slices[idx];
+        self.w_in.slice(off, len)
+    }
+}
+
 /// DSA FP8 lightning indexer weights for one Sparse MQA block.
 #[derive(Debug)]
 pub struct IndexerWeights {
@@ -304,8 +344,6 @@ pub struct IndexerWeights {
     pub q_input_norm_b: DeviceBuffer,
     /// `BF16 [idx_n_heads * idx_head_dim, dim]`
     pub wq_b: DeviceBuffer,
-    /// `BF16 [idx_head_dim, dim]`
-    pub wk: DeviceBuffer,
     /// `BF16 [idx_head_dim]`
     pub k_norm_w: DeviceBuffer,
     /// `BF16 [idx_head_dim]`
@@ -317,16 +355,26 @@ pub struct IndexerWeights {
 /// Sparse MQA + DSA mixer weights for one block.
 #[derive(Debug)]
 pub struct SparseMqaWeights {
-    /// `BF16 [n_heads * head_dim, dim]`
-    pub wq: DeviceBuffer,
-    /// `BF16 [head_dim, dim]`
-    pub wk: DeviceBuffer,
-    /// `BF16 [head_dim, dim]`
-    pub wv: DeviceBuffer,
+    /// Stacked input projections `BF16 [q_dim + kv_dim + kv_dim + idx_d, dim]`.
+    pub w_in: DeviceBuffer,
+    /// Byte offsets `(start, len)` for `[wq, wk, wv, idx_wk]` inside `w_in`.
+    pub w_in_slices: [(u64, u64); 4],
     /// `BF16 [dim, n_heads * head_dim]`
     pub wo: DeviceBuffer,
     /// Indexer weights (present when `block.has_indexer`).
     pub indexer: IndexerWeights,
+}
+
+impl SparseMqaWeights {
+    /// Returns a zero-copy view of one stacked input projection (`0..4`: `wq,wk,wv,idx_wk`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates slice bounds errors.
+    pub fn in_slice(&self, idx: usize) -> CoreResult<shiso_core::DeviceView<'_>> {
+        let (off, len) = self.w_in_slices[idx];
+        self.w_in.slice(off, len)
+    }
 }
 
 /// Token mixer weights for one folded block.
@@ -354,12 +402,12 @@ pub struct MoeFfnWeights {
     pub shortcut_read_logit: DeviceBuffer,
     /// Pre-mixer shortcut RMSNorm (`BF16 [dim]`).
     pub shortcut_pre_norm: DeviceBuffer,
-    /// Router projection (`BF16 [num_experts, dim]`).
-    pub gate: DeviceBuffer,
+    /// Stacked `[gate | down_proj]` (`BF16 [num_experts + latent_dim, dim]`).
+    pub w_gate_down: DeviceBuffer,
+    /// Byte offsets `(start, len)` for `[gate, down_proj]` inside `w_gate_down`.
+    pub w_gate_down_slices: [(u64, u64); 2],
     /// Score-space router load-balancing bias (`F32 [num_experts]`).
     pub router_biases: DeviceBuffer,
-    /// Latent down projection (`BF16 [latent_dim, dim]`).
-    pub down_proj: DeviceBuffer,
     /// Latent RMSNorm (`BF16 [latent_dim]`).
     pub routed_expert_norm: DeviceBuffer,
     /// Latent up projection (`BF16 [dim, latent_dim]`).
@@ -369,6 +417,18 @@ pub struct MoeFfnWeights {
     /// Shared expert W2 (`BF16 [dim, expert_hidden_dim]`).
     pub shared_w2: DeviceBuffer,
     pub(super) bank: super::stream::Bank,
+}
+
+impl MoeFfnWeights {
+    /// Returns a zero-copy view of `gate` (`0`) or `down_proj` (`1`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates slice bounds errors.
+    pub fn gate_down_slice(&self, idx: usize) -> CoreResult<shiso_core::DeviceView<'_>> {
+        let (off, len) = self.w_gate_down_slices[idx];
+        self.w_gate_down.slice(off, len)
+    }
 }
 
 /// Feed-forward weights for one folded block.
@@ -409,6 +469,23 @@ pub struct BlockWeights {
     pub ffn: FfnWeights,
 }
 
+/// Compact GPU shadows of `lm_head` built once at load time for exact 2-stage
+/// Cauchy-Schwarz target greedy argmax (`q4`/`s4`/`err_norm`) and fast 2-bit
+/// speculative draft screening (`q2`/`s2`).
+#[derive(Debug)]
+pub struct LmHeadShadows {
+    /// 4-bit symmetric per-64-block shadow (`U8 [vocab, dim / 2]`).
+    pub q4: DeviceBuffer,
+    /// 4-bit FP16 block scales (`U16 [vocab, dim / 64]`).
+    pub s4: DeviceBuffer,
+    /// Exact per-row Cauchy-Schwarz L2 residual error norms (`F32 [vocab]`).
+    pub err_norm: DeviceBuffer,
+    /// 2-bit per-64-block draft screening shadow (`U8 [vocab, dim / 4]`).
+    pub q2: DeviceBuffer,
+    /// 2-bit FP16 block scales (`U16 [vocab, dim / 64]`).
+    pub s2: DeviceBuffer,
+}
+
 /// All device-resident weights for the NemoChonk text trunk.
 #[derive(Debug)]
 pub struct NemoChonkWeights {
@@ -422,6 +499,8 @@ pub struct NemoChonkWeights {
     pub final_norm: DeviceBuffer,
     /// LM head projection (`BF16 [vocab_size, dim]`), or `None` when tied.
     pub output: Option<DeviceBuffer>,
+    /// Optional 4-bit / 2-bit LM head screening shadows packed on device at load.
+    pub lm_shadows: Option<LmHeadShadows>,
 }
 
 impl NemoChonkWeights {
@@ -465,11 +544,23 @@ fn load_conn(
     })
 }
 
+fn compute_bf16_slices<const N: usize>(rows: [u64; N], in_dim: u64) -> [(u64, u64); N] {
+    let mut out = [(0u64, 0u64); N];
+    let mut off = 0u64;
+    for i in 0..N {
+        let len = rows[i] * in_dim * 2;
+        out[i] = (off, len);
+        off += len;
+    }
+    out
+}
+
 fn load_block(
     dir: &ConsolidatedDir,
     backend: &Arc<dyn Backend>,
     cfg: &NemoChonkConfig,
     spec: &BlockSpec,
+    caps: FastCaps,
     stage: &mut Vec<u8>,
 ) -> CoreResult<BlockWeights> {
     let d = u64::from(cfg.dim);
@@ -499,49 +590,29 @@ fn load_block(
             let nh = u64::from(g.n_v_heads);
             let nb = nh * u64::from(g.num_householder);
             let ck = u64::from(g.conv_kernel_size);
+            let query_name = format!("{mp}.attention.wq.weight");
+            let key_name = format!("{mp}.attention.wk.weight");
+            let val_name = format!("{mp}.attention.wv.weight");
+            let gate_name = format!("{mp}.attention.wo_gate.weight");
+            let decay_name = format!("{mp}.attention.w_decay.weight");
+            let beta_name = format!("{mp}.attention.w_beta.weight");
+            let w_in = dir.upload_stacked_bf16(
+                backend,
+                stage,
+                mixer_tag,
+                &[
+                    (&query_name, [q_dim, d]),
+                    (&key_name, [k_dim, d]),
+                    (&val_name, [v_dim, d]),
+                    (&gate_name, [v_out, d]),
+                    (&decay_name, [nh, d]),
+                    (&beta_name, [nb, d]),
+                ],
+            )?;
+            let w_in_slices = compute_bf16_slices([q_dim, k_dim, v_dim, v_out, nh, nb], d);
             MixerWeights::Gdp(Box::new(GdpWeights {
-                wq: dir.upload(
-                    backend,
-                    mixer_tag,
-                    &format!("{mp}.attention.wq.weight"),
-                    StDType::Bf16,
-                    &[q_dim, d],
-                )?,
-                wk: dir.upload(
-                    backend,
-                    mixer_tag,
-                    &format!("{mp}.attention.wk.weight"),
-                    StDType::Bf16,
-                    &[k_dim, d],
-                )?,
-                wv: dir.upload(
-                    backend,
-                    mixer_tag,
-                    &format!("{mp}.attention.wv.weight"),
-                    StDType::Bf16,
-                    &[v_dim, d],
-                )?,
-                wo_gate: dir.upload(
-                    backend,
-                    mixer_tag,
-                    &format!("{mp}.attention.wo_gate.weight"),
-                    StDType::Bf16,
-                    &[v_out, d],
-                )?,
-                w_decay: dir.upload(
-                    backend,
-                    mixer_tag,
-                    &format!("{mp}.attention.w_decay.weight"),
-                    StDType::Bf16,
-                    &[nh, d],
-                )?,
-                w_beta: dir.upload(
-                    backend,
-                    mixer_tag,
-                    &format!("{mp}.attention.w_beta.weight"),
-                    StDType::Bf16,
-                    &[nb, d],
-                )?,
+                w_in,
+                w_in_slices,
                 q_conv1d: dir.upload(
                     backend,
                     mixer_tag,
@@ -601,6 +672,22 @@ fn load_block(
             let kv_dim = u64::from(cfg.n_kv_heads) * u64::from(cfg.head_dim);
             let idx_h = u64::from(dsa.n_heads);
             let idx_d = u64::from(dsa.head_dim);
+            let query_name = format!("{mp}.attention.wq.weight");
+            let key_name = format!("{mp}.attention.wk.weight");
+            let val_name = format!("{mp}.attention.wv.weight");
+            let idx_key_name = format!("{mp}.attention.indexer.wk.weight");
+            let w_in = dir.upload_stacked_bf16(
+                backend,
+                stage,
+                mixer_tag,
+                &[
+                    (&query_name, [q_dim, d]),
+                    (&key_name, [kv_dim, d]),
+                    (&val_name, [kv_dim, d]),
+                    (&idx_key_name, [idx_d, d]),
+                ],
+            )?;
+            let w_in_slices = compute_bf16_slices([q_dim, kv_dim, kv_dim, idx_d], d);
             let indexer = IndexerWeights {
                 q_input_norm_w: dir.upload(
                     backend,
@@ -622,13 +709,6 @@ fn load_block(
                     &format!("{mp}.attention.indexer.wq_b.weight"),
                     StDType::Bf16,
                     &[idx_h * idx_d, d],
-                )?,
-                wk: dir.upload(
-                    backend,
-                    mixer_tag,
-                    &format!("{mp}.attention.indexer.wk.weight"),
-                    StDType::Bf16,
-                    &[idx_d, d],
                 )?,
                 k_norm_w: dir.upload(
                     backend,
@@ -653,27 +733,8 @@ fn load_block(
                 )?,
             };
             MixerWeights::SparseMqa(Box::new(SparseMqaWeights {
-                wq: dir.upload(
-                    backend,
-                    mixer_tag,
-                    &format!("{mp}.attention.wq.weight"),
-                    StDType::Bf16,
-                    &[q_dim, d],
-                )?,
-                wk: dir.upload(
-                    backend,
-                    mixer_tag,
-                    &format!("{mp}.attention.wk.weight"),
-                    StDType::Bf16,
-                    &[kv_dim, d],
-                )?,
-                wv: dir.upload(
-                    backend,
-                    mixer_tag,
-                    &format!("{mp}.attention.wv.weight"),
-                    StDType::Bf16,
-                    &[kv_dim, d],
-                )?,
+                w_in,
+                w_in_slices,
                 wo: dir.upload(
                     backend,
                     mixer_tag,
@@ -763,26 +824,21 @@ fn load_block(
                 StDType::Bf16,
                 &[d],
             )?;
-            let gate = dir.upload(
+            let n_gate = format!("{fp}.gate.weight");
+            let n_down = format!("{fp}.routed_expert_down_proj.weight");
+            let w_gate_down = dir.upload_stacked_bf16(
                 backend,
+                stage,
                 tag,
-                &format!("{fp}.gate.weight"),
-                StDType::Bf16,
-                &[ne, d],
+                &[(&n_gate, [ne, d]), (&n_down, [ld, d])],
             )?;
+            let w_gate_down_slices = compute_bf16_slices([ne, ld], d);
             let router_biases = dir.upload(
                 backend,
                 tag,
                 &format!("{fp}.router_biases"),
                 StDType::F32,
                 &[ne],
-            )?;
-            let down_proj = dir.upload(
-                backend,
-                tag,
-                &format!("{fp}.routed_expert_down_proj.weight"),
-                StDType::Bf16,
-                &[ld, d],
             )?;
             let routed_expert_norm = dir.upload(
                 backend,
@@ -813,73 +869,81 @@ fn load_block(
                 &[d, eh],
             )?;
 
-            // Stack routed experts into contiguous device buffers via one reusable
-            // staging buffer (4 copy_h2d calls per layer instead of 2048).
-            let bank = super::stream::Bank::load(dir, &fp, || {
-                let w1_stride = eh * (ld / 2);
-                let s1_stride = eh * (ld / 32);
-                let w2_stride = ld * (eh / 2);
-                let s2_stride = ld * (eh / 32);
-                let experts_w1 = dir.upload_stacked_experts(
-                    backend,
-                    stage,
-                    &ExpertStackDesc {
-                        tag,
-                        count: ne,
-                        stride: w1_stride,
-                        dtype: StDType::U8,
-                        shape: &[eh, ld / 2],
-                    },
-                    |e| format!("{fp}.experts.{e}.w1.weight"),
-                )?;
-                let experts_w1_scale = dir.upload_stacked_experts(
-                    backend,
-                    stage,
-                    &ExpertStackDesc {
-                        tag,
-                        count: ne,
-                        stride: s1_stride,
-                        dtype: StDType::U8,
-                        shape: &[eh, ld / 32],
-                    },
-                    |e| format!("{fp}.experts.{e}.w1.weight_scale"),
-                )?;
-                let experts_w2 = dir.upload_stacked_experts(
-                    backend,
-                    stage,
-                    &ExpertStackDesc {
-                        tag,
-                        count: ne,
-                        stride: w2_stride,
-                        dtype: StDType::U8,
-                        shape: &[ld, eh / 2],
-                    },
-                    |e| format!("{fp}.experts.{e}.w2.weight"),
-                )?;
-                let experts_w2_scale = dir.upload_stacked_experts(
-                    backend,
-                    stage,
-                    &ExpertStackDesc {
-                        tag,
-                        count: ne,
-                        stride: s2_stride,
-                        dtype: StDType::U8,
-                        shape: &[ld, eh / 32],
-                    },
-                    |e| format!("{fp}.experts.{e}.w2.weight_scale"),
-                )?;
+            let use_compact = caps.moe_compact_sparse
+                && eh <= 4096
+                && eh.is_multiple_of(32)
+                && ld.is_multiple_of(32);
+            let bank = if use_compact {
+                super::stream::Bank::load_compacted(dir, backend, tag, &fp, ne, ld, eh)?
+            } else {
+                // Stack routed experts into contiguous device buffers via one reusable
+                // staging buffer (4 copy_h2d calls per layer instead of 2048).
+                super::stream::Bank::load(dir, &fp, || {
+                    let w1_stride = eh * (ld / 2);
+                    let s1_stride = eh * (ld / 32);
+                    let w2_stride = ld * (eh / 2);
+                    let s2_stride = ld * (eh / 32);
+                    let experts_w1 = dir.upload_stacked_experts(
+                        backend,
+                        stage,
+                        &ExpertStackDesc {
+                            tag,
+                            count: ne,
+                            stride: w1_stride,
+                            dtype: StDType::U8,
+                            shape: &[eh, ld / 2],
+                        },
+                        |e| format!("{fp}.experts.{e}.w1.weight"),
+                    )?;
+                    let experts_w1_scale = dir.upload_stacked_experts(
+                        backend,
+                        stage,
+                        &ExpertStackDesc {
+                            tag,
+                            count: ne,
+                            stride: s1_stride,
+                            dtype: StDType::U8,
+                            shape: &[eh, ld / 32],
+                        },
+                        |e| format!("{fp}.experts.{e}.w1.weight_scale"),
+                    )?;
+                    let experts_w2 = dir.upload_stacked_experts(
+                        backend,
+                        stage,
+                        &ExpertStackDesc {
+                            tag,
+                            count: ne,
+                            stride: w2_stride,
+                            dtype: StDType::U8,
+                            shape: &[ld, eh / 2],
+                        },
+                        |e| format!("{fp}.experts.{e}.w2.weight"),
+                    )?;
+                    let experts_w2_scale = dir.upload_stacked_experts(
+                        backend,
+                        stage,
+                        &ExpertStackDesc {
+                            tag,
+                            count: ne,
+                            stride: s2_stride,
+                            dtype: StDType::U8,
+                            shape: &[ld, eh / 32],
+                        },
+                        |e| format!("{fp}.experts.{e}.w2.weight_scale"),
+                    )?;
 
-                Ok([experts_w1, experts_w1_scale, experts_w2, experts_w2_scale])
-            })?;
+                    Ok([experts_w1, experts_w1_scale, experts_w2, experts_w2_scale])
+                })?
+            };
             FfnWeights::Moe {
                 conn,
                 norm,
                 weights: Box::new(MoeFfnWeights {
                     shortcut_read_logit,
                     shortcut_pre_norm,
-                    gate,
+                    w_gate_down,
+                    w_gate_down_slices,
                     router_biases,
-                    down_proj,
                     routed_expert_norm,
                     up_proj,
                     shared_w1,
@@ -949,10 +1013,56 @@ pub fn load_weights(
         )?)
     };
 
+    let caps = FastCaps::probe(backend.as_ref());
+    let lm_shadows = if caps.lm_head_screen && cfg.dim.is_multiple_of(64) && cfg.dim <= 3072 {
+        let lm_view = output
+            .as_ref()
+            .map_or_else(|| tok_embeddings.view(), DeviceBuffer::view);
+        let n_blk = d / 64;
+        let q4 = alloc_tagged(backend, MemTag::WeightsHead, (v * (d / 2)).max(4))?;
+        let s4 = alloc_tagged(backend, MemTag::WeightsHead, (v * n_blk * 2).max(4))?;
+        let err_norm = alloc_tagged(backend, MemTag::WeightsHead, (v * 8).max(8))?;
+        let q2 = alloc_tagged(backend, MemTag::WeightsHead, (v * (d / 4)).max(4))?;
+        let s2 = alloc_tagged(backend, MemTag::WeightsHead, (v * n_blk * 2).max(4))?;
+        ops::lm_head_pack_shadows(
+            backend.as_ref(),
+            LmPackArgs {
+                vocab: cfg.vocab_size,
+                in_dim: cfg.dim,
+            },
+            &LmHeadPackViews {
+                w_bf16: lm_view,
+                q4_out: q4.view(),
+                s4_out: s4.view(),
+                err_norm_out: err_norm.view(),
+                q2_out: q2.view(),
+                s2_out: s2.view(),
+            },
+        )?;
+        Some(LmHeadShadows {
+            q4,
+            s4,
+            err_norm,
+            q2,
+            s2,
+        })
+    } else {
+        None
+    };
+
     let mut stage = Vec::new();
     let mut blocks = Vec::with_capacity(cfg.blocks.len());
+    let mut total_dead: u64 = 0;
+    let mut total_neurons: u64 = 0;
     for (idx, spec) in cfg.blocks.iter().enumerate() {
-        blocks.push(load_block(dir, backend, cfg, spec, &mut stage)?);
+        let blk = load_block(dir, backend, cfg, spec, caps, &mut stage)?;
+        if let FfnWeights::Moe { weights, .. } = &blk.ffn
+            && let Some(c) = weights.bank.compacted()
+        {
+            total_dead += c.dead_neurons;
+            total_neurons += c.total_neurons;
+        }
+        blocks.push(blk);
         if backend.imports_copy() && (idx + 1) % 4 == 0 {
             dir.release_all_cached();
         }
@@ -960,6 +1070,19 @@ pub fn load_weights(
     drop(stage);
     if backend.imports_copy() {
         dir.release_all_cached();
+    }
+    if total_neurons > 0 {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "dead neuron percentage is a diagnostic log metric"
+        )]
+        let dead_pct = (total_dead as f64 * 100.0) / (total_neurons as f64);
+        tracing::info!(
+            dead_neurons = total_dead,
+            total_neurons,
+            dead_pct,
+            "compacted bit-exact dead routed expert weights"
+        );
     }
 
     backend.finish_imports();
@@ -969,5 +1092,6 @@ pub fn load_weights(
         final_read_logit,
         final_norm,
         output,
+        lm_shadows,
     })
 }

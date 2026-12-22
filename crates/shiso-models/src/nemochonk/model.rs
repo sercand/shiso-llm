@@ -32,20 +32,24 @@ use std::time::Instant;
 
 use bytemuck::cast_slice;
 use shiso_core::{
-    Backend, CoreError, CoreResult, DecodeStep, DeviceBuffer, DeviceView, DraftHint, Logits,
-    MediaModel, MemTag, Model, ModelInfo, SessionId, Speculated, Speculating, TokenId,
+    Backend, CoreError, CoreResult, DecodeStep, DeviceBuffer, DeviceView, DraftHint, GraphKey,
+    Logits, MediaModel, MemTag, Model, ModelInfo, SessionId, Speculated, Speculating, TokenId,
     VerifiedBlock, VisionPrefill, alloc, alloc_tagged,
 };
 
 use super::config::{BlockSpec, NemoChonkConfig};
 use super::mtp::{DraftBlockDesc, NemoChonkMtpDrafter};
 use super::ops::{
-    self, ArgmaxArgs, EmbedF32Args, EmbedWideArgs, FP8_MQA_KV_ROW_BYTES, GatedNormArgs,
-    GdpConvArgs, GdpRecurrenceArgs, GdpRecurrenceViews, IDX_TOPK_MULTIBLOCK_MIN_SEQ, IdxKCacheArgs,
-    IdxQQuantArgs, IdxScoresArgs, IdxTopkArgs, IdxTopkMbViews, LinearArgs, MQA_SPLITK_SPLITS,
-    MoeGroupedViews, MoePlanArgs, MoeRouteArgs, MoeW1Args, MoeW2Args, MqaAttnArgs,
-    MqaAttnSplitkArgs, MqaKvWriteArgs, MqaSplitkViews, NormArgs, SuppressArgs, WideReadArgs,
-    WideWriteViews,
+    self, ARGMAX_STAGE1_BLOCKS, ArgmaxArgs, EmbedF32Args, EmbedWideArgs, FP8_MQA_KV_ROW_BYTES,
+    FastCaps, GatedNormArgs, GdpConvArgs, GdpConvQkvSnapArgs, GdpConvQkvSnapViews, GdpRecSnapArgs,
+    GdpRecurrenceArgs, GdpRecurrenceViews, IDX_TOPK_MULTIBLOCK_MIN_SEQ, IdxKCacheArgs,
+    IdxQQuantArgs, IdxScoresArgs, IdxTopkArgs, IdxTopkMbViews, KvWriteDposArgs,
+    LM_XPACK_STRIDE_U32, LinearArgs, LinearSplit2Args, LinearSplit4Args, LinearSplit6Args,
+    LmHeadQ4GreedyViews, LmScreenArgs, MQA_SPLITK_SPLITS, MoeGroupedViews, MoePlanArgs,
+    MoeRouteArgs, MoeW1Args, MoeW1CompactArgs, MoeW1CompactViews, MoeW2Args, MoeW2SparseArgs,
+    MoeW2SparseViews, MqaAttnArgs, MqaAttnSplitkArgs, MqaKvWriteArgs, MqaSharedKvArgs,
+    MqaSplitkViews, NormArgs, Split4Views, Split6Views, SuppressArgs, TARGET_Q4_SURVIVOR_CAP,
+    WideReadArgs, WideWriteViews,
 };
 use super::weights::{
     BlockWeights, ConsolidatedDir, FfnWeights, GdpWeights, MixerWeights, MoeFfnWeights,
@@ -58,6 +62,8 @@ struct PassWindow {
     rows: u32,
     pos0: u32,
     kv_cap: u32,
+    caps: FastCaps,
+    use_pos_dev: bool,
 }
 
 /// Output mode for [`NemoChonkModel::forward_already_embedded`].
@@ -120,13 +126,6 @@ impl GdpSessionState {
             state: alloc_zeroed(backend, tag, state_bytes)?,
         })
     }
-
-    fn copy_from(&self, backend: &dyn Backend, src: &Self) -> CoreResult<()> {
-        backend.copy_d2d(self.q_conv.view(), src.q_conv.view())?;
-        backend.copy_d2d(self.k_conv.view(), src.k_conv.view())?;
-        backend.copy_d2d(self.v_conv.view(), src.v_conv.view())?;
-        backend.copy_d2d(self.state.view(), src.state.view())
-    }
 }
 
 /// Per-Sparse-MQA-block KV and indexer cache for one session.
@@ -153,16 +152,110 @@ struct SessionState {
     mqa: Vec<MqaSessionState>,
 }
 
+/// Contiguous per-block GDP rollback snapshot buffers across `0..max_depth`.
+#[derive(Debug)]
+struct GdpBlockSnaps {
+    q_conv: DeviceBuffer,
+    k_conv: DeviceBuffer,
+    v_conv: DeviceBuffer,
+    state: DeviceBuffer,
+    q_stride: u64,
+    k_stride: u64,
+    v_stride: u64,
+    state_stride: u64,
+}
+
+impl GdpBlockSnaps {
+    fn alloc_zeroed(
+        backend: &Arc<dyn Backend>,
+        cfg: &NemoChonkConfig,
+        max_depth: u32,
+    ) -> CoreResult<Self> {
+        let g = &cfg.gdp;
+        let d = u64::from(max_depth);
+        let lags = u64::from(g.conv_kernel_size.saturating_sub(1));
+        let q_stride = lags * u64::from(g.n_qk_heads) * u64::from(g.qk_head_dim) * 4;
+        let k_stride = q_stride * u64::from(g.num_householder);
+        let v_stride = lags
+            * u64::from(g.n_v_heads)
+            * u64::from(g.v_head_dim)
+            * u64::from(g.num_householder)
+            * 4;
+        let state_stride =
+            u64::from(g.n_v_heads) * u64::from(g.v_head_dim) * u64::from(g.qk_head_dim) * 4;
+        let tag = MemTag::RecurrentRollback;
+        Ok(Self {
+            q_conv: alloc_zeroed(backend, tag, d * q_stride)?,
+            k_conv: alloc_zeroed(backend, tag, d * k_stride)?,
+            v_conv: alloc_zeroed(backend, tag, d * v_stride)?,
+            state: alloc_zeroed(backend, tag, d * state_stride)?,
+            q_stride,
+            k_stride,
+            v_stride,
+            state_stride,
+        })
+    }
+
+    fn capture_slot(
+        &self,
+        backend: &dyn Backend,
+        slot: usize,
+        live: &GdpSessionState,
+    ) -> CoreResult<()> {
+        let s = slot as u64;
+        backend.copy_d2d(
+            self.q_conv.slice(s * self.q_stride, self.q_stride)?,
+            live.q_conv.view(),
+        )?;
+        backend.copy_d2d(
+            self.k_conv.slice(s * self.k_stride, self.k_stride)?,
+            live.k_conv.view(),
+        )?;
+        backend.copy_d2d(
+            self.v_conv.slice(s * self.v_stride, self.v_stride)?,
+            live.v_conv.view(),
+        )?;
+        backend.copy_d2d(
+            self.state.slice(s * self.state_stride, self.state_stride)?,
+            live.state.view(),
+        )
+    }
+
+    fn restore_slot(
+        &self,
+        backend: &dyn Backend,
+        slot: usize,
+        live: &GdpSessionState,
+    ) -> CoreResult<()> {
+        let s = slot as u64;
+        backend.copy_d2d(
+            live.q_conv.view(),
+            self.q_conv.slice(s * self.q_stride, self.q_stride)?,
+        )?;
+        backend.copy_d2d(
+            live.k_conv.view(),
+            self.k_conv.slice(s * self.k_stride, self.k_stride)?,
+        )?;
+        backend.copy_d2d(
+            live.v_conv.view(),
+            self.v_conv.slice(s * self.v_stride, self.v_stride)?,
+        )?;
+        backend.copy_d2d(
+            live.state.view(),
+            self.state.slice(s * self.state_stride, self.state_stride)?,
+        )
+    }
+}
+
 /// Per-row GDP rollback snapshots captured during a speculative verify pass.
 ///
-/// For a verify block of `1 + k` tokens, `slots[r]` (`0 <= r < k`) captures the
-/// post-token-`r` GDP conv and recurrent state across all 32 GDP blocks. Row `k`
-/// is already live in the session, so `accepted == k` needs zero restore copy,
-/// and `accepted < k` restores `slots[accepted]` via `copy_d2d`.
+/// For a verify block of `1 + k` tokens, each GDP block stores a contiguous
+/// `[max_depth, ...]` snapshot array so fused conv1d/recurrence kernels write
+/// post-row `0..k-1` snapshots inline with zero extra host copies, and
+/// `accepted < k` restores slot `accepted` via `copy_d2d`.
 #[derive(Debug)]
 struct GdpVerifySnapshots {
-    /// `slots[row_idx][gdp_block_idx]` for `row_idx in 0..max_depth`.
-    slots: Vec<Vec<GdpSessionState>>,
+    blocks: Vec<GdpBlockSnaps>,
 }
 
 impl GdpVerifySnapshots {
@@ -171,19 +264,11 @@ impl GdpVerifySnapshots {
         cfg: &NemoChonkConfig,
         max_depth: u32,
     ) -> CoreResult<Self> {
-        let mut slots = Vec::with_capacity(max_depth as usize);
-        for _ in 0..max_depth {
-            let mut per_block = Vec::with_capacity(cfg.num_gdp_blocks);
-            for _ in 0..cfg.num_gdp_blocks {
-                per_block.push(GdpSessionState::alloc_zeroed(
-                    backend,
-                    cfg,
-                    MemTag::RecurrentRollback,
-                )?);
-            }
-            slots.push(per_block);
+        let mut blocks = Vec::with_capacity(cfg.num_gdp_blocks);
+        for _ in 0..cfg.num_gdp_blocks {
+            blocks.push(GdpBlockSnaps::alloc_zeroed(backend, cfg, max_depth)?);
         }
-        Ok(Self { slots })
+        Ok(Self { blocks })
     }
 }
 
@@ -260,6 +345,18 @@ struct Scratch {
     moe_sorted_pairs: DeviceBuffer,
     moe_work_items: DeviceBuffer,
     moe_num_items: DeviceBuffer,
+    moe_act_mask: DeviceBuffer,
+    // Device position + dummy mask + 2-stage argmax + Q4 LM head screening scratch
+    pos_dev: DeviceBuffer,
+    dummy_mask: DeviceBuffer,
+    argmax_part_val: DeviceBuffer,
+    argmax_part_idx: DeviceBuffer,
+    lm_norm_x: DeviceBuffer,
+    lm_best_lb_ord: DeviceBuffer,
+    lm_best_approx_pair: DeviceBuffer,
+    lm_ub: DeviceBuffer,
+    lm_survivors: DeviceBuffer,
+    lm_surv_count: DeviceBuffer,
     // Final readout + logits + greedy picks
     final_hidden_all: DeviceBuffer,
     logits: DeviceBuffer,
@@ -316,6 +413,7 @@ impl Scratch {
         let max_in_dim = d.max(ffn_max_h).max(mqa_q_dim).max(gdp_v_out);
         let total_pairs = r * top_k;
         let max_items = total_pairs.min(ne + total_pairs / 8).max(1);
+        let mask_words = expert_h.div_ceil(32);
         let vocab = u64::from(cfg.vocab_size);
         let splitk_rows = r.min(4);
         let splits = u64::from(MQA_SPLITK_SPLITS);
@@ -323,6 +421,7 @@ impl Scratch {
         let act = MemTag::Activations;
         let idx_tag = MemTag::IndexerScratch;
         let moe_tag = MemTag::MoeScratch;
+        let dummy_mask = alloc_zeroed(backend, act, 4)?;
 
         Ok(Self {
             cap_rows,
@@ -382,6 +481,17 @@ impl Scratch {
             moe_sorted_pairs: alloc_tagged(backend, moe_tag, total_pairs * 4)?,
             moe_work_items: alloc_tagged(backend, moe_tag, max_items * 16)?,
             moe_num_items: alloc_tagged(backend, moe_tag, 4)?,
+            moe_act_mask: alloc_tagged(backend, moe_tag, total_pairs * mask_words * 4)?,
+            pos_dev: alloc_tagged(backend, act, 4)?,
+            dummy_mask,
+            argmax_part_val: alloc_tagged(backend, act, 4 * u64::from(ARGMAX_STAGE1_BLOCKS) * 4)?,
+            argmax_part_idx: alloc_tagged(backend, act, 4 * u64::from(ARGMAX_STAGE1_BLOCKS) * 4)?,
+            lm_norm_x: alloc_tagged(backend, act, 4 * u64::from(LM_XPACK_STRIDE_U32) * 4)?,
+            lm_best_lb_ord: alloc_tagged(backend, act, 4 * 4)?,
+            lm_best_approx_pair: alloc_tagged(backend, act, 4 * 8)?,
+            lm_ub: alloc_tagged(backend, act, 4 * vocab * 4)?,
+            lm_survivors: alloc_tagged(backend, act, 4 * u64::from(TARGET_Q4_SURVIVOR_CAP) * 4)?,
+            lm_surv_count: alloc_tagged(backend, act, 4 * 4)?,
             final_hidden_all: alloc_tagged(backend, act, r * d * f32b)?,
             logits: alloc_tagged(backend, act, vocab * f32b)?,
             picks: alloc_tagged(backend, act, 4)?,
@@ -468,6 +578,8 @@ impl Scratch {
 #[derive(Debug)]
 pub struct NemoChonkModel {
     backend: Arc<dyn Backend>,
+    caps: FastCaps,
+    has_streaming_bank: bool,
     config: NemoChonkConfig,
     weights: NemoChonkWeights,
     info: ModelInfo,
@@ -484,6 +596,8 @@ pub struct NemoChonkModel {
     pending_verify: Option<PendingVerify>,
     /// Suppressed control token IDs uploaded to device (`(buffer, count)`).
     suppressed: Option<(DeviceBuffer, u32)>,
+    /// Bitset view of suppressed control tokens (`U32 [vocab.div_ceil(32)]`) for screened LM heads.
+    suppressed_mask: Option<DeviceBuffer>,
 }
 
 impl NemoChonkModel {
@@ -601,6 +715,11 @@ impl NemoChonkModel {
         };
         drop(st_dir);
 
+        let caps = FastCaps::probe(backend.as_ref());
+        let has_streaming_bank = weights
+            .blocks
+            .iter()
+            .any(|b| matches!(&b.ffn, FfnWeights::Moe { weights: m, .. } if m.bank.is_streaming()));
         let context_capacity = ctx.min(config.max_position_embeddings);
         let info = ModelInfo {
             context_capacity,
@@ -619,11 +738,17 @@ impl NemoChonkModel {
             mqa_blocks = config.num_mqa_blocks,
             ctx = context_capacity,
             spec_k,
+            linear_v8 = caps.linear_v8,
+            compact_moe = caps.moe_compact_sparse,
+            lm_head_screen = caps.lm_head_screen,
+            gdp_fused_snap = caps.gdp_fused_snap,
             seconds = t0.elapsed().as_secs_f64(),
             "nemochonk checkpoint loaded"
         );
         Ok(Self {
             backend,
+            caps,
+            has_streaming_bank,
             config,
             weights,
             info,
@@ -635,6 +760,7 @@ impl NemoChonkModel {
             gdp_snaps,
             pending_verify: None,
             suppressed: None,
+            suppressed_mask: None,
         })
     }
 
@@ -650,8 +776,15 @@ impl NemoChonkModel {
         self.sessions.get(&session).map(|s| s.kv_cap)
     }
 
+    fn invalidate_graphs(&self) {
+        if let Some(g) = self.backend.as_graph() {
+            g.invalidate_all();
+        }
+    }
+
     fn ensure_scratch(&mut self, rows: u32) -> CoreResult<()> {
         if rows > self.scratch.cap_rows {
+            self.invalidate_graphs();
             let new_cap = rows.next_power_of_two().min(MAX_PASS_ROWS);
             self.scratch = Scratch::alloc_for(&self.backend, &self.config, new_cap)?;
         }
@@ -719,6 +852,7 @@ impl NemoChonkModel {
             "grew nemochonk session KV/indexer cache"
         );
         sess.kv_cap = new_cap;
+        self.invalidate_graphs();
         Ok(new_cap)
     }
 
@@ -748,6 +882,82 @@ impl NemoChonkModel {
             self.scratch.tokens.slice(0, u64::from(rows) * 4)?,
             cast_slice(&raw_ids),
         )?;
+
+        // Check if this fixed-shape decode / verify pass can run as a captured device graph.
+        let pos0 = self
+            .sessions
+            .get(&session)
+            .ok_or(CoreError::UnknownSession(session))?
+            .pos;
+        let required = pos0.saturating_add(rows);
+        let fits_topk = self
+            .config
+            .dsa
+            .as_ref()
+            .is_none_or(|dsa| required <= dsa.topk);
+        let use_q4_verify = matches!(
+            mode,
+            ForwardMode::VerifyAllRows {
+                mask_suppressed: true
+            }
+        ) && rows <= 4
+            && self.caps.lm_head_screen
+            && self.weights.lm_shadows.is_some();
+        let graph_kind: Option<u64> = if !self.has_streaming_bank
+            && self.caps.mqa_sharedkv
+            && self.caps.gdp_fused_snap
+            && self.config.n_heads == 16
+            && self.config.head_dim == 256
+            && rows <= 4
+            && fits_topk
+            && self.backend.as_graph().is_some()
+        {
+            match mode {
+                ForwardMode::PrefillLastLogits if self.mtp.is_none() && rows == 1 => Some(1),
+                ForwardMode::VerifyAllRows {
+                    mask_suppressed: true,
+                } => Some(if use_q4_verify { 2 } else { 3 }),
+                ForwardMode::VerifyAllRows {
+                    mask_suppressed: false,
+                } => Some(4),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some(kind) = graph_kind {
+            let kv_cap = self.ensure_session_kv(session, required)?;
+            if matches!(mode, ForwardMode::VerifyAllRows { .. }) {
+                if rows > self.scratch.verify_cap {
+                    self.invalidate_graphs();
+                }
+                self.scratch
+                    .ensure_verify_cap(&self.backend, self.config.vocab_size, rows)?;
+            }
+            let pos_raw = [pos0];
+            self.backend
+                .copy_h2d(self.scratch.pos_dev.slice(0, 4)?, cast_slice(&pos_raw))?;
+            let has_sup = u64::from(self.suppressed.as_ref().is_some_and(|(_, n)| *n > 0));
+            let key = GraphKey::new(
+                ((session.get().get() & 0xFFFF_FFFF_FFFF) << 16)
+                    | (kind << 12)
+                    | (has_sup << 8)
+                    | u64::from(rows),
+            );
+            let backend_arc = Arc::clone(&self.backend);
+            let graphs = backend_arc.as_graph().expect("checked above");
+            if !graphs.replay(key)? {
+                let guard = graphs.capture(key)?;
+                self.enqueue_graphed_pass(session, rows, pos0, kv_cap, mode, use_q4_verify)?;
+                guard.finish()?;
+                let _ = graphs.replay(key)?;
+            }
+            if let Some(sess_mut) = self.sessions.get_mut(&session) {
+                sess_mut.pos = pos0 + rows;
+            }
+            return Ok(());
+        }
 
         let d = self.config.dim;
         let num_streams = self.config.wide_residual.num_residuals;
@@ -786,6 +996,224 @@ impl NemoChonkModel {
         self.forward_already_embedded(session, rows, mode)
     }
 
+    fn enqueue_graphed_pass(
+        &self,
+        session: SessionId,
+        rows: u32,
+        pos0: u32,
+        kv_cap: u32,
+        mode: ForwardMode,
+        use_q4_verify: bool,
+    ) -> CoreResult<()> {
+        let d = self.config.dim;
+        let num_streams = self.config.wide_residual.num_residuals;
+        let eps = self.config.norm_eps;
+        let row_bytes = u64::from(d) * 4;
+
+        ops::embed_wide_bf16(
+            self.backend.as_ref(),
+            EmbedWideArgs {
+                rows,
+                hidden: d,
+                num_streams,
+            },
+            self.scratch.tokens.view(),
+            self.weights.tok_embeddings.view(),
+            self.scratch.streams.view(),
+        )?;
+
+        let sess = self
+            .sessions
+            .get(&session)
+            .ok_or(CoreError::UnknownSession(session))?;
+        let capture_snaps = matches!(mode, ForwardMode::VerifyAllRows { .. });
+        let snaps_ref = if capture_snaps {
+            self.gdp_snaps.as_ref()
+        } else {
+            None
+        };
+        let pass = PassWindow {
+            rows,
+            pos0,
+            kv_cap,
+            caps: self.caps,
+            use_pos_dev: true,
+        };
+        for (spec, blk) in self.config.blocks.iter().zip(&self.weights.blocks) {
+            run_block(
+                self.backend.as_ref(),
+                &self.config,
+                spec,
+                blk,
+                sess,
+                &self.scratch,
+                snaps_ref,
+                pass,
+            )?;
+        }
+
+        match mode {
+            ForwardMode::PrefillLastLogits => {
+                ops::wide_read_rmsnorm_bf16(
+                    self.backend.as_ref(),
+                    WideReadArgs {
+                        rows: 1,
+                        hidden: d,
+                        num_streams,
+                        eps,
+                    },
+                    self.scratch
+                        .streams
+                        .slice(0, u64::from(num_streams) * row_bytes)?,
+                    self.weights.final_read_logit.view(),
+                    self.weights.final_norm.view(),
+                    self.scratch.final_hidden_all.view(),
+                )?;
+                fast_linear(
+                    self.backend.as_ref(),
+                    self.caps,
+                    LinearArgs {
+                        rows: 1,
+                        in_dim: d,
+                        out_dim: self.config.vocab_size,
+                    },
+                    self.scratch.final_hidden_all.slice(0, row_bytes)?,
+                    self.scratch.x_bf16.view(),
+                    self.weights.lm_head(),
+                    self.scratch.logits.view(),
+                )?;
+                if let Some((sup_buf, n_sup)) = &self.suppressed
+                    && *n_sup > 0
+                {
+                    ops::suppress_logits_f32(
+                        self.backend.as_ref(),
+                        SuppressArgs {
+                            rows: 1,
+                            vocab: self.config.vocab_size,
+                            n_suppressed: *n_sup,
+                        },
+                        sup_buf.view(),
+                        self.scratch.logits.view(),
+                    )?;
+                }
+                self.run_argmax(1, self.scratch.logits.view(), self.scratch.picks.view())?;
+            }
+            ForwardMode::VerifyAllRows { mask_suppressed } => {
+                ops::wide_read_rmsnorm_bf16(
+                    self.backend.as_ref(),
+                    WideReadArgs {
+                        rows,
+                        hidden: d,
+                        num_streams,
+                        eps,
+                    },
+                    self.scratch.streams.view(),
+                    self.weights.final_read_logit.view(),
+                    self.weights.final_norm.view(),
+                    self.scratch.final_hidden_all.view(),
+                )?;
+                let verify_picks = self
+                    .scratch
+                    .verify_picks
+                    .as_ref()
+                    .expect("allocated by ensure_verify_cap");
+                if use_q4_verify {
+                    let shadows = self.weights.lm_shadows.as_ref().expect("checked above");
+                    let (mask_view, has_sup) = match &self.suppressed_mask {
+                        Some(m) => (m.view(), 1u32),
+                        None => (self.scratch.dummy_mask.view(), 0u32),
+                    };
+                    ops::lm_head_q4_greedy(
+                        self.backend.as_ref(),
+                        LmScreenArgs {
+                            rows,
+                            vocab: self.config.vocab_size,
+                            in_dim: d,
+                            has_suppressed: has_sup,
+                        },
+                        TARGET_Q4_SURVIVOR_CAP,
+                        &LmHeadQ4GreedyViews {
+                            x: self.scratch.final_hidden_all.view(),
+                            w_bf16: self.weights.lm_head(),
+                            q4: shadows.q4.view(),
+                            s4: shadows.s4.view(),
+                            err_norm: shadows.err_norm.view(),
+                            suppressed_mask: mask_view,
+                            norm_x: self.scratch.lm_norm_x.view(),
+                            best_lb_ord: self.scratch.lm_best_lb_ord.view(),
+                            best_approx_pair: self.scratch.lm_best_approx_pair.view(),
+                            ub: self.scratch.lm_ub.view(),
+                            survivors: self.scratch.lm_survivors.view(),
+                            surv_count: self.scratch.lm_surv_count.view(),
+                            picks: verify_picks.view(),
+                        },
+                    )?;
+                } else {
+                    let verify_logits = self
+                        .scratch
+                        .verify_logits
+                        .as_ref()
+                        .expect("allocated by ensure_verify_cap");
+                    fast_linear(
+                        self.backend.as_ref(),
+                        self.caps,
+                        LinearArgs {
+                            rows,
+                            in_dim: d,
+                            out_dim: self.config.vocab_size,
+                        },
+                        self.scratch.final_hidden_all.view(),
+                        self.scratch.x_bf16.view(),
+                        self.weights.lm_head(),
+                        verify_logits.view(),
+                    )?;
+                    if mask_suppressed
+                        && let Some((sup_buf, n_sup)) = &self.suppressed
+                        && *n_sup > 0
+                    {
+                        ops::suppress_logits_f32(
+                            self.backend.as_ref(),
+                            SuppressArgs {
+                                rows,
+                                vocab: self.config.vocab_size,
+                                n_suppressed: *n_sup,
+                            },
+                            sup_buf.view(),
+                            verify_logits.view(),
+                        )?;
+                    }
+                    self.run_argmax(rows, verify_logits.view(), verify_picks.view())?;
+                }
+            }
+            ForwardMode::PrefillNoLogits => {}
+        }
+        Ok(())
+    }
+
+    fn run_argmax(
+        &self,
+        rows: u32,
+        logits: DeviceView<'_>,
+        picks: DeviceView<'_>,
+    ) -> CoreResult<()> {
+        let args = ArgmaxArgs {
+            rows,
+            vocab: self.config.vocab_size,
+        };
+        if self.caps.argmax_2stage && rows <= 4 {
+            ops::argmax_f32_2stage(
+                self.backend.as_ref(),
+                args,
+                logits,
+                self.scratch.argmax_part_val.view(),
+                self.scratch.argmax_part_idx.view(),
+                picks,
+            )
+        } else {
+            ops::argmax_f32(self.backend.as_ref(), args, logits, picks)
+        }
+    }
+
     fn forward_already_embedded(
         &mut self,
         session: SessionId,
@@ -812,6 +1240,9 @@ impl NemoChonkModel {
             }
         }
         if matches!(mode, ForwardMode::VerifyAllRows { .. }) {
+            if rows > self.scratch.verify_cap {
+                self.invalidate_graphs();
+            }
             self.scratch
                 .ensure_verify_cap(&self.backend, self.config.vocab_size, rows)?;
         }
@@ -831,7 +1262,13 @@ impl NemoChonkModel {
         } else {
             None
         };
-        let pass = PassWindow { rows, pos0, kv_cap };
+        let pass = PassWindow {
+            rows,
+            pos0,
+            kv_cap,
+            caps: self.caps,
+            use_pos_dev: false,
+        };
         for (spec, blk) in self.config.blocks.iter().zip(&self.weights.blocks) {
             run_block(
                 self.backend.as_ref(),
@@ -920,14 +1357,16 @@ impl NemoChonkModel {
                     )?;
                     self.scratch.final_hidden_all.slice(0, row_bytes)?
                 };
-                ops::linear_bf16_direct(
+                fast_linear(
                     self.backend.as_ref(),
+                    self.caps,
                     LinearArgs {
                         rows: 1,
                         in_dim: d,
                         out_dim: self.config.vocab_size,
                     },
                     last_hidden_view,
+                    self.scratch.x_bf16.view(),
                     self.weights.lm_head(),
                     self.scratch.logits.view(),
                 )?;
@@ -945,15 +1384,7 @@ impl NemoChonkModel {
                         self.scratch.logits.view(),
                     )?;
                 }
-                ops::argmax_f32(
-                    self.backend.as_ref(),
-                    ArgmaxArgs {
-                        rows: 1,
-                        vocab: self.config.vocab_size,
-                    },
-                    self.scratch.logits.view(),
-                    self.scratch.picks.view(),
-                )?;
+                self.run_argmax(1, self.scratch.logits.view(), self.scratch.picks.view())?;
             }
             ForwardMode::VerifyAllRows { mask_suppressed } => {
                 ops::wide_read_rmsnorm_bf16(
@@ -969,51 +1400,81 @@ impl NemoChonkModel {
                     self.weights.final_norm.view(),
                     self.scratch.final_hidden_all.view(),
                 )?;
-                let verify_logits = self
-                    .scratch
-                    .verify_logits
-                    .as_ref()
-                    .expect("allocated by ensure_verify_cap");
                 let verify_picks = self
                     .scratch
                     .verify_picks
                     .as_ref()
                     .expect("allocated by ensure_verify_cap");
-                ops::linear_bf16_direct(
-                    self.backend.as_ref(),
-                    LinearArgs {
-                        rows,
-                        in_dim: d,
-                        out_dim: self.config.vocab_size,
-                    },
-                    self.scratch.final_hidden_all.view(),
-                    self.weights.lm_head(),
-                    verify_logits.view(),
-                )?;
                 if mask_suppressed
-                    && let Some((sup_buf, n_sup)) = &self.suppressed
-                    && *n_sup > 0
+                    && rows <= 4
+                    && self.caps.lm_head_screen
+                    && let Some(shadows) = &self.weights.lm_shadows
                 {
-                    ops::suppress_logits_f32(
+                    let (mask_view, has_sup) = match &self.suppressed_mask {
+                        Some(m) => (m.view(), 1u32),
+                        None => (self.scratch.dummy_mask.view(), 0u32),
+                    };
+                    ops::lm_head_q4_greedy(
                         self.backend.as_ref(),
-                        SuppressArgs {
+                        LmScreenArgs {
                             rows,
                             vocab: self.config.vocab_size,
-                            n_suppressed: *n_sup,
+                            in_dim: d,
+                            has_suppressed: has_sup,
                         },
-                        sup_buf.view(),
+                        TARGET_Q4_SURVIVOR_CAP,
+                        &LmHeadQ4GreedyViews {
+                            x: self.scratch.final_hidden_all.view(),
+                            w_bf16: self.weights.lm_head(),
+                            q4: shadows.q4.view(),
+                            s4: shadows.s4.view(),
+                            err_norm: shadows.err_norm.view(),
+                            suppressed_mask: mask_view,
+                            norm_x: self.scratch.lm_norm_x.view(),
+                            best_lb_ord: self.scratch.lm_best_lb_ord.view(),
+                            best_approx_pair: self.scratch.lm_best_approx_pair.view(),
+                            ub: self.scratch.lm_ub.view(),
+                            survivors: self.scratch.lm_survivors.view(),
+                            surv_count: self.scratch.lm_surv_count.view(),
+                            picks: verify_picks.view(),
+                        },
+                    )?;
+                } else {
+                    let verify_logits = self
+                        .scratch
+                        .verify_logits
+                        .as_ref()
+                        .expect("allocated by ensure_verify_cap");
+                    fast_linear(
+                        self.backend.as_ref(),
+                        self.caps,
+                        LinearArgs {
+                            rows,
+                            in_dim: d,
+                            out_dim: self.config.vocab_size,
+                        },
+                        self.scratch.final_hidden_all.view(),
+                        self.scratch.x_bf16.view(),
+                        self.weights.lm_head(),
                         verify_logits.view(),
                     )?;
+                    if mask_suppressed
+                        && let Some((sup_buf, n_sup)) = &self.suppressed
+                        && *n_sup > 0
+                    {
+                        ops::suppress_logits_f32(
+                            self.backend.as_ref(),
+                            SuppressArgs {
+                                rows,
+                                vocab: self.config.vocab_size,
+                                n_suppressed: *n_sup,
+                            },
+                            sup_buf.view(),
+                            verify_logits.view(),
+                        )?;
+                    }
+                    self.run_argmax(rows, verify_logits.view(), verify_picks.view())?;
                 }
-                ops::argmax_f32(
-                    self.backend.as_ref(),
-                    ArgmaxArgs {
-                        rows,
-                        vocab: self.config.vocab_size,
-                    },
-                    verify_logits.view(),
-                    verify_picks.view(),
-                )?;
             }
         }
         Ok(())
@@ -1046,9 +1507,8 @@ impl NemoChonkModel {
                 what: "GDP rollback snapshots not allocated",
                 backend: "nemochonk",
             })?;
-            let snap_row = &snaps.slots[kept];
-            for (live, saved) in sess.gdp.iter().zip(snap_row.iter()) {
-                live.copy_from(self.backend.as_ref(), saved)?;
+            for (live, blk_snap) in sess.gdp.iter().zip(snaps.blocks.iter()) {
+                blk_snap.restore_slot(self.backend.as_ref(), kept, live)?;
             }
         }
         if let Some(mtp) = &mut self.mtp {
@@ -1061,6 +1521,22 @@ impl NemoChonkModel {
             )?;
         }
         Ok(())
+    }
+}
+
+fn fast_linear(
+    backend: &dyn Backend,
+    caps: FastCaps,
+    args: LinearArgs,
+    x: DeviceView<'_>,
+    x_bf16: DeviceView<'_>,
+    w: DeviceView<'_>,
+    out: DeviceView<'_>,
+) -> CoreResult<()> {
+    if args.rows <= 4 && caps.linear_v8 {
+        ops::linear_bf16_v8(backend, args, x, w, out)
+    } else {
+        ops::linear_bf16(backend, args, x, x_bf16, w, out)
     }
 }
 
@@ -1079,6 +1555,7 @@ fn run_block(
     pass: PassWindow,
 ) -> CoreResult<()> {
     let rows = pass.rows;
+    let caps = pass.caps;
     let d = cfg.dim;
     let num_streams = cfg.wide_residual.num_residuals;
     let max_forget = cfg.wide_residual.max_forget;
@@ -1128,9 +1605,9 @@ fn run_block(
                 cfg,
                 gdp_w,
                 &sess.gdp[gdp_idx],
-                gdp_snaps.map(|s| (s, gdp_idx)),
+                gdp_snaps.map(|s| &s.blocks[gdp_idx]),
                 scratch,
-                rows,
+                pass,
             )?;
         }
         MixerWeights::SparseMqa(mqa_w) => {
@@ -1179,8 +1656,9 @@ fn run_block(
                 norm.view(),
                 scratch.normed.view(),
             )?;
-            ops::linear_bf16(
+            fast_linear(
                 backend,
+                caps,
                 LinearArgs {
                     rows,
                     in_dim: d,
@@ -1198,8 +1676,9 @@ fn run_block(
                 scratch.ffn_hidden.view(),
                 scratch.ffn_hidden.view(),
             )?;
-            ops::linear_bf16(
+            fast_linear(
                 backend,
+                caps,
                 LinearArgs {
                     rows,
                     in_dim: cfg.hidden_dim,
@@ -1244,7 +1723,7 @@ fn run_block(
                 norm.view(),
                 scratch.normed.view(),
             )?;
-            run_shortcut_moe(backend, cfg, moe_w, scratch, rows)?;
+            run_shortcut_moe(backend, cfg, moe_w, scratch, rows, caps)?;
             ops::wide_write_f32(
                 backend,
                 rows,
@@ -1270,10 +1749,12 @@ fn run_gdp(
     cfg: &NemoChonkConfig,
     w: &GdpWeights,
     st: &GdpSessionState,
-    snap_target: Option<(&GdpVerifySnapshots, usize)>,
+    snap_target: Option<&GdpBlockSnaps>,
     scratch: &Scratch,
-    rows: u32,
+    pass: PassWindow,
 ) -> CoreResult<()> {
+    let rows = pass.rows;
+    let caps = pass.caps;
     let d = cfg.dim;
     let g = &cfg.gdp;
     let q_dim = g.n_qk_heads * g.qk_head_dim;
@@ -1283,82 +1764,176 @@ fn run_gdp(
     let nh = g.n_v_heads;
     let nb = nh * g.num_householder;
 
-    ops::linear_bf16(
-        backend,
-        LinearArgs {
-            rows,
-            in_dim: d,
-            out_dim: q_dim,
-        },
-        scratch.normed.view(),
-        scratch.x_bf16.view(),
-        w.wq.view(),
-        scratch.gdp_q_raw.view(),
-    )?;
-    ops::linear_bf16(
-        backend,
-        LinearArgs {
-            rows,
-            in_dim: d,
-            out_dim: k_dim,
-        },
-        scratch.normed.view(),
-        scratch.x_bf16.view(),
-        w.wk.view(),
-        scratch.gdp_k_raw.view(),
-    )?;
-    ops::linear_bf16(
-        backend,
-        LinearArgs {
-            rows,
-            in_dim: d,
-            out_dim: v_dim,
-        },
-        scratch.normed.view(),
-        scratch.x_bf16.view(),
-        w.wv.view(),
-        scratch.gdp_v_raw.view(),
-    )?;
-    ops::linear_bf16(
-        backend,
-        LinearArgs {
-            rows,
-            in_dim: d,
-            out_dim: v_out,
-        },
-        scratch.normed.view(),
-        scratch.x_bf16.view(),
-        w.wo_gate.view(),
-        scratch.gdp_gate.view(),
-    )?;
-    ops::linear_bf16_direct(
-        backend,
-        LinearArgs {
-            rows,
-            in_dim: d,
-            out_dim: nh,
-        },
-        scratch.normed.view(),
-        w.w_decay.view(),
-        scratch.gdp_decay.view(),
-    )?;
-    ops::linear_bf16_direct(
-        backend,
-        LinearArgs {
-            rows,
-            in_dim: d,
-            out_dim: nb,
-        },
-        scratch.normed.view(),
-        w.w_beta.view(),
-        scratch.gdp_beta.view(),
-    )?;
+    if rows <= 4 && caps.linear_v8 {
+        ops::linear_bf16_split6(
+            backend,
+            LinearSplit6Args {
+                rows,
+                in_dim: d,
+                d0: q_dim,
+                d1: k_dim,
+                d2: v_dim,
+                d3: v_out,
+                d4: nh,
+                d5: nb,
+            },
+            scratch.normed.view(),
+            w.w_in.view(),
+            &Split6Views {
+                o0: scratch.gdp_q_raw.view(),
+                o1: scratch.gdp_k_raw.view(),
+                o2: scratch.gdp_v_raw.view(),
+                o3: scratch.gdp_gate.view(),
+                o4: scratch.gdp_decay.view(),
+                o5: scratch.gdp_beta.view(),
+            },
+        )?;
+    } else {
+        ops::linear_bf16(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: q_dim,
+            },
+            scratch.normed.view(),
+            scratch.x_bf16.view(),
+            w.in_slice(0)?,
+            scratch.gdp_q_raw.view(),
+        )?;
+        ops::linear_bf16(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: k_dim,
+            },
+            scratch.normed.view(),
+            scratch.x_bf16.view(),
+            w.in_slice(1)?,
+            scratch.gdp_k_raw.view(),
+        )?;
+        ops::linear_bf16(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: v_dim,
+            },
+            scratch.normed.view(),
+            scratch.x_bf16.view(),
+            w.in_slice(2)?,
+            scratch.gdp_v_raw.view(),
+        )?;
+        ops::linear_bf16(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: v_out,
+            },
+            scratch.normed.view(),
+            scratch.x_bf16.view(),
+            w.in_slice(3)?,
+            scratch.gdp_gate.view(),
+        )?;
+        ops::linear_bf16_direct(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: nh,
+            },
+            scratch.normed.view(),
+            w.in_slice(4)?,
+            scratch.gdp_decay.view(),
+        )?;
+        ops::linear_bf16_direct(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: nb,
+            },
+            scratch.normed.view(),
+            w.in_slice(5)?,
+            scratch.gdp_beta.view(),
+        )?;
+    }
 
-    if let Some((snaps, gdp_idx)) = snap_target
+    if caps.gdp_fused_snap {
+        let save_snaps = u32::from(snap_target.is_some() && rows > 1);
+        let (q_snaps, k_snaps, v_snaps, state_snaps) = match snap_target {
+            Some(s) if save_snaps != 0 => (
+                s.q_conv.view(),
+                s.k_conv.view(),
+                s.v_conv.view(),
+                s.state.view(),
+            ),
+            _ => (
+                st.q_conv.view(),
+                st.k_conv.view(),
+                st.v_conv.view(),
+                st.state.view(),
+            ),
+        };
+        ops::gdp_conv1d_silu_qkv_snap(
+            backend,
+            GdpConvQkvSnapArgs {
+                rows,
+                q_channels: q_dim,
+                k_channels: k_dim,
+                v_channels: v_dim,
+                kernel_size: g.conv_kernel_size,
+                save_snaps,
+            },
+            &GdpConvQkvSnapViews {
+                q_src: scratch.gdp_q_raw.view(),
+                k_src: scratch.gdp_k_raw.view(),
+                v_src: scratch.gdp_v_raw.view(),
+                q_w: w.q_conv1d.view(),
+                k_w: w.k_conv1d.view(),
+                v_w: w.v_conv1d.view(),
+                q_state: st.q_conv.view(),
+                k_state: st.k_conv.view(),
+                v_state: st.v_conv.view(),
+                q_dst: scratch.gdp_q.view(),
+                k_dst: scratch.gdp_k.view(),
+                v_dst: scratch.gdp_v.view(),
+                q_snaps,
+                k_snaps,
+                v_snaps,
+            },
+        )?;
+        ops::gdp_recurrence_snap(
+            backend,
+            GdpRecSnapArgs {
+                rows,
+                n_heads: g.n_v_heads,
+                qk_dim: g.qk_head_dim,
+                v_dim: g.v_head_dim,
+                num_householder: g.num_householder,
+                save_snaps,
+                eps: 1e-6,
+                q_scale: (g.qk_head_dim as f32).powf(-0.5),
+            },
+            &GdpRecurrenceViews {
+                q: scratch.gdp_q.view(),
+                k: scratch.gdp_k.view(),
+                v: scratch.gdp_v.view(),
+                decay_in: scratch.gdp_decay.view(),
+                beta_in: scratch.gdp_beta.view(),
+                a_log: w.a_log.view(),
+                dt_bias: w.dt_bias.view(),
+                state: st.state.view(),
+                out: scratch.gdp_rec_out.view(),
+            },
+            state_snaps,
+        )?;
+    } else if let Some(blk_snap) = snap_target
         && rows > 1
     {
-        // During speculative verification (`rows = 1 + k`), step conv + recurrence one token
-        // at a time and snapshot the exact state after rows `0..rows-1` for instant rollback.
+        // Fallback path for backends without fused snapshot kernels.
         let q_bytes = u64::from(q_dim) * 4;
         let k_bytes = u64::from(k_dim) * 4;
         let v_bytes = u64::from(v_dim) * 4;
@@ -1427,7 +2002,7 @@ fn run_gdp(
                 },
             )?;
             if r + 1 < rows {
-                snaps.slots[r as usize][gdp_idx].copy_from(backend, st)?;
+                blk_snap.capture_slot(backend, r as usize, st)?;
             }
         }
     } else {
@@ -1506,8 +2081,9 @@ fn run_gdp(
         scratch.gdp_norm_out.view(),
     )?;
 
-    ops::linear_bf16(
+    fast_linear(
         backend,
+        caps,
         LinearArgs {
             rows,
             in_dim: v_out,
@@ -1528,7 +2104,13 @@ fn run_sparse_mqa(
     scratch: &Scratch,
     pass: PassWindow,
 ) -> CoreResult<()> {
-    let PassWindow { rows, pos0, kv_cap } = pass;
+    let PassWindow {
+        rows,
+        pos0,
+        kv_cap,
+        caps,
+        use_pos_dev,
+    } = pass;
     let dsa = cfg.dsa.as_ref().ok_or_else(|| CoreError::ConfigMissing {
         key: "dsa".to_owned(),
     })?;
@@ -1536,90 +2118,146 @@ fn run_sparse_mqa(
     let q_dim = cfg.n_heads * cfg.head_dim;
     let kv_dim = cfg.n_kv_heads * cfg.head_dim;
 
-    // 1. Project Q, K, V and append FP8 KV rows to the 528-byte cache.
-    ops::linear_bf16(
-        backend,
-        LinearArgs {
-            rows,
-            in_dim: d,
-            out_dim: q_dim,
-        },
-        scratch.normed.view(),
-        scratch.x_bf16.view(),
-        w.wq.view(),
-        scratch.mqa_q.view(),
-    )?;
-    ops::linear_bf16(
-        backend,
-        LinearArgs {
-            rows,
-            in_dim: d,
-            out_dim: kv_dim,
-        },
-        scratch.normed.view(),
-        scratch.x_bf16.view(),
-        w.wk.view(),
-        scratch.mqa_k.view(),
-    )?;
-    ops::linear_bf16(
-        backend,
-        LinearArgs {
-            rows,
-            in_dim: d,
-            out_dim: kv_dim,
-        },
-        scratch.normed.view(),
-        scratch.x_bf16.view(),
-        w.wv.view(),
-        scratch.mqa_v.view(),
-    )?;
-    ops::mqa_fp8_kv_write(
-        backend,
-        MqaKvWriteArgs {
-            rows,
-            head_dim: cfg.head_dim,
-            pos0,
-            kv_cap,
-            amax_floor: 0.0,
-        },
-        scratch.mqa_k.view(),
-        scratch.mqa_v.view(),
-        st.kv_cache.view(),
-    )?;
+    // 1. Project Q, K, V, and indexer K (fused 4-way launch on decode).
+    if rows <= 4 && caps.linear_v8 {
+        ops::linear_bf16_split4(
+            backend,
+            LinearSplit4Args {
+                rows,
+                in_dim: d,
+                d0: q_dim,
+                d1: kv_dim,
+                d2: kv_dim,
+                d3: dsa.head_dim,
+            },
+            scratch.normed.view(),
+            w.w_in.view(),
+            &Split4Views {
+                o0: scratch.mqa_q.view(),
+                o1: scratch.mqa_k.view(),
+                o2: scratch.mqa_v.view(),
+                o3: scratch.idx_k.view(),
+            },
+        )?;
+    } else {
+        ops::linear_bf16(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: q_dim,
+            },
+            scratch.normed.view(),
+            scratch.x_bf16.view(),
+            w.in_slice(0)?,
+            scratch.mqa_q.view(),
+        )?;
+        ops::linear_bf16(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: kv_dim,
+            },
+            scratch.normed.view(),
+            scratch.x_bf16.view(),
+            w.in_slice(1)?,
+            scratch.mqa_k.view(),
+        )?;
+        ops::linear_bf16(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: kv_dim,
+            },
+            scratch.normed.view(),
+            scratch.x_bf16.view(),
+            w.in_slice(2)?,
+            scratch.mqa_v.view(),
+        )?;
+        ops::linear_bf16(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: dsa.head_dim,
+            },
+            scratch.normed.view(),
+            scratch.x_bf16.view(),
+            w.in_slice(3)?,
+            scratch.idx_k.view(),
+        )?;
+    }
 
-    // 2. Always populate the indexer K cache so future tokens past `topk` can query these keys.
-    ops::linear_bf16(
-        backend,
-        LinearArgs {
-            rows,
-            in_dim: d,
-            out_dim: dsa.head_dim,
-        },
-        scratch.normed.view(),
-        scratch.x_bf16.view(),
-        w.indexer.wk.view(),
-        scratch.idx_k.view(),
-    )?;
-    ops::idx_k_cache_write(
-        backend,
-        IdxKCacheArgs {
-            rows,
-            head_dim: dsa.head_dim,
-            pos0,
-            kv_cap,
-            eps: dsa.norm_eps,
-            amax_floor: DSA_IDX_AMAX_FLOOR,
-        },
-        scratch.idx_k.view(),
-        w.indexer.k_norm_w.view(),
-        w.indexer.k_norm_b.view(),
-        st.idx_k_cache.view(),
-    )?;
+    // 2. Append FP8 KV rows and indexer K rows (device-position variants inside graphs).
+    if use_pos_dev {
+        ops::mqa_fp8_kv_write_dpos(
+            backend,
+            KvWriteDposArgs {
+                rows,
+                head_dim: cfg.head_dim,
+                kv_cap,
+                pos_offset: 0,
+                eps: 0.0,
+                amax_floor: 0.0,
+            },
+            scratch.mqa_k.view(),
+            scratch.mqa_v.view(),
+            scratch.pos_dev.view(),
+            st.kv_cache.view(),
+        )?;
+        ops::idx_k_cache_write_dpos(
+            backend,
+            KvWriteDposArgs {
+                rows,
+                head_dim: dsa.head_dim,
+                kv_cap,
+                pos_offset: 0,
+                eps: dsa.norm_eps,
+                amax_floor: DSA_IDX_AMAX_FLOOR,
+            },
+            scratch.idx_k.view(),
+            w.indexer.k_norm_w.view(),
+            w.indexer.k_norm_b.view(),
+            scratch.pos_dev.view(),
+            st.idx_k_cache.view(),
+        )?;
+    } else {
+        ops::mqa_fp8_kv_write(
+            backend,
+            MqaKvWriteArgs {
+                rows,
+                head_dim: cfg.head_dim,
+                pos0,
+                kv_cap,
+                amax_floor: 0.0,
+            },
+            scratch.mqa_k.view(),
+            scratch.mqa_v.view(),
+            st.kv_cache.view(),
+        )?;
+        ops::idx_k_cache_write(
+            backend,
+            IdxKCacheArgs {
+                rows,
+                head_dim: dsa.head_dim,
+                pos0,
+                kv_cap,
+                eps: dsa.norm_eps,
+                amax_floor: DSA_IDX_AMAX_FLOOR,
+            },
+            scratch.idx_k.view(),
+            w.indexer.k_norm_w.view(),
+            w.indexer.k_norm_b.view(),
+            st.idx_k_cache.view(),
+        )?;
+    }
 
     // 3. Score + top-k select only when at least one row has `seq_len > topk`.
     // Sub-chunked to `IDX_SCORE_CHUNK_ROWS` rows so `idx_scores` never exceeds 128 MiB at 1M context.
     let seq_len_max = pos0 + rows;
-    if seq_len_max > dsa.topk {
+    if !use_pos_dev && seq_len_max > dsa.topk {
         let scores = scratch
             .idx_scores
             .as_ref()
@@ -1639,8 +2277,9 @@ fn run_sparse_mqa(
             w.indexer.q_input_norm_b.view(),
             scratch.idx_q_in.view(),
         )?;
-        ops::linear_bf16(
+        fast_linear(
             backend,
+            caps,
             LinearArgs {
                 rows,
                 in_dim: d,
@@ -1651,14 +2290,16 @@ fn run_sparse_mqa(
             w.indexer.wq_b.view(),
             scratch.idx_q.view(),
         )?;
-        ops::linear_bf16_direct(
+        fast_linear(
             backend,
+            caps,
             LinearArgs {
                 rows,
                 in_dim: d,
                 out_dim: dsa.n_heads,
             },
             scratch.normed.view(),
+            scratch.x_bf16.view(),
             w.indexer.weights_proj.view(),
             scratch.idx_w_raw.view(),
         )?;
@@ -1741,10 +2382,29 @@ fn run_sparse_mqa(
         }
     }
 
-    // 4. Sparse / dense FP8 MQA attention (Split-K on short-row long-context decode) + output projection.
+    // 4. Sparse / dense FP8 MQA attention (shared-KV cooperative decode kernel when supported).
     let scale = (cfg.head_dim as f32).powf(-0.5);
     let max_keys = seq_len_max.min(dsa.topk);
-    if rows <= 4 && max_keys >= 256 {
+    if caps.mqa_sharedkv && rows <= 4 && cfg.n_heads == 16 && cfg.head_dim == 256 {
+        ops::mqa_fp8_attn_sharedkv(
+            backend,
+            MqaSharedKvArgs {
+                rows,
+                n_heads: cfg.n_heads,
+                head_dim: cfg.head_dim,
+                pos0,
+                topk: dsa.topk,
+                use_pos_dev: u32::from(use_pos_dev),
+                pos_offset: 0,
+                scale,
+            },
+            scratch.mqa_q.view(),
+            st.kv_cache.view(),
+            scratch.idx_topk.view(),
+            scratch.pos_dev.view(),
+            scratch.mqa_attn_out.view(),
+        )?;
+    } else if rows <= 4 && max_keys >= 256 {
         ops::mqa_fp8_attn_splitk(
             backend,
             MqaAttnSplitkArgs {
@@ -1782,8 +2442,9 @@ fn run_sparse_mqa(
             scratch.mqa_attn_out.view(),
         )?;
     }
-    ops::linear_bf16(
+    fast_linear(
         backend,
+        caps,
         LinearArgs {
             rows,
             in_dim: q_dim,
@@ -1802,6 +2463,7 @@ fn run_shortcut_moe(
     w: &MoeFfnWeights,
     scratch: &Scratch,
     rows: u32,
+    caps: FastCaps,
 ) -> CoreResult<()> {
     let moe = cfg.moe.as_ref().ok_or_else(|| CoreError::ConfigMissing {
         key: "moe".to_owned(),
@@ -1811,8 +2473,9 @@ fn run_shortcut_moe(
     let ld = moe.expert_latent_dim;
 
     // 1. Shared expert on post-mixer `scratch.normed` -> `scratch.ffn_out`.
-    ops::linear_bf16(
+    fast_linear(
         backend,
+        caps,
         LinearArgs {
             rows,
             in_dim: d,
@@ -1830,8 +2493,9 @@ fn run_shortcut_moe(
         scratch.ffn_hidden.view(),
         scratch.ffn_hidden.view(),
     )?;
-    ops::linear_bf16(
+    fast_linear(
         backend,
+        caps,
         LinearArgs {
             rows,
             in_dim: eh,
@@ -1844,17 +2508,45 @@ fn run_shortcut_moe(
     )?;
 
     // 2. Router (exact FP32 compute) + latent down projection on pre-mixer `scratch.shortcut_normed`.
-    ops::linear_bf16_direct(
-        backend,
-        LinearArgs {
-            rows,
-            in_dim: d,
-            out_dim: moe.num_experts,
-        },
-        scratch.shortcut_normed.view(),
-        w.gate.view(),
-        scratch.router_logits.view(),
-    )?;
+    if rows <= 4 && caps.linear_v8 {
+        ops::linear_bf16_split2(
+            backend,
+            LinearSplit2Args {
+                rows,
+                in_dim: d,
+                d0: moe.num_experts,
+                d1: ld,
+            },
+            scratch.shortcut_normed.view(),
+            w.w_gate_down.view(),
+            scratch.router_logits.view(),
+            scratch.moe_latent_in.view(),
+        )?;
+    } else {
+        ops::linear_bf16_direct(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: moe.num_experts,
+            },
+            scratch.shortcut_normed.view(),
+            w.gate_down_slice(0)?,
+            scratch.router_logits.view(),
+        )?;
+        ops::linear_bf16(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: ld,
+            },
+            scratch.shortcut_normed.view(),
+            scratch.x_bf16.view(),
+            w.gate_down_slice(1)?,
+            scratch.moe_latent_in.view(),
+        )?;
+    }
     ops::moe_route_sigmoid_bias(
         backend,
         MoeRouteArgs {
@@ -1868,20 +2560,8 @@ fn run_shortcut_moe(
         scratch.topk_ids.view(),
         scratch.topk_weights.view(),
     )?;
-    ops::linear_bf16(
-        backend,
-        LinearArgs {
-            rows,
-            in_dim: d,
-            out_dim: ld,
-        },
-        scratch.shortcut_normed.view(),
-        scratch.x_bf16.view(),
-        w.down_proj.view(),
-        scratch.moe_latent_in.view(),
-    )?;
 
-    // 3. Routed MXFP4 experts (grouped on prefill, direct on decode).
+    // 3. Routed MXFP4 experts (bit-exact dead-weight compacted + dynamic ReLU² sparse when supported).
     let w1_args = MoeW1Args {
         rows,
         top_k: moe.num_experts_per_tok,
@@ -1895,15 +2575,12 @@ fn run_shortcut_moe(
         in_dim: eh,
         out_dim: ld,
     };
-    let ([w1, s1, w2, s2], grouped) = w.bank.prepare(
-        backend,
-        scratch.topk_ids.view(),
-        rows * moe.num_experts_per_tok,
-        moe.num_experts,
-    )?;
-    if grouped && rows >= MOE_GROUP_MIN_ROWS {
+    if let Some(compacted) = w.bank.compacted()
+        && caps.moe_compact_sparse
+    {
         let total_pairs = rows * moe.num_experts_per_tok;
         let max_items = total_pairs.min(moe.num_experts + total_pairs / 8).max(1);
+        let mask_words = eh.div_ceil(32);
         ops::moe_plan_groups(
             backend,
             MoePlanArgs {
@@ -1917,53 +2594,125 @@ fn run_shortcut_moe(
             scratch.moe_work_items.view(),
             scratch.moe_num_items.view(),
         )?;
-        ops::moe_mxfp4_w1_grouped(
+        ops::moe_mxfp4_w1_compact_grouped(
             backend,
-            w1_args,
+            MoeW1CompactArgs {
+                rows,
+                top_k: moe.num_experts_per_tok,
+                in_dim: ld,
+                max_out_dim: eh,
+                mask_words,
+                clamp_scale: cfg.clamped_relu2_scale,
+            },
+            compacted.max_live,
             max_items,
-            &MoeGroupedViews {
+            &MoeW1CompactViews {
                 input: scratch.moe_latent_in.view(),
-                weight: w1,
-                scales: s1,
+                w1_compact: compacted.w1_compact.view(),
+                s1_compact: compacted.s1_compact.view(),
+                meta: compacted.meta.view(),
                 sorted_pairs: scratch.moe_sorted_pairs.view(),
                 items: scratch.moe_work_items.view(),
                 num_items: scratch.moe_num_items.view(),
-                output: scratch.moe_act.view(),
+                act_out: scratch.moe_act.view(),
+                act_mask: scratch.moe_act_mask.view(),
             },
         )?;
-        ops::moe_mxfp4_w2_grouped(
+        ops::moe_mxfp4_w2_colmajor_sparse(
             backend,
-            w2_args,
+            MoeW2SparseArgs {
+                rows,
+                top_k: moe.num_experts_per_tok,
+                max_in_dim: eh,
+                out_dim: ld,
+                orig_k_blocks: eh / 32,
+                mask_words,
+            },
             max_items,
-            &MoeGroupedViews {
-                input: scratch.moe_act.view(),
-                weight: w2,
-                scales: s2,
+            &MoeW2SparseViews {
+                act: scratch.moe_act.view(),
+                act_mask: scratch.moe_act_mask.view(),
+                w2_col: compacted.w2_col.view(),
+                s2_blk: compacted.s2_blk.view(),
+                live_blk_idx: compacted.live_blk_idx.view(),
+                meta: compacted.meta.view(),
                 sorted_pairs: scratch.moe_sorted_pairs.view(),
                 items: scratch.moe_work_items.view(),
                 num_items: scratch.moe_num_items.view(),
-                output: scratch.moe_w2_slots.view(),
+                slots_out: scratch.moe_w2_slots.view(),
             },
         )?;
     } else {
-        ops::moe_mxfp4_w1(
+        let ([w1, s1, w2, s2], grouped) = w.bank.prepare(
             backend,
-            w1_args,
-            scratch.moe_latent_in.view(),
-            w1,
-            s1,
             scratch.topk_ids.view(),
-            scratch.moe_act.view(),
+            rows * moe.num_experts_per_tok,
+            moe.num_experts,
         )?;
-        ops::moe_mxfp4_w2(
-            backend,
-            w2_args,
-            scratch.moe_act.view(),
-            w2,
-            s2,
-            scratch.topk_ids.view(),
-            scratch.moe_w2_slots.view(),
-        )?;
+        if grouped && rows >= MOE_GROUP_MIN_ROWS {
+            let total_pairs = rows * moe.num_experts_per_tok;
+            let max_items = total_pairs.min(moe.num_experts + total_pairs / 8).max(1);
+            ops::moe_plan_groups(
+                backend,
+                MoePlanArgs {
+                    rows,
+                    top_k: moe.num_experts_per_tok,
+                    n_experts: moe.num_experts,
+                    max_items,
+                },
+                scratch.topk_ids.view(),
+                scratch.moe_sorted_pairs.view(),
+                scratch.moe_work_items.view(),
+                scratch.moe_num_items.view(),
+            )?;
+            ops::moe_mxfp4_w1_grouped(
+                backend,
+                w1_args,
+                max_items,
+                &MoeGroupedViews {
+                    input: scratch.moe_latent_in.view(),
+                    weight: w1,
+                    scales: s1,
+                    sorted_pairs: scratch.moe_sorted_pairs.view(),
+                    items: scratch.moe_work_items.view(),
+                    num_items: scratch.moe_num_items.view(),
+                    output: scratch.moe_act.view(),
+                },
+            )?;
+            ops::moe_mxfp4_w2_grouped(
+                backend,
+                w2_args,
+                max_items,
+                &MoeGroupedViews {
+                    input: scratch.moe_act.view(),
+                    weight: w2,
+                    scales: s2,
+                    sorted_pairs: scratch.moe_sorted_pairs.view(),
+                    items: scratch.moe_work_items.view(),
+                    num_items: scratch.moe_num_items.view(),
+                    output: scratch.moe_w2_slots.view(),
+                },
+            )?;
+        } else {
+            ops::moe_mxfp4_w1(
+                backend,
+                w1_args,
+                scratch.moe_latent_in.view(),
+                w1,
+                s1,
+                scratch.topk_ids.view(),
+                scratch.moe_act.view(),
+            )?;
+            ops::moe_mxfp4_w2(
+                backend,
+                w2_args,
+                scratch.moe_act.view(),
+                w2,
+                s2,
+                scratch.topk_ids.view(),
+                scratch.moe_w2_slots.view(),
+            )?;
+        }
     }
 
     // 4. Deterministic top-k reduction -> latent RMSNorm -> latent up projection.
@@ -1985,8 +2734,9 @@ fn run_shortcut_moe(
         w.routed_expert_norm.view(),
         scratch.moe_latent_normed.view(),
     )?;
-    ops::linear_bf16(
+    fast_linear(
         backend,
+        caps,
         LinearArgs {
             rows,
             in_dim: ld,
@@ -2086,6 +2836,7 @@ impl Model for NemoChonkModel {
     }
 
     fn close_session(&mut self, session: SessionId) -> CoreResult<()> {
+        self.invalidate_graphs();
         if self
             .pending_verify
             .as_ref()
@@ -2103,8 +2854,10 @@ impl Model for NemoChonkModel {
     }
 
     fn suppress_tokens(&mut self, ids: &[TokenId]) -> CoreResult<()> {
+        self.invalidate_graphs();
         if ids.is_empty() {
             self.suppressed = None;
+            self.suppressed_mask = None;
             return Ok(());
         }
         let raw: Vec<u32> = ids.iter().map(|t| t.get()).collect();
@@ -2115,6 +2868,22 @@ impl Model for NemoChonkModel {
         let buf = alloc_tagged(&self.backend, MemTag::Activations, u64::from(n) * 4)?;
         self.backend.copy_h2d(buf.view(), cast_slice(&raw))?;
         self.suppressed = Some((buf, n));
+
+        let mask_words = self.info.vocab.div_ceil(32) as usize;
+        let mut mask_host = vec![0u32; mask_words];
+        for &id in &raw {
+            if id < self.info.vocab {
+                mask_host[(id >> 5) as usize] |= 1u32 << (id & 31);
+            }
+        }
+        let mask_buf = alloc_tagged(
+            &self.backend,
+            MemTag::Activations,
+            (mask_words * 4).max(4) as u64,
+        )?;
+        self.backend
+            .copy_h2d(mask_buf.view(), cast_slice(&mask_host))?;
+        self.suppressed_mask = Some(mask_buf);
         Ok(())
     }
 
@@ -2207,6 +2976,7 @@ impl Model for NemoChonkModel {
     }
 
     fn teardown(&mut self) -> CoreResult<()> {
+        self.invalidate_graphs();
         self.pending_verify = None;
         if let Some(mtp) = &mut self.mtp {
             mtp.clear_sessions();
@@ -2338,6 +3108,7 @@ impl Speculating for NemoChonkModel {
 
         let suppressed_view: Option<(DeviceView<'_>, u32)> =
             self.suppressed.as_ref().map(|(buf, n)| (buf.view(), *n));
+        let suppressed_mask_view = self.suppressed_mask.as_ref().map(DeviceBuffer::view);
         let drafts = self
             .mtp
             .as_mut()
@@ -2348,7 +3119,9 @@ impl Speculating for NemoChonkModel {
                 depth,
                 tok_embeddings: self.weights.tok_embeddings.view(),
                 lm_head: self.weights.lm_head(),
+                lm_shadows: self.weights.lm_shadows.as_ref(),
                 suppressed: suppressed_view,
+                suppressed_mask: suppressed_mask_view,
             })?;
 
         let mut block = Vec::with_capacity(1 + drafts.len());
@@ -2376,7 +3149,51 @@ impl Speculating for NemoChonkModel {
             verify_picks.slice(0, (block_len * 4) as u64)?,
             &mut pick_bytes,
         )?;
-        let picks: &[i32] = cast_slice(&pick_bytes);
+        let mut picks: Vec<i32> = cast_slice(&pick_bytes).to_vec();
+
+        // Rare exact fallback if Q4 Cauchy-Schwarz survivor cap overflowed (`pick == -2`).
+        let row_bytes = u64::from(self.config.dim) * 4;
+        for (row, pick_slot) in picks.iter_mut().enumerate() {
+            if *pick_slot == -2 {
+                let row_h = self
+                    .scratch
+                    .final_hidden_all
+                    .slice(row as u64 * row_bytes, row_bytes)?;
+                fast_linear(
+                    self.backend.as_ref(),
+                    self.caps,
+                    LinearArgs {
+                        rows: 1,
+                        in_dim: self.config.dim,
+                        out_dim: self.config.vocab_size,
+                    },
+                    row_h,
+                    self.scratch.x_bf16.view(),
+                    self.weights.lm_head(),
+                    self.scratch.logits.view(),
+                )?;
+                if let Some((sup_buf, n_sup)) = &self.suppressed
+                    && *n_sup > 0
+                {
+                    ops::suppress_logits_f32(
+                        self.backend.as_ref(),
+                        SuppressArgs {
+                            rows: 1,
+                            vocab: self.config.vocab_size,
+                            n_suppressed: *n_sup,
+                        },
+                        sup_buf.view(),
+                        self.scratch.logits.view(),
+                    )?;
+                }
+                self.run_argmax(1, self.scratch.logits.view(), self.scratch.picks.view())?;
+                self.backend.sync()?;
+                let mut fb = [0u8; 4];
+                self.backend
+                    .copy_d2h(self.scratch.picks.slice(0, 4)?, &mut fb)?;
+                *pick_slot = i32::from_le_bytes(fb);
+            }
+        }
 
         let mut accepted = 0u32;
         let mut produced = Vec::with_capacity(block_len);
@@ -2412,7 +3229,7 @@ impl Speculating for NemoChonkModel {
         &mut self,
         session: SessionId,
         first: TokenId,
-        _hint: DraftHint,
+        hint: DraftHint,
         proposal: &[TokenId],
     ) -> CoreResult<Option<VerifiedBlock>> {
         let depth = self.draft_depth;
@@ -2434,6 +3251,7 @@ impl Speculating for NemoChonkModel {
         }
         let suppressed_view: Option<(DeviceView<'_>, u32)> =
             self.suppressed.as_ref().map(|(buf, n)| (buf.view(), *n));
+        let suppressed_mask_view = self.suppressed_mask.as_ref().map(DeviceBuffer::view);
         let mut drafts =
             self.mtp
                 .as_mut()
@@ -2444,7 +3262,9 @@ impl Speculating for NemoChonkModel {
                     depth,
                     tok_embeddings: self.weights.tok_embeddings.view(),
                     lm_head: self.weights.lm_head(),
+                    lm_shadows: self.weights.lm_shadows.as_ref(),
                     suppressed: suppressed_view,
+                    suppressed_mask: suppressed_mask_view,
                 })?;
         // Honor caller-supplied scaffold proposal prefix where provided.
         for (dst, &prop) in drafts.iter_mut().zip(proposal.iter()) {
@@ -2455,8 +3275,106 @@ impl Speculating for NemoChonkModel {
         block.push(first);
         block.extend_from_slice(&drafts);
         let block_len = block.len();
+        let vocab = self.info.vocab as usize;
 
-        // Leave logits unmasked: the scheduler applies suppression + sampling/logprobs.
+        // Greedy two-phase verification uses exact 2-stage Cauchy-Schwarz Q4 LM head
+        // and returns `VerifiedBlock::tops` (16 bytes D2H instead of 2 MiB logits).
+        if hint.sampling.is_greedy()
+            && block_len <= 4
+            && self.caps.lm_head_screen
+            && self.weights.lm_shadows.is_some()
+        {
+            self.forward_tokens(
+                session,
+                &block,
+                ForwardMode::VerifyAllRows {
+                    mask_suppressed: true,
+                },
+            )?;
+            let verify_picks = self
+                .scratch
+                .verify_picks
+                .as_ref()
+                .expect("allocated by forward_tokens");
+            let mut pick_bytes = vec![0u8; block_len * 4];
+            self.backend.sync()?;
+            self.backend.copy_d2h(
+                verify_picks.slice(0, (block_len * 4) as u64)?,
+                &mut pick_bytes,
+            )?;
+            let mut picks: Vec<i32> = cast_slice(&pick_bytes).to_vec();
+
+            // Rare exact fallback if Q4 Cauchy-Schwarz survivor cap overflowed (`pick == -2`).
+            let row_bytes = u64::from(self.config.dim) * 4;
+            for (row, pick_slot) in picks.iter_mut().enumerate() {
+                if *pick_slot == -2 {
+                    let row_h = self
+                        .scratch
+                        .final_hidden_all
+                        .slice(row as u64 * row_bytes, row_bytes)?;
+                    fast_linear(
+                        self.backend.as_ref(),
+                        self.caps,
+                        LinearArgs {
+                            rows: 1,
+                            in_dim: self.config.dim,
+                            out_dim: self.config.vocab_size,
+                        },
+                        row_h,
+                        self.scratch.x_bf16.view(),
+                        self.weights.lm_head(),
+                        self.scratch.logits.view(),
+                    )?;
+                    if let Some((sup_buf, n_sup)) = &self.suppressed
+                        && *n_sup > 0
+                    {
+                        ops::suppress_logits_f32(
+                            self.backend.as_ref(),
+                            SuppressArgs {
+                                rows: 1,
+                                vocab: self.config.vocab_size,
+                                n_suppressed: *n_sup,
+                            },
+                            sup_buf.view(),
+                            self.scratch.logits.view(),
+                        )?;
+                    }
+                    self.run_argmax(1, self.scratch.logits.view(), self.scratch.picks.view())?;
+                    self.backend.sync()?;
+                    let mut fb = [0u8; 4];
+                    self.backend
+                        .copy_d2h(self.scratch.picks.slice(0, 4)?, &mut fb)?;
+                    *pick_slot = i32::from_le_bytes(fb);
+                }
+            }
+
+            let mut tops = Vec::with_capacity(block_len);
+            for &pick in &picks {
+                if pick < 0 || pick.cast_unsigned() >= self.info.vocab {
+                    return Err(CoreError::InvalidValue {
+                        key: "verify_pick",
+                        value: format!("non-finite or out-of-range target pick {pick}"),
+                    });
+                }
+                tops.push(shiso_core::model::RowTop {
+                    ids: vec![TokenId::new(pick.cast_unsigned())],
+                    values: vec![1.0],
+                });
+            }
+            self.pending_verify = Some(PendingVerify {
+                session,
+                pos0,
+                drafts: drafts.clone(),
+            });
+            return Ok(Some(VerifiedBlock {
+                drafts,
+                logits: Vec::new(),
+                vocab,
+                tops,
+            }));
+        }
+
+        // Sampled / non-greedy path: leave logits unmasked for the scheduler's sampler.
         self.forward_tokens(
             session,
             &block,
@@ -2465,7 +3383,6 @@ impl Speculating for NemoChonkModel {
             },
         )?;
 
-        let vocab = self.info.vocab as usize;
         let total_floats = block_len * vocab;
         let total_bytes = (total_floats * 4) as u64;
         let verify_logits = self

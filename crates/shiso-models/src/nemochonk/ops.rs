@@ -17,6 +17,83 @@ use shiso_core::{
 /// Kernel module name in `shiso-kernels`.
 pub const MODULE: &str = "nemochonk";
 
+/// Runtime capability flags probed from the active [`Backend`].
+///
+/// Allows the NemoChonk loader and forward pass to use optional high-throughput
+/// kernels (streaming BF16 GEMV, fused stacked projections, compacted sparse
+/// MXFP4 MoE, shared-KV attention, two-stage LM head screening, and fused GDP
+/// verification snapshots) without naming any backend crate or breaking backends
+/// that ship only the baseline kernel set.
+#[derive(Debug, Clone, Copy, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag tracks one independent probed optional kernel family"
+)]
+pub struct FastCaps {
+    /// Streaming 8-warp BF16 GEMV and fused stacked projection splitters.
+    pub linear_v8: bool,
+    /// Cooperative 16-head shared-KV Sparse MQA attention and device-position KV writes.
+    pub mqa_sharedkv: bool,
+    /// Two-stage multi-block parallel argmax.
+    pub argmax_2stage: bool,
+    /// Two-stage Cauchy-Schwarz Q4 target LM head and Q2 draft screening head.
+    pub lm_head_screen: bool,
+    /// Bit-exact dead-weight compacted MXFP4 W1 + column-major dynamic-sparse W2.
+    pub moe_compact_sparse: bool,
+    /// Fused 3-in-1 QKV conv1d + single-launch GDP recurrence with inline snapshots.
+    pub gdp_fused_snap: bool,
+}
+
+impl FastCaps {
+    /// Probes `backend` for each optional fast kernel family.
+    #[must_use]
+    pub fn probe(backend: &dyn Backend) -> Self {
+        let has = |name: &'static str| {
+            backend
+                .max_block_threads(KernelRef::new(MODULE, name))
+                .is_some()
+        };
+        Self {
+            linear_v8: has("kernel_nemochonk_linear_bf16_v8")
+                && has("kernel_nemochonk_linear_bf16_split6")
+                && has("kernel_nemochonk_linear_bf16_split4")
+                && has("kernel_nemochonk_linear_bf16_split2"),
+            mqa_sharedkv: has("kernel_nemochonk_mqa_fp8_attn_sharedkv")
+                && has("kernel_nemochonk_mqa_bf16_attn_sharedkv")
+                && has("kernel_nemochonk_mqa_fp8_kv_write_dpos")
+                && has("kernel_nemochonk_mqa_bf16_kv_write_dpos")
+                && has("kernel_nemochonk_idx_k_cache_write_dpos"),
+            argmax_2stage: has("kernel_nemochonk_argmax_f32_stage1")
+                && has("kernel_nemochonk_argmax_f32_stage2"),
+            lm_head_screen: has("kernel_nemochonk_lm_head_pack_shadows")
+                && has("kernel_nemochonk_lm_head_prep_rows")
+                && has("kernel_nemochonk_lm_head_q4_screen")
+                && has("kernel_nemochonk_lm_head_q4_anchor")
+                && has("kernel_nemochonk_lm_head_q4_collect")
+                && has("kernel_nemochonk_lm_head_q4_refine")
+                && has("kernel_nemochonk_lm_head_q2_screen")
+                && has("kernel_nemochonk_lm_head_q2_refine_p1")
+                && has("kernel_nemochonk_lm_head_q2_refine_p2"),
+            moe_compact_sparse: has("kernel_nemochonk_moe_mxfp4_w1_compact_grouped")
+                && has("kernel_nemochonk_moe_mxfp4_w2_colmajor_sparse"),
+            gdp_fused_snap: has("kernel_nemochonk_gdp_conv1d_silu_qkv_snap")
+                && has("kernel_nemochonk_gdp_recurrence_snap"),
+        }
+    }
+}
+
+/// Number of partial blocks used by two-stage parallel argmax.
+pub const ARGMAX_STAGE1_BLOCKS: u32 = 64;
+
+/// Number of screening blocks used by the 2-bit MTP draft LM head (`1` candidate per block).
+pub const DRAFT_Q2_SCREEN_BLOCKS: u32 = 512;
+
+/// Per-row packed int8 activation stride (in `u32` words) used by `lm_head_q4_greedy`.
+pub const LM_XPACK_STRIDE_U32: u32 = 1280;
+
+/// Maximum per-row survivor capacity for exact Q4 Cauchy-Schwarz LM head refinement.
+pub const TARGET_Q4_SURVIVOR_CAP: u32 = 8192;
+
 /// Threshold above which BF16 linear projections dispatch to device BLAS when available.
 pub const BLAS_MIN_ROWS: u32 = 5;
 
@@ -1910,6 +1987,1096 @@ pub fn vit_gelu(
                 KernelArg::Bytes(bytes_of(&args)),
                 KernelArg::Buffer(x),
                 KernelArg::Buffer(out),
+            ],
+        ),
+    )
+}
+
+// ---- fast decode, compacted sparse MoE, and screened LM head ABI -----------
+
+/// Arguments for `kernel_nemochonk_linear_bf16_split6`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct LinearSplit6Args {
+    /// Activation rows (`1..=4`).
+    pub rows: u32,
+    /// Shared input width.
+    pub in_dim: u32,
+    /// Output width 0 (`q`).
+    pub d0: u32,
+    /// Output width 1 (`k`).
+    pub d1: u32,
+    /// Output width 2 (`v`).
+    pub d2: u32,
+    /// Output width 3 (`gate`).
+    pub d3: u32,
+    /// Output width 4 (`decay`).
+    pub d4: u32,
+    /// Output width 5 (`beta`).
+    pub d5: u32,
+}
+const _: () = assert!(size_of::<LinearSplit6Args>() == 32);
+
+/// Arguments for `kernel_nemochonk_linear_bf16_split4`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct LinearSplit4Args {
+    /// Activation rows (`1..=4`).
+    pub rows: u32,
+    /// Shared input width.
+    pub in_dim: u32,
+    /// Output width 0 (`q`).
+    pub d0: u32,
+    /// Output width 1 (`k`).
+    pub d1: u32,
+    /// Output width 2 (`v`).
+    pub d2: u32,
+    /// Output width 3 (`idx_k`).
+    pub d3: u32,
+}
+const _: () = assert!(size_of::<LinearSplit4Args>() == 24);
+
+/// Arguments for `kernel_nemochonk_linear_bf16_split2`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct LinearSplit2Args {
+    /// Activation rows (`1..=4`).
+    pub rows: u32,
+    /// Shared input width.
+    pub in_dim: u32,
+    /// Output width 0 (`gate`).
+    pub d0: u32,
+    /// Output width 1 (`down_proj`).
+    pub d1: u32,
+}
+const _: () = assert!(size_of::<LinearSplit2Args>() == 16);
+
+/// Arguments for `kernel_nemochonk_mqa_{fp8,bf16}_attn_sharedkv`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct MqaSharedKvArgs {
+    /// Query rows.
+    pub rows: u32,
+    /// Query head count (`16`).
+    pub n_heads: u32,
+    /// Head width (`256`).
+    pub head_dim: u32,
+    /// Host starting position (used when `use_pos_dev == 0`).
+    pub pos0: u32,
+    /// Sparse top-k key limit (`2048`).
+    pub topk: u32,
+    /// Non-zero to read `pos0` from device `pos_dev[0] + pos_offset`.
+    pub use_pos_dev: u32,
+    /// Constant step offset added to `pos_dev[0]`.
+    pub pos_offset: u32,
+    /// Attention scale (`head_dim^-0.5`).
+    pub scale: f32,
+}
+const _: () = assert!(size_of::<MqaSharedKvArgs>() == 32);
+
+/// Arguments for `kernel_nemochonk_*_kv_write_dpos` and `..._idx_k_cache_write_dpos`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct KvWriteDposArgs {
+    /// Token rows.
+    pub rows: u32,
+    /// Head width (`256` for MQA, `128` for indexer).
+    pub head_dim: u32,
+    /// Allocated cache slot capacity.
+    pub kv_cap: u32,
+    /// Constant step offset added to `pos_dev[0]`.
+    pub pos_offset: u32,
+    /// LayerNorm epsilon (indexer K write only).
+    pub eps: f32,
+    /// FP8 amax floor.
+    pub amax_floor: f32,
+}
+const _: () = assert!(size_of::<KvWriteDposArgs>() == 24);
+
+/// Arguments for `kernel_nemochonk_lm_head_pack_shadows`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct LmPackArgs {
+    /// Vocabulary row count.
+    pub vocab: u32,
+    /// Hidden width (`% 64 == 0`).
+    pub in_dim: u32,
+}
+const _: () = assert!(size_of::<LmPackArgs>() == 8);
+
+/// Arguments for `kernel_nemochonk_lm_head_{prep_rows,q4_screen,q4_anchor,q2_screen}`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct LmScreenArgs {
+    /// Query rows (`1..=4`).
+    pub rows: u32,
+    /// Vocabulary row count.
+    pub vocab: u32,
+    /// Hidden width (`% 64 == 0`).
+    pub in_dim: u32,
+    /// Non-zero when `suppressed_mask` bitset should mask suppressed IDs.
+    pub has_suppressed: u32,
+}
+const _: () = assert!(size_of::<LmScreenArgs>() == 16);
+
+/// Arguments for `kernel_nemochonk_lm_head_q4_{collect,refine}`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct LmCollectArgs {
+    /// Query rows (`1..=4`).
+    pub rows: u32,
+    /// Vocabulary row count.
+    pub vocab: u32,
+    /// Maximum survivor slots per row.
+    pub cap: u32,
+    /// Hidden width.
+    pub in_dim: u32,
+}
+const _: () = assert!(size_of::<LmCollectArgs>() == 16);
+
+/// Arguments for `kernel_nemochonk_lm_head_q2_refine`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct LmQ2RefineArgs {
+    /// Vocabulary row count.
+    pub vocab: u32,
+    /// Hidden width.
+    pub in_dim: u32,
+    /// Candidate count to refine in exact BF16.
+    pub n_cand: u32,
+    /// Output slot index written into `step_tokens`.
+    pub out_slot: u32,
+}
+const _: () = assert!(size_of::<LmQ2RefineArgs>() == 16);
+
+/// Per-expert compaction metadata (`offset` in live neurons, `n_live` live neurons).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct ExpertMeta {
+    /// Starting live-neuron offset in the layer's compacted arrays.
+    pub offset: u32,
+    /// Number of live (non-dead) neurons for this expert (`<= 4096`).
+    pub n_live: u32,
+}
+const _: () = assert!(size_of::<ExpertMeta>() == 8);
+
+/// Arguments for `kernel_nemochonk_moe_mxfp4_w1_compact_grouped`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct MoeW1CompactArgs {
+    /// Token rows.
+    pub rows: u32,
+    /// Experts per token.
+    pub top_k: u32,
+    /// Latent input width (`768`).
+    pub in_dim: u32,
+    /// Stride of `act_out` per pair (`expert_hidden_dim`, `4096`).
+    pub max_out_dim: u32,
+    /// Number of 32-bit words per pair in `act_mask` (`max_out_dim.div_ceil(32)`).
+    pub mask_words: u32,
+    /// Clamped squared-ReLU clamp scale (`16.0`).
+    pub clamp_scale: f32,
+}
+const _: () = assert!(size_of::<MoeW1CompactArgs>() == 24);
+
+/// Arguments for `kernel_nemochonk_moe_mxfp4_w2_colmajor_sparse`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct MoeW2SparseArgs {
+    /// Token rows.
+    pub rows: u32,
+    /// Experts per token.
+    pub top_k: u32,
+    /// Stride of `act` per pair (`expert_hidden_dim`, `4096`).
+    pub max_in_dim: u32,
+    /// Latent output width (`768`).
+    pub out_dim: u32,
+    /// Original 32-column block count (`expert_hidden_dim / 32`, `128`).
+    pub orig_k_blocks: u32,
+    /// Number of 32-bit words per pair in `act_mask`.
+    pub mask_words: u32,
+}
+const _: () = assert!(size_of::<MoeW2SparseArgs>() == 24);
+
+/// Arguments for `kernel_nemochonk_gdp_conv1d_silu_qkv_snap`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct GdpConvQkvSnapArgs {
+    /// Token rows.
+    pub rows: u32,
+    /// Q channel count.
+    pub q_channels: u32,
+    /// K channel count.
+    pub k_channels: u32,
+    /// V channel count.
+    pub v_channels: u32,
+    /// Causal convolution width (`4`).
+    pub kernel_size: u32,
+    /// Non-zero to write post-row `0..rows-2` lag snapshots.
+    pub save_snaps: u32,
+}
+const _: () = assert!(size_of::<GdpConvQkvSnapArgs>() == 24);
+
+/// Arguments for `kernel_nemochonk_gdp_recurrence_snap`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct GdpRecSnapArgs {
+    /// Token rows.
+    pub rows: u32,
+    /// Value head count.
+    pub n_heads: u32,
+    /// Q/K head width (`128`).
+    pub qk_dim: u32,
+    /// V head width (`64`).
+    pub v_dim: u32,
+    /// Householder updates per token (`3`).
+    pub num_householder: u32,
+    /// Non-zero to write post-row `0..rows-2` state snapshots.
+    pub save_snaps: u32,
+    /// L2 norm epsilon (`1e-6`).
+    pub eps: f32,
+    /// Query scale (`qk_dim^-0.5`).
+    pub q_scale: f32,
+}
+const _: () = assert!(size_of::<GdpRecSnapArgs>() == 32);
+
+/// Arguments for `kernel_nemochonk_argmax_f32_stage{1,2}`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct ArgmaxStageArgs {
+    /// Logit rows.
+    pub rows: u32,
+    /// Vocabulary width.
+    pub vocab: u32,
+    /// Stage-1 block count per row.
+    pub n_blocks: u32,
+}
+const _: () = assert!(size_of::<ArgmaxStageArgs>() == 12);
+
+/// Output buffer views for [`linear_bf16_split6`].
+#[derive(Debug)]
+pub struct Split6Views<'a> {
+    /// Output 0 (`q`).
+    pub o0: DeviceView<'a>,
+    /// Output 1 (`k`).
+    pub o1: DeviceView<'a>,
+    /// Output 2 (`v`).
+    pub o2: DeviceView<'a>,
+    /// Output 3 (`gate`).
+    pub o3: DeviceView<'a>,
+    /// Output 4 (`decay`).
+    pub o4: DeviceView<'a>,
+    /// Output 5 (`beta`).
+    pub o5: DeviceView<'a>,
+}
+
+/// Output buffer views for [`linear_bf16_split4`].
+#[derive(Debug)]
+pub struct Split4Views<'a> {
+    /// Output 0 (`q`).
+    pub o0: DeviceView<'a>,
+    /// Output 1 (`k`).
+    pub o1: DeviceView<'a>,
+    /// Output 2 (`v`).
+    pub o2: DeviceView<'a>,
+    /// Output 3 (`idx_k`).
+    pub o3: DeviceView<'a>,
+}
+
+/// Buffer views for [`gdp_conv1d_silu_qkv_snap`].
+#[derive(Debug)]
+pub struct GdpConvQkvSnapViews<'a> {
+    /// Raw Q input.
+    pub q_src: DeviceView<'a>,
+    /// Raw K input.
+    pub k_src: DeviceView<'a>,
+    /// Raw V input.
+    pub v_src: DeviceView<'a>,
+    /// Q conv1d weights.
+    pub q_w: DeviceView<'a>,
+    /// K conv1d weights.
+    pub k_w: DeviceView<'a>,
+    /// V conv1d weights.
+    pub v_w: DeviceView<'a>,
+    /// Q lag state (in place).
+    pub q_state: DeviceView<'a>,
+    /// K lag state (in place).
+    pub k_state: DeviceView<'a>,
+    /// V lag state (in place).
+    pub v_state: DeviceView<'a>,
+    /// Convolved Q output.
+    pub q_dst: DeviceView<'a>,
+    /// Convolved K output.
+    pub k_dst: DeviceView<'a>,
+    /// Convolved V output.
+    pub v_dst: DeviceView<'a>,
+    /// Contiguous Q lag snapshot array (`[max_depth, lags, q_ch]`).
+    pub q_snaps: DeviceView<'a>,
+    /// Contiguous K lag snapshot array (`[max_depth, lags, k_ch]`).
+    pub k_snaps: DeviceView<'a>,
+    /// Contiguous V lag snapshot array (`[max_depth, lags, v_ch]`).
+    pub v_snaps: DeviceView<'a>,
+}
+
+/// Buffer views for [`moe_mxfp4_w1_compact_grouped`].
+#[derive(Debug)]
+pub struct MoeW1CompactViews<'a> {
+    /// Latent input activations (`F32 [rows, in_dim]`).
+    pub input: DeviceView<'a>,
+    /// Compacted MXFP4 W1 weights (`U8 [total_live, in_dim / 2]`).
+    pub w1_compact: DeviceView<'a>,
+    /// Compacted MXFP4 W1 scales (`U8 [total_live, in_dim / 32]`).
+    pub s1_compact: DeviceView<'a>,
+    /// Per-expert `(offset, n_live)` table (`[n_experts]`).
+    pub meta: DeviceView<'a>,
+    /// Sorted pair indices (`U32 [rows * top_k]`).
+    pub sorted_pairs: DeviceView<'a>,
+    /// Grouped work items.
+    pub items: DeviceView<'a>,
+    /// Active work-item count (`U32 [1]`).
+    pub num_items: DeviceView<'a>,
+    /// Activation output (`F32 [rows * top_k, max_out_dim]`).
+    pub act_out: DeviceView<'a>,
+    /// Zero-atomic 32-bit active neuron bitmask (`U32 [rows * top_k, mask_words]`).
+    pub act_mask: DeviceView<'a>,
+}
+
+/// Buffer views for [`moe_mxfp4_w2_colmajor_sparse`].
+#[derive(Debug)]
+pub struct MoeW2SparseViews<'a> {
+    /// Clamped-ReLU² activations (`F32 [rows * top_k, max_in_dim]`).
+    pub act: DeviceView<'a>,
+    /// Active neuron bitmask from W1 (`U32 [rows * top_k, mask_words]`).
+    pub act_mask: DeviceView<'a>,
+    /// Compacted column-major MXFP4 W2 weights (`U8 [total_live, out_dim / 2]`).
+    pub w2_col: DeviceView<'a>,
+    /// Block-major UE8M0 W2 scales (`U8 [n_experts, orig_k_blocks, out_dim]`).
+    pub s2_blk: DeviceView<'a>,
+    /// Per-live-column original 32-col block index (`U8 [total_live]`).
+    pub live_blk_idx: DeviceView<'a>,
+    /// Per-expert `(offset, n_live)` table (`[n_experts]`).
+    pub meta: DeviceView<'a>,
+    /// Sorted pair indices (`U32 [rows * top_k]`).
+    pub sorted_pairs: DeviceView<'a>,
+    /// Grouped work items.
+    pub items: DeviceView<'a>,
+    /// Active work-item count (`U32 [1]`).
+    pub num_items: DeviceView<'a>,
+    /// Per-slot latent outputs (`F32 [rows * top_k, out_dim]`).
+    pub slots_out: DeviceView<'a>,
+}
+
+/// Buffer views for [`lm_head_pack_shadows`].
+#[derive(Debug)]
+pub struct LmHeadPackViews<'a> {
+    /// Source BF16 LM head (`[vocab, in_dim]`).
+    pub w_bf16: DeviceView<'a>,
+    /// Destination 4-bit shadow weights (`[vocab, in_dim / 2]`).
+    pub q4_out: DeviceView<'a>,
+    /// Destination 4-bit FP16 block scales (`[vocab, in_dim / 64]`).
+    pub s4_out: DeviceView<'a>,
+    /// Destination exact per-row `(||w - w_hat||_2, ||w_hat||_2)` norms (`F32 [vocab, 2]`).
+    pub err_norm_out: DeviceView<'a>,
+    /// Destination 2-bit draft shadow weights (`[vocab, in_dim / 4]`).
+    pub q2_out: DeviceView<'a>,
+    /// Destination 2-bit FP16 block scales (`[vocab, in_dim / 64]`).
+    pub s2_out: DeviceView<'a>,
+}
+
+/// Buffer views for [`lm_head_q4_greedy`].
+#[derive(Debug)]
+pub struct LmHeadQ4GreedyViews<'a> {
+    /// Input hidden rows (`F32 [rows, in_dim]`).
+    pub x: DeviceView<'a>,
+    /// Exact BF16 LM head (`BF16 [vocab, in_dim]`).
+    pub w_bf16: DeviceView<'a>,
+    /// 4-bit shadow weights (`U8 [vocab, in_dim / 2]`).
+    pub q4: DeviceView<'a>,
+    /// 4-bit FP16 scales (`U16 [vocab, in_dim / 64]`).
+    pub s4: DeviceView<'a>,
+    /// Per-row `(||w - w_hat||_2, ||w_hat||_2)` norms (`F32 [vocab, 2]`).
+    pub err_norm: DeviceView<'a>,
+    /// Optional suppressed-token bitmask (`U32 [vocab.div_ceil(32)]`).
+    pub suppressed_mask: DeviceView<'a>,
+    /// Scratch: per-row packed int8 activation buffer (`U32 [rows, LM_XPACK_STRIDE_U32]`).
+    pub norm_x: DeviceView<'a>,
+    /// Scratch: per-row best lower-bound ordered f32 (`U32 [rows]`).
+    pub best_lb_ord: DeviceView<'a>,
+    /// Scratch: per-row packed `(approx_ord << 32) | vocab_id` (`U64 [rows]`).
+    pub best_approx_pair: DeviceView<'a>,
+    /// Scratch: per-row upper bounds (`F32 [rows, vocab]`).
+    pub ub: DeviceView<'a>,
+    /// Scratch: per-row survivor IDs (`U32 [rows, cap]`).
+    pub survivors: DeviceView<'a>,
+    /// Scratch: per-row survivor counts (`U32 [rows]`).
+    pub surv_count: DeviceView<'a>,
+    /// Output exact greedy token IDs (`I32 [rows]`; `-2` signals rare overflow fallback).
+    pub picks: DeviceView<'a>,
+}
+
+/// Buffer views for [`lm_head_q2_draft`].
+#[derive(Debug)]
+pub struct LmHeadQ2DraftViews<'a> {
+    /// Input hidden row (`F32 [1, in_dim]`).
+    pub x: DeviceView<'a>,
+    /// Exact BF16 LM head (`BF16 [vocab, in_dim]`).
+    pub w_bf16: DeviceView<'a>,
+    /// 2-bit shadow weights (`U8 [vocab, in_dim / 4]`).
+    pub q2: DeviceView<'a>,
+    /// 2-bit FP16 scales (`U16 [vocab, in_dim / 64]`).
+    pub s2: DeviceView<'a>,
+    /// Optional suppressed-token bitmask (`U32 [vocab.div_ceil(32)]`).
+    pub suppressed_mask: DeviceView<'a>,
+    /// Scratch candidate buffer (`U32 [DRAFT_Q2_SCREEN_BLOCKS]`).
+    pub cand_ids: DeviceView<'a>,
+    /// Scratch stage-2a block winner logits (`F32 [32]`).
+    pub part_val: DeviceView<'a>,
+    /// Scratch stage-2a block winner token IDs (`I32 [32]`).
+    pub part_idx: DeviceView<'a>,
+    /// Device draft token array (`U32 [depth + 1]`); writes slot `out_slot`.
+    pub step_tokens: DeviceView<'a>,
+}
+
+/// 8-warp streaming BF16 linear projection (`rows <= 4`).
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn linear_bf16_v8(
+    backend: &dyn Backend,
+    args: LinearArgs,
+    x: DeviceView<'_>,
+    w: DeviceView<'_>,
+    out: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_linear_bf16_v8"),
+        &LaunchArgs::new(
+            Extent3::new(args.out_dim.div_ceil(8), args.rows.div_ceil(4), 1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(x),
+                KernelArg::Buffer(w),
+                KernelArg::Buffer(out),
+            ],
+        ),
+    )
+}
+
+/// Fused 6-way stacked BF16 linear projection (GDP `q, k, v, gate, decay, beta`).
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn linear_bf16_split6(
+    backend: &dyn Backend,
+    args: LinearSplit6Args,
+    x: DeviceView<'_>,
+    w: DeviceView<'_>,
+    outs: &Split6Views<'_>,
+) -> CoreResult<()> {
+    let total_out = args.d0 + args.d1 + args.d2 + args.d3 + args.d4 + args.d5;
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_linear_bf16_split6"),
+        &LaunchArgs::new(
+            Extent3::new(total_out.div_ceil(8), args.rows.div_ceil(4), 1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(x),
+                KernelArg::Buffer(w),
+                KernelArg::Buffer(outs.o0),
+                KernelArg::Buffer(outs.o1),
+                KernelArg::Buffer(outs.o2),
+                KernelArg::Buffer(outs.o3),
+                KernelArg::Buffer(outs.o4),
+                KernelArg::Buffer(outs.o5),
+            ],
+        ),
+    )
+}
+
+/// Fused 4-way stacked BF16 linear projection (Sparse MQA `q, k, v, idx_k`).
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn linear_bf16_split4(
+    backend: &dyn Backend,
+    args: LinearSplit4Args,
+    x: DeviceView<'_>,
+    w: DeviceView<'_>,
+    outs: &Split4Views<'_>,
+) -> CoreResult<()> {
+    let total_out = args.d0 + args.d1 + args.d2 + args.d3;
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_linear_bf16_split4"),
+        &LaunchArgs::new(
+            Extent3::new(total_out.div_ceil(8), args.rows.div_ceil(4), 1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(x),
+                KernelArg::Buffer(w),
+                KernelArg::Buffer(outs.o0),
+                KernelArg::Buffer(outs.o1),
+                KernelArg::Buffer(outs.o2),
+                KernelArg::Buffer(outs.o3),
+            ],
+        ),
+    )
+}
+
+/// Fused 2-way stacked BF16 linear projection (Shortcut MoE `gate, down_proj`).
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn linear_bf16_split2(
+    backend: &dyn Backend,
+    args: LinearSplit2Args,
+    x: DeviceView<'_>,
+    w: DeviceView<'_>,
+    o0: DeviceView<'_>,
+    o1: DeviceView<'_>,
+) -> CoreResult<()> {
+    let total_out = args.d0 + args.d1;
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_linear_bf16_split2"),
+        &LaunchArgs::new(
+            Extent3::new(total_out.div_ceil(8), args.rows.div_ceil(4), 1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(x),
+                KernelArg::Buffer(w),
+                KernelArg::Buffer(o0),
+                KernelArg::Buffer(o1),
+            ],
+        ),
+    )
+}
+
+/// Two-stage multi-block parallel deterministic argmax over `[rows, vocab]` FP32 logits.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn argmax_f32_2stage(
+    backend: &dyn Backend,
+    args: ArgmaxArgs,
+    logits: DeviceView<'_>,
+    part_val: DeviceView<'_>,
+    part_idx: DeviceView<'_>,
+    picks: DeviceView<'_>,
+) -> CoreResult<()> {
+    let s_args = ArgmaxStageArgs {
+        rows: args.rows,
+        vocab: args.vocab,
+        n_blocks: ARGMAX_STAGE1_BLOCKS,
+    };
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_argmax_f32_stage1"),
+        &LaunchArgs::new(
+            Extent3::new(ARGMAX_STAGE1_BLOCKS, args.rows, 1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&s_args)),
+                KernelArg::Buffer(logits),
+                KernelArg::Buffer(part_val),
+                KernelArg::Buffer(part_idx),
+            ],
+        ),
+    )?;
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_argmax_f32_stage2"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows),
+            Extent3::linear(64),
+            &[
+                KernelArg::Bytes(bytes_of(&s_args)),
+                KernelArg::Buffer(part_val),
+                KernelArg::Buffer(part_idx),
+                KernelArg::Buffer(picks),
+            ],
+        ),
+    )
+}
+
+/// Cooperative 16-head shared-KV FP8 Sparse MQA attention.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn mqa_fp8_attn_sharedkv(
+    backend: &dyn Backend,
+    args: MqaSharedKvArgs,
+    q: DeviceView<'_>,
+    kv_cache: DeviceView<'_>,
+    topk_indices: DeviceView<'_>,
+    pos_dev: DeviceView<'_>,
+    out: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_fp8_attn_sharedkv"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows),
+            Extent3::linear(512),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(q),
+                KernelArg::Buffer(kv_cache),
+                KernelArg::Buffer(topk_indices),
+                KernelArg::Buffer(pos_dev),
+                KernelArg::Buffer(out),
+            ],
+        ),
+    )
+}
+
+/// Cooperative 16-head shared-KV BF16 Sparse MQA attention.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn mqa_bf16_attn_sharedkv(
+    backend: &dyn Backend,
+    args: MqaSharedKvArgs,
+    q: DeviceView<'_>,
+    kv_cache: DeviceView<'_>,
+    topk_indices: DeviceView<'_>,
+    pos_dev: DeviceView<'_>,
+    out: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_bf16_attn_sharedkv"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows),
+            Extent3::linear(512),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(q),
+                KernelArg::Buffer(kv_cache),
+                KernelArg::Buffer(topk_indices),
+                KernelArg::Buffer(pos_dev),
+                KernelArg::Buffer(out),
+            ],
+        ),
+    )
+}
+
+/// Device-position FP8 MQA KV cache write for graph capture.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn mqa_fp8_kv_write_dpos(
+    backend: &dyn Backend,
+    args: KvWriteDposArgs,
+    k: DeviceView<'_>,
+    v: DeviceView<'_>,
+    pos_dev: DeviceView<'_>,
+    kv_cache: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_fp8_kv_write_dpos"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows),
+            Extent3::linear(128),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(k),
+                KernelArg::Buffer(v),
+                KernelArg::Buffer(pos_dev),
+                KernelArg::Buffer(kv_cache),
+            ],
+        ),
+    )
+}
+
+/// Device-position BF16 MQA KV cache write for graph capture.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn mqa_bf16_kv_write_dpos(
+    backend: &dyn Backend,
+    args: KvWriteDposArgs,
+    k: DeviceView<'_>,
+    v: DeviceView<'_>,
+    pos_dev: DeviceView<'_>,
+    kv_cache: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_bf16_kv_write_dpos"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(k),
+                KernelArg::Buffer(v),
+                KernelArg::Buffer(pos_dev),
+                KernelArg::Buffer(kv_cache),
+            ],
+        ),
+    )
+}
+
+/// Device-position FP8 indexer K cache write for graph capture.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn idx_k_cache_write_dpos(
+    backend: &dyn Backend,
+    args: KvWriteDposArgs,
+    k: DeviceView<'_>,
+    norm_w: DeviceView<'_>,
+    norm_b: DeviceView<'_>,
+    pos_dev: DeviceView<'_>,
+    k_cache: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_idx_k_cache_write_dpos"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows),
+            Extent3::linear(128),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(k),
+                KernelArg::Buffer(norm_w),
+                KernelArg::Buffer(norm_b),
+                KernelArg::Buffer(pos_dev),
+                KernelArg::Buffer(k_cache),
+            ],
+        ),
+    )
+}
+
+/// Single-launch 3-in-1 Q/K/V GDP conv1d + SiLU with optional inline lag snapshots.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn gdp_conv1d_silu_qkv_snap(
+    backend: &dyn Backend,
+    args: GdpConvQkvSnapArgs,
+    views: &GdpConvQkvSnapViews<'_>,
+) -> CoreResult<()> {
+    let total = args.q_channels + args.k_channels + args.v_channels;
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_gdp_conv1d_silu_qkv_snap"),
+        &LaunchArgs::new(
+            Extent3::linear(total.div_ceil(256)),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.q_src),
+                KernelArg::Buffer(views.k_src),
+                KernelArg::Buffer(views.v_src),
+                KernelArg::Buffer(views.q_w),
+                KernelArg::Buffer(views.k_w),
+                KernelArg::Buffer(views.v_w),
+                KernelArg::Buffer(views.q_state),
+                KernelArg::Buffer(views.k_state),
+                KernelArg::Buffer(views.v_state),
+                KernelArg::Buffer(views.q_dst),
+                KernelArg::Buffer(views.k_dst),
+                KernelArg::Buffer(views.v_dst),
+                KernelArg::Buffer(views.q_snaps),
+                KernelArg::Buffer(views.k_snaps),
+                KernelArg::Buffer(views.v_snaps),
+            ],
+        ),
+    )
+}
+
+/// Single-launch multi-Householder GDP recurrence with optional inline state snapshots.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn gdp_recurrence_snap(
+    backend: &dyn Backend,
+    args: GdpRecSnapArgs,
+    views: &GdpRecurrenceViews<'_>,
+    state_snaps: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_gdp_recurrence_snap"),
+        &LaunchArgs::new(
+            Extent3::new(args.v_dim.div_ceil(4), args.n_heads, 1),
+            Extent3::linear(128),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.q),
+                KernelArg::Buffer(views.k),
+                KernelArg::Buffer(views.v),
+                KernelArg::Buffer(views.decay_in),
+                KernelArg::Buffer(views.beta_in),
+                KernelArg::Buffer(views.a_log),
+                KernelArg::Buffer(views.dt_bias),
+                KernelArg::Buffer(views.state),
+                KernelArg::Buffer(state_snaps),
+                KernelArg::Buffer(views.out),
+            ],
+        ),
+    )
+}
+
+/// Compacted grouped MXFP4 W1 + Clamped-ReLU² + zero-atomic active bitmask.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn moe_mxfp4_w1_compact_grouped(
+    backend: &dyn Backend,
+    args: MoeW1CompactArgs,
+    max_live: u32,
+    max_items: u32,
+    views: &MoeW1CompactViews<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_moe_mxfp4_w1_compact_grouped"),
+        &LaunchArgs::new(
+            Extent3::new(max_live.div_ceil(32).max(1), max_items.max(1), 1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.input),
+                KernelArg::Buffer(views.w1_compact),
+                KernelArg::Buffer(views.s1_compact),
+                KernelArg::Buffer(views.meta),
+                KernelArg::Buffer(views.sorted_pairs),
+                KernelArg::Buffer(views.items),
+                KernelArg::Buffer(views.num_items),
+                KernelArg::Buffer(views.act_out),
+                KernelArg::Buffer(views.act_mask),
+            ],
+        ),
+    )
+}
+
+/// Compacted column-major dynamic-sparse grouped MXFP4 W2.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn moe_mxfp4_w2_colmajor_sparse(
+    backend: &dyn Backend,
+    args: MoeW2SparseArgs,
+    max_items: u32,
+    views: &MoeW2SparseViews<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_moe_mxfp4_w2_colmajor_sparse"),
+        &LaunchArgs::new(
+            Extent3::new(args.out_dim.div_ceil(256).max(1), max_items.max(1), 1),
+            Extent3::linear(512),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.act),
+                KernelArg::Buffer(views.act_mask),
+                KernelArg::Buffer(views.w2_col),
+                KernelArg::Buffer(views.s2_blk),
+                KernelArg::Buffer(views.live_blk_idx),
+                KernelArg::Buffer(views.meta),
+                KernelArg::Buffer(views.sorted_pairs),
+                KernelArg::Buffer(views.items),
+                KernelArg::Buffer(views.num_items),
+                KernelArg::Buffer(views.slots_out),
+            ],
+        ),
+    )
+}
+
+/// Packs 4-bit Cauchy-Schwarz and 2-bit draft LM head shadows from BF16 `output.weight`.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn lm_head_pack_shadows(
+    backend: &dyn Backend,
+    args: LmPackArgs,
+    views: &LmHeadPackViews<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_lm_head_pack_shadows"),
+        &LaunchArgs::new(
+            Extent3::linear(args.vocab.div_ceil(4)),
+            Extent3::linear(128),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.w_bf16),
+                KernelArg::Buffer(views.q4_out),
+                KernelArg::Buffer(views.s4_out),
+                KernelArg::Buffer(views.err_norm_out),
+                KernelArg::Buffer(views.q2_out),
+                KernelArg::Buffer(views.s2_out),
+            ],
+        ),
+    )
+}
+
+/// Exact 2-stage Cauchy-Schwarz Q4 target LM head + exact BF16 survivor refinement.
+///
+/// Writes exact greedy picks into `views.picks` (or `-2` on rare survivor-cap overflow,
+/// signalling the caller to fall back to full BF16 for that row).
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn lm_head_q4_greedy(
+    backend: &dyn Backend,
+    args: LmScreenArgs,
+    cap: u32,
+    views: &LmHeadQ4GreedyViews<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_lm_head_prep_rows"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.x),
+                KernelArg::Buffer(views.norm_x),
+                KernelArg::Buffer(views.best_lb_ord),
+                KernelArg::Buffer(views.best_approx_pair),
+                KernelArg::Buffer(views.surv_count),
+            ],
+        ),
+    )?;
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_lm_head_q4_screen"),
+        &LaunchArgs::new(
+            Extent3::linear(args.vocab.div_ceil(8)),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.x),
+                KernelArg::Buffer(views.norm_x),
+                KernelArg::Buffer(views.q4),
+                KernelArg::Buffer(views.s4),
+                KernelArg::Buffer(views.err_norm),
+                KernelArg::Buffer(views.suppressed_mask),
+                KernelArg::Buffer(views.ub),
+                KernelArg::Buffer(views.best_lb_ord),
+                KernelArg::Buffer(views.best_approx_pair),
+            ],
+        ),
+    )?;
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_lm_head_q4_anchor"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows),
+            Extent3::linear(128),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.x),
+                KernelArg::Buffer(views.w_bf16),
+                KernelArg::Buffer(views.best_approx_pair),
+                KernelArg::Buffer(views.best_lb_ord),
+            ],
+        ),
+    )?;
+    let c_args = LmCollectArgs {
+        rows: args.rows,
+        vocab: args.vocab,
+        cap,
+        in_dim: args.in_dim,
+    };
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_lm_head_q4_collect"),
+        &LaunchArgs::new(
+            Extent3::new(64, args.rows, 1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&c_args)),
+                KernelArg::Buffer(views.ub),
+                KernelArg::Buffer(views.best_lb_ord),
+                KernelArg::Buffer(views.survivors),
+                KernelArg::Buffer(views.surv_count),
+            ],
+        ),
+    )?;
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_lm_head_q4_refine"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&c_args)),
+                KernelArg::Buffer(views.x),
+                KernelArg::Buffer(views.w_bf16),
+                KernelArg::Buffer(views.survivors),
+                KernelArg::Buffer(views.surv_count),
+                KernelArg::Buffer(views.picks),
+            ],
+        ),
+    )
+}
+
+/// Fast 2-bit MTP draft LM head screening + exact BF16 candidate refinement,
+/// writing the winning token ID directly into `views.step_tokens[out_slot]`.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn lm_head_q2_draft(
+    backend: &dyn Backend,
+    args: LmScreenArgs,
+    out_slot: u32,
+    views: &LmHeadQ2DraftViews<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_lm_head_q2_screen"),
+        &LaunchArgs::new(
+            Extent3::linear(DRAFT_Q2_SCREEN_BLOCKS),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.x),
+                KernelArg::Buffer(views.q2),
+                KernelArg::Buffer(views.s2),
+                KernelArg::Buffer(views.suppressed_mask),
+                KernelArg::Buffer(views.cand_ids),
+            ],
+        ),
+    )?;
+    let r_args = LmQ2RefineArgs {
+        vocab: args.vocab,
+        in_dim: args.in_dim,
+        n_cand: DRAFT_Q2_SCREEN_BLOCKS,
+        out_slot,
+    };
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_lm_head_q2_refine_p1"),
+        &LaunchArgs::new(
+            Extent3::linear(32),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&r_args)),
+                KernelArg::Buffer(views.x),
+                KernelArg::Buffer(views.w_bf16),
+                KernelArg::Buffer(views.cand_ids),
+                KernelArg::Buffer(views.part_val),
+                KernelArg::Buffer(views.part_idx),
+            ],
+        ),
+    )?;
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_lm_head_q2_refine_p2"),
+        &LaunchArgs::new(
+            Extent3::linear(1),
+            Extent3::linear(32),
+            &[
+                KernelArg::Bytes(bytes_of(&r_args)),
+                KernelArg::Buffer(views.part_val),
+                KernelArg::Buffer(views.part_idx),
+                KernelArg::Buffer(views.step_tokens),
             ],
         ),
     )

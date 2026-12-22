@@ -22,21 +22,24 @@ use std::sync::Arc;
 
 use bytemuck::cast_slice;
 use shiso_core::{
-    Backend, CoreError, CoreResult, DeviceBuffer, DeviceView, MemTag, SessionId, TokenId,
+    Backend, CoreError, CoreResult, DeviceBuffer, DeviceView, GraphKey, MemTag, SessionId, TokenId,
     alloc_tagged,
 };
 use shiso_modelfile::st_header::StDType;
 
 use super::config::{DsaConfig, MoeConfig, MtpConfig, NemoChonkConfig};
 use super::ops::{
-    self, ArgmaxArgs, BF16_MQA_KV_ROW_BYTES, EmbedF32Args, FP8_MQA_KV_ROW_BYTES,
-    IDX_TOPK_MULTIBLOCK_MIN_SEQ, IdxKCacheArgs, IdxQQuantArgs, IdxScoresArgs, IdxTopkArgs,
-    IdxTopkMbViews, LinearArgs, MQA_SPLITK_SPLITS, MoeGroupedViews, MoePlanArgs, MoeRouteArgs,
-    MoeW1Args, MoeW2Args, MqaAttnArgs, MqaAttnSplitkArgs, MqaKvWriteArgs, MqaSplitkViews,
-    MtpFuseNormViews, NormArgs, SuppressArgs,
+    self, ARGMAX_STAGE1_BLOCKS, ArgmaxArgs, BF16_MQA_KV_ROW_BYTES, DRAFT_Q2_SCREEN_BLOCKS,
+    EmbedF32Args, FP8_MQA_KV_ROW_BYTES, FastCaps, IDX_TOPK_MULTIBLOCK_MIN_SEQ, IdxKCacheArgs,
+    IdxQQuantArgs, IdxScoresArgs, IdxTopkArgs, IdxTopkMbViews, KvWriteDposArgs, LinearArgs,
+    LinearSplit2Args, LinearSplit4Args, LmHeadQ2DraftViews, LmScreenArgs, MQA_SPLITK_SPLITS,
+    MoeGroupedViews, MoePlanArgs, MoeRouteArgs, MoeW1Args, MoeW1CompactArgs, MoeW1CompactViews,
+    MoeW2Args, MoeW2SparseArgs, MoeW2SparseViews, MqaAttnArgs, MqaAttnSplitkArgs, MqaKvWriteArgs,
+    MqaSharedKvArgs, MqaSplitkViews, MtpFuseNormViews, NormArgs, Split4Views, SuppressArgs,
 };
 use super::weights::{
-    ConsolidatedDir, DenseFfnWeights, ExpertStackDesc, IndexerWeights, SparseMqaWeights,
+    ConsolidatedDir, DenseFfnWeights, ExpertStackDesc, IndexerWeights, LmHeadShadows,
+    SparseMqaWeights,
 };
 
 /// Initial per-session KV cache allocation before growing on demand.
@@ -58,14 +61,21 @@ const DSA_IDX_AMAX_FLOOR: f32 = 1e-10;
 #[derive(Debug)]
 struct MtpMoeWeights {
     shortcut_pre_norm: Option<DeviceBuffer>,
-    gate: DeviceBuffer,
+    w_gate_down: DeviceBuffer,
+    w_gate_down_slices: [(u64, u64); 2],
     router_biases: DeviceBuffer,
-    down_proj: DeviceBuffer,
     routed_expert_norm: DeviceBuffer,
     up_proj: DeviceBuffer,
     shared_w1: DeviceBuffer,
     shared_w2: DeviceBuffer,
     bank: super::stream::Bank,
+}
+
+impl MtpMoeWeights {
+    fn gate_down_slice(&self, idx: usize) -> CoreResult<DeviceView<'_>> {
+        let (off, len) = self.w_gate_down_slices[idx];
+        self.w_gate_down.slice(off, len)
+    }
 }
 
 #[derive(Debug)]
@@ -155,16 +165,23 @@ struct MtpScratch {
     moe_sorted_pairs: DeviceBuffer,
     moe_work_items: DeviceBuffer,
     moe_num_items: DeviceBuffer,
-    // Absorb & single-step draft staging
+    moe_act_mask: DeviceBuffer,
+    // Absorb & single-step / GPU-chained draft staging
     absorb_tokens: DeviceBuffer,
     absorb_embeds: DeviceBuffer,
     absorb_hiddens: DeviceBuffer,
     step_token: DeviceBuffer,
+    step_tokens: DeviceBuffer,
+    pos_dev: DeviceBuffer,
+    dummy_mask: DeviceBuffer,
     step_embed: DeviceBuffer,
     step_hidden: DeviceBuffer,
     step_out_h: DeviceBuffer,
     step_logits: DeviceBuffer,
     step_pick: DeviceBuffer,
+    argmax_part_val: DeviceBuffer,
+    argmax_part_idx: DeviceBuffer,
+    draft_cand_ids: DeviceBuffer,
 }
 
 impl MtpScratch {
@@ -195,11 +212,14 @@ impl MtpScratch {
         let max_in_dim = (2 * d).max(ffn_max_h).max(mqa_q_dim);
         let total_pairs = r * top_k;
         let max_items = total_pairs.min(ne + total_pairs / 8).max(1);
+        let mask_words = expert_h.div_ceil(32);
         let vocab = u64::from(cfg.vocab_size);
         let splitk_rows = r.min(4);
         let splits = u64::from(MQA_SPLITK_SPLITS);
 
         let tag = MemTag::Activations;
+        let dummy_mask = alloc_tagged(backend, tag, 4)?;
+        backend.fill_zero(dummy_mask.view())?;
         Ok(Self {
             cap_rows,
             fused: alloc_tagged(backend, tag, r * 2 * d * f32b)?,
@@ -247,15 +267,22 @@ impl MtpScratch {
             moe_sorted_pairs: alloc_tagged(backend, tag, total_pairs * 4)?,
             moe_work_items: alloc_tagged(backend, tag, max_items * 16)?,
             moe_num_items: alloc_tagged(backend, tag, 4)?,
+            moe_act_mask: alloc_tagged(backend, tag, total_pairs * mask_words * 4)?,
             absorb_tokens: alloc_tagged(backend, tag, r * 4)?,
             absorb_embeds: alloc_tagged(backend, tag, r * d * f32b)?,
             absorb_hiddens: alloc_tagged(backend, tag, r * d * f32b)?,
             step_token: alloc_tagged(backend, tag, 4)?,
+            step_tokens: alloc_tagged(backend, tag, u64::from(mtp.depth + 2) * 4)?,
+            pos_dev: alloc_tagged(backend, tag, 4)?,
+            dummy_mask,
             step_embed: alloc_tagged(backend, tag, d * f32b)?,
             step_hidden: alloc_tagged(backend, tag, d * f32b)?,
             step_out_h: alloc_tagged(backend, tag, d * f32b)?,
             step_logits: alloc_tagged(backend, tag, vocab * f32b)?,
             step_pick: alloc_tagged(backend, tag, 4)?,
+            argmax_part_val: alloc_tagged(backend, tag, u64::from(ARGMAX_STAGE1_BLOCKS) * 4)?,
+            argmax_part_idx: alloc_tagged(backend, tag, u64::from(ARGMAX_STAGE1_BLOCKS) * 4)?,
+            draft_cand_ids: alloc_tagged(backend, tag, u64::from(DRAFT_Q2_SCREEN_BLOCKS) * 4)?,
         })
     }
 
@@ -292,6 +319,8 @@ impl MtpScratch {
 #[derive(Debug)]
 pub(crate) struct NemoChonkMtpDrafter {
     backend: Arc<dyn Backend>,
+    caps: FastCaps,
+    has_streaming_bank: bool,
     cfg: NemoChonkConfig,
     mtp: MtpConfig,
     weights: MtpWeights,
@@ -306,7 +335,20 @@ pub(crate) struct DraftBlockDesc<'a> {
     pub(crate) depth: u32,
     pub(crate) tok_embeddings: DeviceView<'a>,
     pub(crate) lm_head: DeviceView<'a>,
+    pub(crate) lm_shadows: Option<&'a LmHeadShadows>,
     pub(crate) suppressed: Option<(DeviceView<'a>, u32)>,
+    pub(crate) suppressed_mask: Option<DeviceView<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct MtpStepWindow {
+    session: SessionId,
+    rows: u32,
+    pos0: u32,
+    kv_cap: u32,
+    single_step: bool,
+    use_pos_dev: bool,
+    pos_offset: u32,
 }
 
 impl NemoChonkMtpDrafter {
@@ -339,10 +381,13 @@ impl NemoChonkMtpDrafter {
         )?;
         let final_norm = dir.upload(&backend, tag, "mtp_norm.weight", StDType::Bf16, &[d])?;
 
+        let caps = FastCaps::probe(backend.as_ref());
         let mut stage = Vec::new();
         let mut layers = Vec::with_capacity(mtp.n_layers as usize);
         for idx in 0..mtp.n_layers {
-            layers.push(load_mtp_layer(dir, &backend, cfg, &mtp, idx, &mut stage)?);
+            layers.push(load_mtp_layer(
+                dir, &backend, cfg, &mtp, idx, caps, &mut stage,
+            )?);
         }
         drop(stage);
         if backend.imports_copy() {
@@ -350,16 +395,23 @@ impl NemoChonkMtpDrafter {
         }
         backend.finish_imports();
 
+        let has_streaming_bank = layers
+            .iter()
+            .any(|l| matches!(&l.ffn, MtpFfnWeights::Moe(m) if m.bank.is_streaming()));
         let scratch = MtpScratch::alloc_for(&backend, cfg, &mtp, 16)?;
         tracing::info!(
             mtp_layers = mtp.n_layers,
             mtp_depth = mtp.depth,
             is_moe = mtp.is_moe,
             fp8_kv = mtp.dsa.fp8_kv_cache,
+            compact_moe = caps.moe_compact_sparse,
+            lm_head_screen = caps.lm_head_screen,
             "nemochonk embedded MTP drafter loaded"
         );
         Ok(Self {
             backend,
+            caps,
+            has_streaming_bank,
             cfg: cfg.clone(),
             mtp,
             weights: MtpWeights {
@@ -407,12 +459,41 @@ impl NemoChonkMtpDrafter {
 
     /// Releases per-session MTP KV caches.
     pub(crate) fn close_session(&mut self, session: SessionId) {
+        self.invalidate_graphs();
         self.sessions.remove(&session);
     }
 
     /// Drops all sessions (called from model `teardown`).
     pub(crate) fn clear_sessions(&mut self) {
+        self.invalidate_graphs();
         self.sessions.clear();
+    }
+
+    fn invalidate_graphs(&self) {
+        if let Some(g) = self.backend.as_graph() {
+            g.invalidate_all();
+        }
+    }
+
+    fn mtp_linear(
+        &self,
+        args: LinearArgs,
+        x: DeviceView<'_>,
+        w: DeviceView<'_>,
+        out: DeviceView<'_>,
+    ) -> CoreResult<()> {
+        if args.rows <= 4 && self.caps.linear_v8 {
+            ops::linear_bf16_v8(self.backend.as_ref(), args, x, w, out)
+        } else {
+            ops::linear_bf16(
+                self.backend.as_ref(),
+                args,
+                x,
+                self.scratch.x_bf16.view(),
+                w,
+                out,
+            )
+        }
     }
 
     const fn kv_row_bytes(&self) -> u64 {
@@ -425,6 +506,7 @@ impl NemoChonkMtpDrafter {
 
     fn ensure_scratch(&mut self, rows: u32) -> CoreResult<()> {
         if rows > self.scratch.cap_rows {
+            self.invalidate_graphs();
             let new_cap = rows.next_power_of_two().min(MAX_MTP_PASS_ROWS);
             self.scratch = MtpScratch::alloc_for(&self.backend, &self.cfg, &self.mtp, new_cap)?;
         }
@@ -475,6 +557,7 @@ impl NemoChonkMtpDrafter {
             layer.idx_k_cache = new_idx;
         }
         sess.kv_cap = new_cap;
+        self.invalidate_graphs();
         Ok(new_cap)
     }
 
@@ -617,6 +700,86 @@ impl NemoChonkMtpDrafter {
         }
 
         let kv_cap = self.ensure_session_kv(desc.session, start_pos + effective_depth)?;
+
+        // Fast zero-mid-sync GPU-chained draft path using the 2-bit draft LM head
+        // (and full CUDA Graph capture when sequence fits within `dsa.topk`).
+        if self.caps.lm_head_screen
+            && let Some(shadows) = desc.lm_shadows
+        {
+            let first_raw = [desc.first.get()];
+            self.backend.copy_h2d(
+                self.scratch.step_tokens.view().slice(0, 4)?,
+                cast_slice(&first_raw),
+            )?;
+            let can_graph = !self.has_streaming_bank
+                && self.caps.mqa_sharedkv
+                && self.cfg.n_heads == 16
+                && self.cfg.head_dim == 256
+                && start_pos + effective_depth <= self.mtp.dsa.topk
+                && self.backend.as_graph().is_some();
+
+            if can_graph {
+                let pos_raw = [start_pos];
+                self.backend.copy_h2d(
+                    self.scratch.pos_dev.view().slice(0, 4)?,
+                    cast_slice(&pos_raw),
+                )?;
+                let key = GraphKey::new(
+                    (1u64 << 63)
+                        | ((desc.session.get().get() & 0xFFFF_FFFF_FFFF) << 16)
+                        | (u64::from(effective_depth) << 8)
+                        | u64::from(desc.suppressed_mask.is_some()),
+                );
+                let backend_arc = Arc::clone(&self.backend);
+                let graphs = backend_arc.as_graph().expect("checked above");
+                if !graphs.replay(key)? {
+                    let guard = graphs.capture(key)?;
+                    self.enqueue_q2_draft_chain(
+                        desc,
+                        shadows,
+                        start_pos,
+                        kv_cap,
+                        effective_depth,
+                        true,
+                    )?;
+                    guard.finish()?;
+                    let _ = graphs.replay(key)?;
+                }
+            } else {
+                self.enqueue_q2_draft_chain(
+                    desc,
+                    shadows,
+                    start_pos,
+                    kv_cap,
+                    effective_depth,
+                    false,
+                )?;
+            }
+
+            let out_bytes = u64::from(effective_depth) * 4;
+            let mut tok_bytes = vec![0u8; (effective_depth as usize) * 4];
+            self.backend.sync()?;
+            self.backend.copy_d2h(
+                self.scratch.step_tokens.view().slice(4, out_bytes)?,
+                &mut tok_bytes,
+            )?;
+            let raw_drafts: &[u32] = cast_slice(&tok_bytes);
+            let mut drafts = Vec::with_capacity(effective_depth as usize);
+            for &id in raw_drafts {
+                if id >= self.cfg.vocab_size {
+                    return Err(CoreError::InvalidValue {
+                        key: "mtp_draft_pick",
+                        value: format!("out-of-range Q2 draft pick {id}"),
+                    });
+                }
+                drafts.push(TokenId::new(id));
+            }
+            if let Some(sess) = self.sessions.get_mut(&desc.session) {
+                sess.pos = start_pos + 1;
+            }
+            return Ok(drafts);
+        }
+
         let mut drafts = Vec::with_capacity(effective_depth as usize);
         let mut cur_tok = desc.first;
         for step in 0..effective_depth {
@@ -706,6 +869,88 @@ impl NemoChonkMtpDrafter {
         Ok(())
     }
 
+    fn enqueue_q2_draft_chain(
+        &mut self,
+        desc: &DraftBlockDesc<'_>,
+        shadows: &LmHeadShadows,
+        start_pos: u32,
+        kv_cap: u32,
+        effective_depth: u32,
+        use_pos_dev: bool,
+    ) -> CoreResult<()> {
+        let dim = self.cfg.dim;
+        let row_bytes = u64::from(dim) * 4;
+        let has_suppressed = u32::from(desc.suppressed_mask.is_some());
+        for step in 0..effective_depth {
+            ops::embed_f32(
+                self.backend.as_ref(),
+                EmbedF32Args {
+                    rows: 1,
+                    hidden: dim,
+                },
+                self.scratch
+                    .step_tokens
+                    .view()
+                    .slice(u64::from(step) * 4, 4)?,
+                desc.tok_embeddings,
+                self.scratch.step_embed.view(),
+            )?;
+            if step == 0 {
+                let pending_view = self
+                    .sessions
+                    .get(&desc.session)
+                    .ok_or(CoreError::UnknownSession(desc.session))?
+                    .pending_h
+                    .view();
+                self.backend.copy_d2d(
+                    self.scratch.step_hidden.view().slice(0, row_bytes)?,
+                    pending_view.slice(0, row_bytes)?,
+                )?;
+            } else {
+                self.backend.copy_d2d(
+                    self.scratch.step_hidden.view().slice(0, row_bytes)?,
+                    self.scratch.step_out_h.view().slice(0, row_bytes)?,
+                )?;
+            }
+
+            self.run_forward_core(MtpStepWindow {
+                session: desc.session,
+                rows: 1,
+                pos0: start_pos + step,
+                kv_cap,
+                single_step: true,
+                use_pos_dev,
+                pos_offset: step,
+            })?;
+
+            let mask_view = desc
+                .suppressed_mask
+                .unwrap_or_else(|| self.scratch.dummy_mask.view());
+            ops::lm_head_q2_draft(
+                self.backend.as_ref(),
+                LmScreenArgs {
+                    rows: 1,
+                    vocab: self.cfg.vocab_size,
+                    in_dim: dim,
+                    has_suppressed,
+                },
+                step + 1,
+                &LmHeadQ2DraftViews {
+                    x: self.scratch.step_out_h.view(),
+                    w_bf16: desc.lm_head,
+                    q2: shadows.q2.view(),
+                    s2: shadows.s2.view(),
+                    suppressed_mask: mask_view,
+                    cand_ids: self.scratch.draft_cand_ids.view(),
+                    part_val: self.scratch.argmax_part_val.view(),
+                    part_idx: self.scratch.argmax_part_idx.view(),
+                    step_tokens: self.scratch.step_tokens.view(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     fn run_single_draft_step(
         &mut self,
         desc: &DraftBlockDesc<'_>,
@@ -750,11 +995,18 @@ impl NemoChonkMtpDrafter {
             )?;
         }
 
-        self.run_forward_core(desc.session, 1, pos0, kv_cap, true)?;
+        self.run_forward_core(MtpStepWindow {
+            session: desc.session,
+            rows: 1,
+            pos0,
+            kv_cap,
+            single_step: true,
+            use_pos_dev: false,
+            pos_offset: 0,
+        })?;
 
         // Project `step_out_h` through shared target LM head -> suppress -> argmax.
-        ops::linear_bf16_direct(
-            self.backend.as_ref(),
+        self.mtp_linear(
             LinearArgs {
                 rows: 1,
                 in_dim: dim,
@@ -778,15 +1030,29 @@ impl NemoChonkMtpDrafter {
                 self.scratch.step_logits.view(),
             )?;
         }
-        ops::argmax_f32(
-            self.backend.as_ref(),
-            ArgmaxArgs {
-                rows: 1,
-                vocab: self.cfg.vocab_size,
-            },
-            self.scratch.step_logits.view(),
-            self.scratch.step_pick.view(),
-        )?;
+        if self.caps.argmax_2stage {
+            ops::argmax_f32_2stage(
+                self.backend.as_ref(),
+                ArgmaxArgs {
+                    rows: 1,
+                    vocab: self.cfg.vocab_size,
+                },
+                self.scratch.step_logits.view(),
+                self.scratch.argmax_part_val.view(),
+                self.scratch.argmax_part_idx.view(),
+                self.scratch.step_pick.view(),
+            )?;
+        } else {
+            ops::argmax_f32(
+                self.backend.as_ref(),
+                ArgmaxArgs {
+                    rows: 1,
+                    vocab: self.cfg.vocab_size,
+                },
+                self.scratch.step_logits.view(),
+                self.scratch.step_pick.view(),
+            )?;
+        }
         self.backend.sync()?;
         let mut pick_bytes = [0u8; 4];
         self.backend
@@ -808,17 +1074,20 @@ impl NemoChonkMtpDrafter {
         pos0: u32,
         kv_cap: u32,
     ) -> CoreResult<()> {
-        self.run_forward_core(session, rows, pos0, kv_cap, false)
+        self.run_forward_core(MtpStepWindow {
+            session,
+            rows,
+            pos0,
+            kv_cap,
+            single_step: false,
+            use_pos_dev: false,
+            pos_offset: 0,
+        })
     }
 
-    fn run_forward_core(
-        &mut self,
-        session: SessionId,
-        rows: u32,
-        pos0: u32,
-        kv_cap: u32,
-        single_step: bool,
-    ) -> CoreResult<()> {
+    fn run_forward_core(&mut self, win: MtpStepWindow) -> CoreResult<()> {
+        let rows = win.rows;
+        let single_step = win.single_step;
         let d = self.cfg.dim;
         let eps = self.cfg.norm_eps;
         let count = rows * d;
@@ -867,15 +1136,13 @@ impl NemoChonkMtpDrafter {
                 )?;
             }
         }
-        ops::linear_bf16(
-            self.backend.as_ref(),
+        self.mtp_linear(
             LinearArgs {
                 rows,
                 in_dim: 2 * d,
                 out_dim: d,
             },
             self.scratch.fused.view(),
-            self.scratch.x_bf16.view(),
             self.weights.linear.view(),
             self.scratch.residual.view(),
         )?;
@@ -884,7 +1151,7 @@ impl NemoChonkMtpDrafter {
         let n_layers = self.weights.layers.len();
         for layer_idx in 0..n_layers {
             let need_layer_out = single_step || layer_idx + 1 < n_layers;
-            self.run_mtp_layer(session, layer_idx, rows, pos0, kv_cap, need_layer_out)?;
+            self.run_mtp_layer(win, layer_idx, need_layer_out)?;
         }
 
         // 3. Final `mtp_norm` (only needed when drafting — absorb only populates KV/indexer caches).
@@ -903,13 +1170,11 @@ impl NemoChonkMtpDrafter {
 
     fn run_mtp_layer(
         &mut self,
-        session: SessionId,
+        win: MtpStepWindow,
         layer_idx: usize,
-        rows: u32,
-        pos0: u32,
-        kv_cap: u32,
         need_layer_out: bool,
     ) -> CoreResult<()> {
+        let rows = win.rows;
         let d = self.cfg.dim;
         let eps = self.cfg.norm_eps;
         let count = rows * d;
@@ -939,7 +1204,7 @@ impl NemoChonkMtpDrafter {
         )?;
 
         // Sparse MQA + DSA indexer (always writes KV + indexer K cache).
-        self.run_mtp_sparse_mqa(session, layer_idx, rows, pos0, kv_cap, need_layer_out)?;
+        self.run_mtp_sparse_mqa(win, layer_idx, need_layer_out)?;
 
         // During absorb on the final MTP layer, only KV + indexer K cache entries are needed.
         if !need_layer_out {
@@ -967,15 +1232,13 @@ impl NemoChonkMtpDrafter {
         match &self.weights.layers[layer_idx].ffn {
             MtpFfnWeights::Dense(dense) => {
                 let h = self.cfg.hidden_dim;
-                ops::linear_bf16(
-                    self.backend.as_ref(),
+                self.mtp_linear(
                     LinearArgs {
                         rows,
                         in_dim: d,
                         out_dim: h,
                     },
                     self.scratch.normed.view(),
-                    self.scratch.x_bf16.view(),
                     dense.w1.view(),
                     self.scratch.ffn_hidden.view(),
                 )?;
@@ -986,15 +1249,13 @@ impl NemoChonkMtpDrafter {
                     self.scratch.ffn_hidden.view(),
                     self.scratch.ffn_hidden.view(),
                 )?;
-                ops::linear_bf16(
-                    self.backend.as_ref(),
+                self.mtp_linear(
                     LinearArgs {
                         rows,
                         in_dim: h,
                         out_dim: d,
                     },
                     self.scratch.ffn_hidden.view(),
-                    self.scratch.x_bf16.view(),
                     dense.w2.view(),
                     self.scratch.ffn_out.view(),
                 )?;
@@ -1036,15 +1297,13 @@ impl NemoChonkMtpDrafter {
                 }
                 // Shared expert on `normed`.
                 let eh = moe_cfg.expert_hidden_dim;
-                ops::linear_bf16(
-                    self.backend.as_ref(),
+                self.mtp_linear(
                     LinearArgs {
                         rows,
                         in_dim: d,
                         out_dim: eh,
                     },
                     self.scratch.normed.view(),
-                    self.scratch.x_bf16.view(),
                     moe_w.shared_w1.view(),
                     self.scratch.ffn_hidden.view(),
                 )?;
@@ -1055,33 +1314,59 @@ impl NemoChonkMtpDrafter {
                     self.scratch.ffn_hidden.view(),
                     self.scratch.ffn_hidden.view(),
                 )?;
-                ops::linear_bf16(
-                    self.backend.as_ref(),
+                self.mtp_linear(
                     LinearArgs {
                         rows,
                         in_dim: eh,
                         out_dim: d,
                     },
                     self.scratch.ffn_hidden.view(),
-                    self.scratch.x_bf16.view(),
                     moe_w.shared_w2.view(),
                     self.scratch.ffn_out.view(),
                 )?;
-                // Routed experts on `routed_in` (exact FP32 router).
+                // Routed experts on `routed_in` (exact FP32 router + down_proj).
                 let ne = moe_cfg.num_experts;
                 let top_k = moe_cfg.num_experts_per_tok;
                 let ld = moe_cfg.expert_latent_dim;
-                ops::linear_bf16_direct(
-                    self.backend.as_ref(),
-                    LinearArgs {
-                        rows,
-                        in_dim: d,
-                        out_dim: ne,
-                    },
-                    self.scratch.routed_in.view(),
-                    moe_w.gate.view(),
-                    self.scratch.router_logits.view(),
-                )?;
+                if rows <= 4 && self.caps.linear_v8 {
+                    ops::linear_bf16_split2(
+                        self.backend.as_ref(),
+                        LinearSplit2Args {
+                            rows,
+                            in_dim: d,
+                            d0: ne,
+                            d1: ld,
+                        },
+                        self.scratch.routed_in.view(),
+                        moe_w.w_gate_down.view(),
+                        self.scratch.router_logits.view(),
+                        self.scratch.moe_latent_in.view(),
+                    )?;
+                } else {
+                    ops::linear_bf16_direct(
+                        self.backend.as_ref(),
+                        LinearArgs {
+                            rows,
+                            in_dim: d,
+                            out_dim: ne,
+                        },
+                        self.scratch.routed_in.view(),
+                        moe_w.gate_down_slice(0)?,
+                        self.scratch.router_logits.view(),
+                    )?;
+                    ops::linear_bf16(
+                        self.backend.as_ref(),
+                        LinearArgs {
+                            rows,
+                            in_dim: d,
+                            out_dim: ld,
+                        },
+                        self.scratch.routed_in.view(),
+                        self.scratch.x_bf16.view(),
+                        moe_w.gate_down_slice(1)?,
+                        self.scratch.moe_latent_in.view(),
+                    )?;
+                }
                 ops::moe_route_sigmoid_bias(
                     self.backend.as_ref(),
                     MoeRouteArgs {
@@ -1094,18 +1379,6 @@ impl NemoChonkMtpDrafter {
                     moe_w.router_biases.view(),
                     self.scratch.topk_ids.view(),
                     self.scratch.topk_weights.view(),
-                )?;
-                ops::linear_bf16(
-                    self.backend.as_ref(),
-                    LinearArgs {
-                        rows,
-                        in_dim: d,
-                        out_dim: ld,
-                    },
-                    self.scratch.routed_in.view(),
-                    self.scratch.x_bf16.view(),
-                    moe_w.down_proj.view(),
-                    self.scratch.moe_latent_in.view(),
                 )?;
                 let w1_args = MoeW1Args {
                     rows,
@@ -1120,15 +1393,12 @@ impl NemoChonkMtpDrafter {
                     in_dim: eh,
                     out_dim: ld,
                 };
-                let ([w1, s1, w2, s2], grouped) = moe_w.bank.prepare(
-                    self.backend.as_ref(),
-                    self.scratch.topk_ids.view(),
-                    rows * top_k,
-                    ne,
-                )?;
-                if grouped && rows >= MOE_GROUP_MIN_ROWS {
+                if let Some(compacted) = moe_w.bank.compacted()
+                    && self.caps.moe_compact_sparse
+                {
                     let total_pairs = rows * top_k;
                     let max_items = total_pairs.min(ne + total_pairs / 8).max(1);
+                    let mask_words = eh.div_ceil(32);
                     ops::moe_plan_groups(
                         self.backend.as_ref(),
                         MoePlanArgs {
@@ -1142,53 +1412,125 @@ impl NemoChonkMtpDrafter {
                         self.scratch.moe_work_items.view(),
                         self.scratch.moe_num_items.view(),
                     )?;
-                    ops::moe_mxfp4_w1_grouped(
+                    ops::moe_mxfp4_w1_compact_grouped(
                         self.backend.as_ref(),
-                        w1_args,
+                        MoeW1CompactArgs {
+                            rows,
+                            top_k,
+                            in_dim: ld,
+                            max_out_dim: eh,
+                            mask_words,
+                            clamp_scale: self.cfg.clamped_relu2_scale,
+                        },
+                        compacted.max_live,
                         max_items,
-                        &MoeGroupedViews {
+                        &MoeW1CompactViews {
                             input: self.scratch.moe_latent_in.view(),
-                            weight: w1,
-                            scales: s1,
+                            w1_compact: compacted.w1_compact.view(),
+                            s1_compact: compacted.s1_compact.view(),
+                            meta: compacted.meta.view(),
                             sorted_pairs: self.scratch.moe_sorted_pairs.view(),
                             items: self.scratch.moe_work_items.view(),
                             num_items: self.scratch.moe_num_items.view(),
-                            output: self.scratch.moe_act.view(),
+                            act_out: self.scratch.moe_act.view(),
+                            act_mask: self.scratch.moe_act_mask.view(),
                         },
                     )?;
-                    ops::moe_mxfp4_w2_grouped(
+                    ops::moe_mxfp4_w2_colmajor_sparse(
                         self.backend.as_ref(),
-                        w2_args,
+                        MoeW2SparseArgs {
+                            rows,
+                            top_k,
+                            max_in_dim: eh,
+                            out_dim: ld,
+                            orig_k_blocks: eh / 32,
+                            mask_words,
+                        },
                         max_items,
-                        &MoeGroupedViews {
-                            input: self.scratch.moe_act.view(),
-                            weight: w2,
-                            scales: s2,
+                        &MoeW2SparseViews {
+                            act: self.scratch.moe_act.view(),
+                            act_mask: self.scratch.moe_act_mask.view(),
+                            w2_col: compacted.w2_col.view(),
+                            s2_blk: compacted.s2_blk.view(),
+                            live_blk_idx: compacted.live_blk_idx.view(),
+                            meta: compacted.meta.view(),
                             sorted_pairs: self.scratch.moe_sorted_pairs.view(),
                             items: self.scratch.moe_work_items.view(),
                             num_items: self.scratch.moe_num_items.view(),
-                            output: self.scratch.moe_w2_slots.view(),
+                            slots_out: self.scratch.moe_w2_slots.view(),
                         },
                     )?;
                 } else {
-                    ops::moe_mxfp4_w1(
+                    let ([w1, s1, w2, s2], grouped) = moe_w.bank.prepare(
                         self.backend.as_ref(),
-                        w1_args,
-                        self.scratch.moe_latent_in.view(),
-                        w1,
-                        s1,
                         self.scratch.topk_ids.view(),
-                        self.scratch.moe_act.view(),
+                        rows * top_k,
+                        ne,
                     )?;
-                    ops::moe_mxfp4_w2(
-                        self.backend.as_ref(),
-                        w2_args,
-                        self.scratch.moe_act.view(),
-                        w2,
-                        s2,
-                        self.scratch.topk_ids.view(),
-                        self.scratch.moe_w2_slots.view(),
-                    )?;
+                    if grouped && rows >= MOE_GROUP_MIN_ROWS {
+                        let total_pairs = rows * top_k;
+                        let max_items = total_pairs.min(ne + total_pairs / 8).max(1);
+                        ops::moe_plan_groups(
+                            self.backend.as_ref(),
+                            MoePlanArgs {
+                                rows,
+                                top_k,
+                                n_experts: ne,
+                                max_items,
+                            },
+                            self.scratch.topk_ids.view(),
+                            self.scratch.moe_sorted_pairs.view(),
+                            self.scratch.moe_work_items.view(),
+                            self.scratch.moe_num_items.view(),
+                        )?;
+                        ops::moe_mxfp4_w1_grouped(
+                            self.backend.as_ref(),
+                            w1_args,
+                            max_items,
+                            &MoeGroupedViews {
+                                input: self.scratch.moe_latent_in.view(),
+                                weight: w1,
+                                scales: s1,
+                                sorted_pairs: self.scratch.moe_sorted_pairs.view(),
+                                items: self.scratch.moe_work_items.view(),
+                                num_items: self.scratch.moe_num_items.view(),
+                                output: self.scratch.moe_act.view(),
+                            },
+                        )?;
+                        ops::moe_mxfp4_w2_grouped(
+                            self.backend.as_ref(),
+                            w2_args,
+                            max_items,
+                            &MoeGroupedViews {
+                                input: self.scratch.moe_act.view(),
+                                weight: w2,
+                                scales: s2,
+                                sorted_pairs: self.scratch.moe_sorted_pairs.view(),
+                                items: self.scratch.moe_work_items.view(),
+                                num_items: self.scratch.moe_num_items.view(),
+                                output: self.scratch.moe_w2_slots.view(),
+                            },
+                        )?;
+                    } else {
+                        ops::moe_mxfp4_w1(
+                            self.backend.as_ref(),
+                            w1_args,
+                            self.scratch.moe_latent_in.view(),
+                            w1,
+                            s1,
+                            self.scratch.topk_ids.view(),
+                            self.scratch.moe_act.view(),
+                        )?;
+                        ops::moe_mxfp4_w2(
+                            self.backend.as_ref(),
+                            w2_args,
+                            self.scratch.moe_act.view(),
+                            w2,
+                            s2,
+                            self.scratch.topk_ids.view(),
+                            self.scratch.moe_w2_slots.view(),
+                        )?;
+                    }
                 }
                 ops::moe_reduce_topk(
                     self.backend.as_ref(),
@@ -1204,15 +1546,13 @@ impl NemoChonkMtpDrafter {
                     moe_w.routed_expert_norm.view(),
                     self.scratch.moe_latent_normed.view(),
                 )?;
-                ops::linear_bf16(
-                    self.backend.as_ref(),
+                self.mtp_linear(
                     LinearArgs {
                         rows,
                         in_dim: ld,
                         out_dim: d,
                     },
                     self.scratch.moe_latent_normed.view(),
-                    self.scratch.x_bf16.view(),
                     moe_w.up_proj.view(),
                     self.scratch.moe_routed_out.view(),
                 )?;
@@ -1231,13 +1571,19 @@ impl NemoChonkMtpDrafter {
 
     fn run_mtp_sparse_mqa(
         &mut self,
-        session: SessionId,
+        win: MtpStepWindow,
         layer_idx: usize,
-        rows: u32,
-        pos0: u32,
-        kv_cap: u32,
         need_attn_out: bool,
     ) -> CoreResult<()> {
+        let MtpStepWindow {
+            session,
+            rows,
+            pos0,
+            kv_cap,
+            use_pos_dev,
+            pos_offset,
+            ..
+        } = win;
         let d = self.cfg.dim;
         let q_dim = self.cfg.n_heads * self.cfg.head_dim;
         let kv_dim = self.cfg.n_kv_heads * self.cfg.head_dim;
@@ -1246,44 +1592,60 @@ impl NemoChonkMtpDrafter {
         let idx_d = dsa.head_dim;
         let w = &self.weights.layers[layer_idx].attn;
 
-        // K and V always write into the MTP KV cache.
-        ops::linear_bf16(
-            self.backend.as_ref(),
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: kv_dim,
-            },
-            self.scratch.normed.view(),
-            self.scratch.x_bf16.view(),
-            w.wk.view(),
-            self.scratch.mqa_k.view(),
-        )?;
-        ops::linear_bf16(
-            self.backend.as_ref(),
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: kv_dim,
-            },
-            self.scratch.normed.view(),
-            self.scratch.x_bf16.view(),
-            w.wv.view(),
-            self.scratch.mqa_v.view(),
-        )?;
-        // Indexer K always writes into the MTP indexer K cache.
-        ops::linear_bf16(
-            self.backend.as_ref(),
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: idx_d,
-            },
-            self.scratch.normed.view(),
-            self.scratch.x_bf16.view(),
-            w.indexer.wk.view(),
-            self.scratch.idx_k.view(),
-        )?;
+        // Project Q/K/V/idx_k (fused 4-way launch on decode when Q is also needed).
+        let fused_qkv = rows <= 4 && self.caps.linear_v8 && need_attn_out;
+        if fused_qkv {
+            ops::linear_bf16_split4(
+                self.backend.as_ref(),
+                LinearSplit4Args {
+                    rows,
+                    in_dim: d,
+                    d0: q_dim,
+                    d1: kv_dim,
+                    d2: kv_dim,
+                    d3: idx_d,
+                },
+                self.scratch.normed.view(),
+                w.w_in.view(),
+                &Split4Views {
+                    o0: self.scratch.mqa_q.view(),
+                    o1: self.scratch.mqa_k.view(),
+                    o2: self.scratch.mqa_v.view(),
+                    o3: self.scratch.idx_k.view(),
+                },
+            )?;
+        } else {
+            self.mtp_linear(
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: kv_dim,
+                },
+                self.scratch.normed.view(),
+                w.in_slice(1)?,
+                self.scratch.mqa_k.view(),
+            )?;
+            self.mtp_linear(
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: kv_dim,
+                },
+                self.scratch.normed.view(),
+                w.in_slice(2)?,
+                self.scratch.mqa_v.view(),
+            )?;
+            self.mtp_linear(
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: idx_d,
+                },
+                self.scratch.normed.view(),
+                w.in_slice(3)?,
+                self.scratch.idx_k.view(),
+            )?;
+        }
 
         {
             let sess = self
@@ -1291,50 +1653,96 @@ impl NemoChonkMtpDrafter {
                 .get(&session)
                 .ok_or(CoreError::UnknownSession(session))?;
             let kv = &sess.layers[layer_idx];
-            if dsa.fp8_kv_cache {
-                ops::mqa_fp8_kv_write(
+            if use_pos_dev {
+                let dpos_args = KvWriteDposArgs {
+                    rows,
+                    head_dim: self.cfg.head_dim,
+                    kv_cap,
+                    pos_offset,
+                    eps: 0.0,
+                    amax_floor: 0.0,
+                };
+                if dsa.fp8_kv_cache {
+                    ops::mqa_fp8_kv_write_dpos(
+                        self.backend.as_ref(),
+                        dpos_args,
+                        self.scratch.mqa_k.view(),
+                        self.scratch.mqa_v.view(),
+                        self.scratch.pos_dev.view(),
+                        kv.kv_cache.view(),
+                    )?;
+                } else {
+                    ops::mqa_bf16_kv_write_dpos(
+                        self.backend.as_ref(),
+                        dpos_args,
+                        self.scratch.mqa_k.view(),
+                        self.scratch.mqa_v.view(),
+                        self.scratch.pos_dev.view(),
+                        kv.kv_cache.view(),
+                    )?;
+                }
+                ops::idx_k_cache_write_dpos(
                     self.backend.as_ref(),
-                    MqaKvWriteArgs {
+                    KvWriteDposArgs {
                         rows,
-                        head_dim: self.cfg.head_dim,
-                        pos0,
+                        head_dim: idx_d,
                         kv_cap,
-                        amax_floor: 0.0,
+                        pos_offset,
+                        eps: dsa.norm_eps,
+                        amax_floor: DSA_IDX_AMAX_FLOOR,
                     },
-                    self.scratch.mqa_k.view(),
-                    self.scratch.mqa_v.view(),
-                    kv.kv_cache.view(),
+                    self.scratch.idx_k.view(),
+                    w.indexer.k_norm_w.view(),
+                    w.indexer.k_norm_b.view(),
+                    self.scratch.pos_dev.view(),
+                    kv.idx_k_cache.view(),
                 )?;
             } else {
-                ops::mqa_bf16_kv_write(
+                if dsa.fp8_kv_cache {
+                    ops::mqa_fp8_kv_write(
+                        self.backend.as_ref(),
+                        MqaKvWriteArgs {
+                            rows,
+                            head_dim: self.cfg.head_dim,
+                            pos0,
+                            kv_cap,
+                            amax_floor: 0.0,
+                        },
+                        self.scratch.mqa_k.view(),
+                        self.scratch.mqa_v.view(),
+                        kv.kv_cache.view(),
+                    )?;
+                } else {
+                    ops::mqa_bf16_kv_write(
+                        self.backend.as_ref(),
+                        MqaKvWriteArgs {
+                            rows,
+                            head_dim: self.cfg.head_dim,
+                            pos0,
+                            kv_cap,
+                            amax_floor: 0.0,
+                        },
+                        self.scratch.mqa_k.view(),
+                        self.scratch.mqa_v.view(),
+                        kv.kv_cache.view(),
+                    )?;
+                }
+                ops::idx_k_cache_write(
                     self.backend.as_ref(),
-                    MqaKvWriteArgs {
+                    IdxKCacheArgs {
                         rows,
-                        head_dim: self.cfg.head_dim,
+                        head_dim: idx_d,
                         pos0,
                         kv_cap,
-                        amax_floor: 0.0,
+                        eps: dsa.norm_eps,
+                        amax_floor: DSA_IDX_AMAX_FLOOR,
                     },
-                    self.scratch.mqa_k.view(),
-                    self.scratch.mqa_v.view(),
-                    kv.kv_cache.view(),
+                    self.scratch.idx_k.view(),
+                    w.indexer.k_norm_w.view(),
+                    w.indexer.k_norm_b.view(),
+                    kv.idx_k_cache.view(),
                 )?;
             }
-            ops::idx_k_cache_write(
-                self.backend.as_ref(),
-                IdxKCacheArgs {
-                    rows,
-                    head_dim: idx_d,
-                    pos0,
-                    kv_cap,
-                    eps: dsa.norm_eps,
-                    amax_floor: DSA_IDX_AMAX_FLOOR,
-                },
-                self.scratch.idx_k.view(),
-                w.indexer.k_norm_w.view(),
-                w.indexer.k_norm_b.view(),
-                kv.idx_k_cache.view(),
-            )?;
         }
 
         // On the final MTP layer during absorb, KV + indexer K are all that's needed.
@@ -1342,21 +1750,21 @@ impl NemoChonkMtpDrafter {
             return Ok(());
         }
 
-        ops::linear_bf16(
-            self.backend.as_ref(),
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: q_dim,
-            },
-            self.scratch.normed.view(),
-            self.scratch.x_bf16.view(),
-            w.wq.view(),
-            self.scratch.mqa_q.view(),
-        )?;
+        if !fused_qkv {
+            self.mtp_linear(
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: q_dim,
+                },
+                self.scratch.normed.view(),
+                w.in_slice(0)?,
+                self.scratch.mqa_q.view(),
+            )?;
+        }
 
         let seq_len_max = pos0 + rows;
-        if seq_len_max > dsa.topk {
+        if !use_pos_dev && seq_len_max > dsa.topk {
             ops::layernorm_bf16(
                 self.backend.as_ref(),
                 NormArgs {
@@ -1369,27 +1777,23 @@ impl NemoChonkMtpDrafter {
                 w.indexer.q_input_norm_b.view(),
                 self.scratch.idx_q_in.view(),
             )?;
-            ops::linear_bf16(
-                self.backend.as_ref(),
+            self.mtp_linear(
                 LinearArgs {
                     rows,
                     in_dim: d,
                     out_dim: idx_h * idx_d,
                 },
                 self.scratch.idx_q_in.view(),
-                self.scratch.x_bf16.view(),
                 w.indexer.wq_b.view(),
                 self.scratch.idx_q.view(),
             )?;
-            ops::linear_bf16(
-                self.backend.as_ref(),
+            self.mtp_linear(
                 LinearArgs {
                     rows,
                     in_dim: d,
                     out_dim: idx_h,
                 },
                 self.scratch.normed.view(),
-                self.scratch.x_bf16.view(),
                 w.indexer.weights_proj.view(),
                 self.scratch.idx_w_raw.view(),
             )?;
@@ -1503,7 +1907,40 @@ impl NemoChonkMtpDrafter {
             .view();
         let scale = (self.cfg.head_dim as f32).powf(-0.5);
         let max_keys = seq_len_max.min(dsa.topk);
-        if rows <= 4 && max_keys >= 256 {
+        if self.caps.mqa_sharedkv && rows <= 4 && self.cfg.n_heads == 16 && self.cfg.head_dim == 256
+        {
+            let shared_args = MqaSharedKvArgs {
+                rows,
+                n_heads: self.cfg.n_heads,
+                head_dim: self.cfg.head_dim,
+                pos0,
+                topk: dsa.topk,
+                use_pos_dev: u32::from(use_pos_dev),
+                pos_offset,
+                scale,
+            };
+            if dsa.fp8_kv_cache {
+                ops::mqa_fp8_attn_sharedkv(
+                    self.backend.as_ref(),
+                    shared_args,
+                    self.scratch.mqa_q.view(),
+                    kv_view,
+                    self.scratch.idx_topk.view(),
+                    self.scratch.pos_dev.view(),
+                    self.scratch.mqa_attn_out.view(),
+                )?;
+            } else {
+                ops::mqa_bf16_attn_sharedkv(
+                    self.backend.as_ref(),
+                    shared_args,
+                    self.scratch.mqa_q.view(),
+                    kv_view,
+                    self.scratch.idx_topk.view(),
+                    self.scratch.pos_dev.view(),
+                    self.scratch.mqa_attn_out.view(),
+                )?;
+            }
+        } else if rows <= 4 && max_keys >= 256 {
             let split_args = MqaAttnSplitkArgs {
                 rows,
                 n_heads: self.cfg.n_heads,
@@ -1556,20 +1993,29 @@ impl NemoChonkMtpDrafter {
             }
         }
 
-        ops::linear_bf16(
-            self.backend.as_ref(),
+        self.mtp_linear(
             LinearArgs {
                 rows,
                 in_dim: q_dim,
                 out_dim: d,
             },
             self.scratch.mqa_attn_out.view(),
-            self.scratch.x_bf16.view(),
             w.wo.view(),
             self.scratch.mqa_proj_out.view(),
         )?;
         Ok(())
     }
+}
+
+fn compute_bf16_slices<const N: usize>(rows: [u64; N], in_dim: u64) -> [(u64, u64); N] {
+    let mut out = [(0u64, 0u64); N];
+    let mut off = 0u64;
+    for i in 0..N {
+        let len = rows[i] * in_dim * 2;
+        out[i] = (off, len);
+        off += len;
+    }
+    out
 }
 
 fn load_mtp_layer(
@@ -1578,6 +2024,7 @@ fn load_mtp_layer(
     cfg: &NemoChonkConfig,
     mtp: &MtpConfig,
     idx: u32,
+    caps: FastCaps,
     stage: &mut Vec<u8>,
 ) -> CoreResult<MtpLayerWeights> {
     let p = format!("mtp_layers.{idx}");
@@ -1618,13 +2065,6 @@ fn load_mtp_layer(
             StDType::Bf16,
             &[idx_h * idx_d, d],
         )?,
-        wk: dir.upload(
-            backend,
-            tag,
-            &format!("{p}.attention.indexer.wk.weight"),
-            StDType::Bf16,
-            &[idx_d, d],
-        )?,
         k_norm_w: dir.upload(
             backend,
             tag,
@@ -1647,28 +2087,24 @@ fn load_mtp_layer(
             &[idx_h, d],
         )?,
     };
+    let query_name = format!("{p}.attention.wq.weight");
+    let key_name = format!("{p}.attention.wk.weight");
+    let val_name = format!("{p}.attention.wv.weight");
+    let idx_key_name = format!("{p}.attention.indexer.wk.weight");
+    let w_in = dir.upload_stacked_bf16(
+        backend,
+        stage,
+        tag,
+        &[
+            (&query_name, [q_dim, d]),
+            (&key_name, [kv_dim, d]),
+            (&val_name, [kv_dim, d]),
+            (&idx_key_name, [idx_d, d]),
+        ],
+    )?;
     let attn = SparseMqaWeights {
-        wq: dir.upload(
-            backend,
-            tag,
-            &format!("{p}.attention.wq.weight"),
-            StDType::Bf16,
-            &[q_dim, d],
-        )?,
-        wk: dir.upload(
-            backend,
-            tag,
-            &format!("{p}.attention.wk.weight"),
-            StDType::Bf16,
-            &[kv_dim, d],
-        )?,
-        wv: dir.upload(
-            backend,
-            tag,
-            &format!("{p}.attention.wv.weight"),
-            StDType::Bf16,
-            &[kv_dim, d],
-        )?,
+        w_in,
+        w_in_slices: compute_bf16_slices([q_dim, kv_dim, kv_dim, idx_d], d),
         wo: dir.upload(
             backend,
             tag,
@@ -1704,12 +2140,13 @@ fn load_mtp_layer(
         } else {
             None
         };
-        let gate = dir.upload(
+        let n_gate = format!("{p}.gate.weight");
+        let n_down = format!("{p}.routed_expert_down_proj.weight");
+        let w_gate_down = dir.upload_stacked_bf16(
             backend,
+            stage,
             tag,
-            &format!("{p}.gate.weight"),
-            StDType::Bf16,
-            &[ne, d],
+            &[(&n_gate, [ne, d]), (&n_down, [ld, d])],
         )?;
         let router_biases = dir.upload(
             backend,
@@ -1717,13 +2154,6 @@ fn load_mtp_layer(
             &format!("{p}.router_biases"),
             StDType::F32,
             &[ne],
-        )?;
-        let down_proj = dir.upload(
-            backend,
-            tag,
-            &format!("{p}.routed_expert_down_proj.weight"),
-            StDType::Bf16,
-            &[ld, d],
         )?;
         let routed_expert_norm = dir.upload(
             backend,
@@ -1753,66 +2183,70 @@ fn load_mtp_layer(
             StDType::Bf16,
             &[d, eh],
         )?;
-        let bank = super::stream::Bank::load(dir, &p, || {
-            let w1_stride = eh * (ld / 2);
-            let s1_stride = eh * (ld / 32);
-            let w2_stride = ld * (eh / 2);
-            let s2_stride = ld * (eh / 32);
-            let experts_w1 = dir.upload_stacked_experts(
-                backend,
-                stage,
-                &ExpertStackDesc {
-                    tag,
-                    count: ne,
-                    stride: w1_stride,
-                    dtype: StDType::U8,
-                    shape: &[eh, ld / 2],
-                },
-                |e| format!("{p}.experts.{e}.w1.weight"),
-            )?;
-            let experts_w1_scale = dir.upload_stacked_experts(
-                backend,
-                stage,
-                &ExpertStackDesc {
-                    tag,
-                    count: ne,
-                    stride: s1_stride,
-                    dtype: StDType::U8,
-                    shape: &[eh, ld / 32],
-                },
-                |e| format!("{p}.experts.{e}.w1.weight_scale"),
-            )?;
-            let experts_w2 = dir.upload_stacked_experts(
-                backend,
-                stage,
-                &ExpertStackDesc {
-                    tag,
-                    count: ne,
-                    stride: w2_stride,
-                    dtype: StDType::U8,
-                    shape: &[ld, eh / 2],
-                },
-                |e| format!("{p}.experts.{e}.w2.weight"),
-            )?;
-            let experts_w2_scale = dir.upload_stacked_experts(
-                backend,
-                stage,
-                &ExpertStackDesc {
-                    tag,
-                    count: ne,
-                    stride: s2_stride,
-                    dtype: StDType::U8,
-                    shape: &[ld, eh / 32],
-                },
-                |e| format!("{p}.experts.{e}.w2.weight_scale"),
-            )?;
-            Ok([experts_w1, experts_w1_scale, experts_w2, experts_w2_scale])
-        })?;
+        let bank = if caps.moe_compact_sparse {
+            super::stream::Bank::load_compacted(dir, backend, tag, &p, ne, ld, eh)?
+        } else {
+            super::stream::Bank::load(dir, &p, || {
+                let w1_stride = eh * (ld / 2);
+                let s1_stride = eh * (ld / 32);
+                let w2_stride = ld * (eh / 2);
+                let s2_stride = ld * (eh / 32);
+                let experts_w1 = dir.upload_stacked_experts(
+                    backend,
+                    stage,
+                    &ExpertStackDesc {
+                        tag,
+                        count: ne,
+                        stride: w1_stride,
+                        dtype: StDType::U8,
+                        shape: &[eh, ld / 2],
+                    },
+                    |e| format!("{p}.experts.{e}.w1.weight"),
+                )?;
+                let experts_w1_scale = dir.upload_stacked_experts(
+                    backend,
+                    stage,
+                    &ExpertStackDesc {
+                        tag,
+                        count: ne,
+                        stride: s1_stride,
+                        dtype: StDType::U8,
+                        shape: &[eh, ld / 32],
+                    },
+                    |e| format!("{p}.experts.{e}.w1.weight_scale"),
+                )?;
+                let experts_w2 = dir.upload_stacked_experts(
+                    backend,
+                    stage,
+                    &ExpertStackDesc {
+                        tag,
+                        count: ne,
+                        stride: w2_stride,
+                        dtype: StDType::U8,
+                        shape: &[ld, eh / 2],
+                    },
+                    |e| format!("{p}.experts.{e}.w2.weight"),
+                )?;
+                let experts_w2_scale = dir.upload_stacked_experts(
+                    backend,
+                    stage,
+                    &ExpertStackDesc {
+                        tag,
+                        count: ne,
+                        stride: s2_stride,
+                        dtype: StDType::U8,
+                        shape: &[ld, eh / 32],
+                    },
+                    |e| format!("{p}.experts.{e}.w2.weight_scale"),
+                )?;
+                Ok([experts_w1, experts_w1_scale, experts_w2, experts_w2_scale])
+            })?
+        };
         MtpFfnWeights::Moe(Box::new(MtpMoeWeights {
             shortcut_pre_norm,
-            gate,
+            w_gate_down,
+            w_gate_down_slices: compute_bf16_slices([ne, ld], d),
             router_biases,
-            down_proj,
             routed_expert_norm,
             up_proj,
             shared_w1,
