@@ -302,6 +302,8 @@ pub(crate) struct Audit {
     pub(crate) sweeps: AtomicU64,
     /// Batched prompt passes the fake refused.
     pub(crate) batch_refusals: AtomicU64,
+    /// Non-final batched prompt chunk passes (`prefill_chunk_many`).
+    pub(crate) batched_chunk_calls: AtomicU64,
     /// Every decision the fake's head answered, in order.
     pub(crate) decisions: Mutex<Vec<DecisionNote>>,
 }
@@ -470,6 +472,8 @@ pub(crate) struct FakeModel {
     batch_calls: u32,
     /// Whether it carries a decision head.
     decision_head: bool,
+    /// Whether it opts into batched generation prefill (`supports_batched_gen_prefill`).
+    batched_gen: bool,
     /// The prompt rows each session the head is capturing has read since
     /// the capture began: alone, and in batched passes.
     captures: HashMap<SessionId, (usize, usize)>,
@@ -533,6 +537,7 @@ impl FakeModel {
                 fault: BatchFault::Never,
                 batch_calls: 0,
                 decision_head: false,
+                batched_gen: false,
                 captures: HashMap::new(),
                 picks: None,
             },
@@ -568,6 +573,14 @@ impl FakeModel {
     /// The same model, answering batched prompt passes.
     pub(crate) const fn with_batched_prefill(mut self) -> Self {
         self.batched = true;
+        self
+    }
+
+    /// The same model, opting into batched generation prefill (`prefill_chunk_many`
+    /// and `prefill_last_many` for simultaneous generation prompts).
+    pub(crate) const fn with_batched_gen_prefill(mut self) -> Self {
+        self.batched = true;
+        self.batched_gen = true;
         self
     }
 
@@ -806,6 +819,44 @@ impl Model for FakeModel {
             ));
         }
         self.prefill_last(session, tokens)
+    }
+
+    fn supports_batched_gen_prefill(&self) -> bool {
+        self.batched_gen
+    }
+
+    fn prefill_chunk_many(&mut self, runs: &[PromptRun<'_>]) -> CoreResult<()> {
+        if !self.batched_gen {
+            self.audit.batch_refusals.fetch_add(1, Ordering::Relaxed);
+            return Err(CoreError::Unsupported {
+                what: shiso_core::NO_BATCHED_PROMPT_PASS,
+                backend: "fake",
+            });
+        }
+        if runs.is_empty() || runs.len() > usize::try_from(MAX_ROWS).unwrap_or(usize::MAX) {
+            return Err(CoreError::Unsupported {
+                what: "a batch wider than the fake's logits block",
+                backend: "fake",
+            });
+        }
+        if let Some(run) = runs.iter().find(|run| !self.open.contains(&run.session)) {
+            return Err(CoreError::UnknownSession(run.session));
+        }
+        self.audit
+            .batched_chunk_calls
+            .fetch_add(1, Ordering::Relaxed);
+        self.audit.calls.lock().push(Call::PrefillMany {
+            runs: runs.len(),
+            tokens: runs.iter().map(|run| run.tokens.len()).sum(),
+        });
+        for run in runs {
+            self.capture(run.session, run.tokens.len(), true);
+            self.audit
+                .prefill_prompts
+                .lock()
+                .push(run.tokens.iter().map(|t| t.get()).collect());
+        }
+        Ok(())
     }
 
     fn prefill_last_many(&mut self, runs: &[PromptRun<'_>]) -> CoreResult<Logits<'_>> {
@@ -1085,6 +1136,17 @@ impl Model for FakeCheckpointed {
         *self.written.entry(session).or_insert(0) += tokens.len();
         self.inner
             .prefill_last_logprobs(session, tokens, top_k, out)
+    }
+
+    fn supports_batched_gen_prefill(&self) -> bool {
+        self.inner.supports_batched_gen_prefill()
+    }
+
+    fn prefill_chunk_many(&mut self, runs: &[PromptRun<'_>]) -> CoreResult<()> {
+        for run in runs {
+            *self.written.entry(run.session).or_insert(0) += run.tokens.len();
+        }
+        self.inner.prefill_chunk_many(runs)
     }
 
     fn prefill_last_many(&mut self, runs: &[PromptRun<'_>]) -> CoreResult<Logits<'_>> {
@@ -1594,6 +1656,17 @@ impl Model for FakeMediaModel {
     fn prefill_last(&mut self, session: SessionId, tokens: &[TokenId]) -> CoreResult<Logits<'_>> {
         self.read(session, tokens.len());
         self.inner.prefill_last(session, tokens)
+    }
+
+    fn supports_batched_gen_prefill(&self) -> bool {
+        self.inner.supports_batched_gen_prefill()
+    }
+
+    fn prefill_chunk_many(&mut self, runs: &[PromptRun<'_>]) -> CoreResult<()> {
+        for run in runs {
+            self.read(run.session, run.tokens.len());
+        }
+        self.inner.prefill_chunk_many(runs)
     }
 
     fn prefill_last_many(&mut self, runs: &[PromptRun<'_>]) -> CoreResult<Logits<'_>> {

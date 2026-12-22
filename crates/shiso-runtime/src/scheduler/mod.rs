@@ -2104,7 +2104,16 @@ impl Coordinator {
         }
         let mut facts = self.planned_facts();
         for (fact, slot) in facts.iter_mut().zip(self.slots.slots()) {
-            if slot.prompt_logprobs_k().is_some()
+            // Exclude every non-generation slot (scoring and decision passes)
+            // as well as generation prompts that require specialized prefill
+            // entry points (prompt logprobs or media). Decision passes and
+            // media-carrying scores intentionally carry `fact.score == None`,
+            // and a refused score pass clears `fact.score`, so checking the
+            // slot directly ensures none of them can enter the batched
+            // generation path or reach `run_gen_prefill_last_batch`.
+            if slot.is_score()
+                || slot.score_decision().is_some()
+                || slot.prompt_logprobs_k().is_some()
                 || slot.media().is_some()
                 || slot.pending_media().is_some()
             {
@@ -2121,7 +2130,11 @@ impl Coordinator {
             let Some(slot) = self.slots.slots().get(step.slot) else {
                 continue;
             };
-            if slot.is_done() || slot.prompt_done() {
+            if slot.is_done()
+                || slot.prompt_done()
+                || slot.is_score()
+                || slot.score_decision().is_some()
+            {
                 continue;
             }
             let (start, end) = slot.prompt_window(step.tokens);
@@ -2140,7 +2153,7 @@ impl Coordinator {
                 window: start..end,
             });
         }
-        if runs.len() < 2 {
+        if runs.len() < 2 || runs.first().map(|run| run.step.slot) != plan.prefill.map(|p| p.slot) {
             return false;
         }
 
@@ -2259,6 +2272,10 @@ impl Coordinator {
                             if let Some(slot) = slots.get_mut(slot_idx)
                                 && !slot.is_done()
                             {
+                                debug_assert!(
+                                    !slot.is_score() && slot.score_decision().is_none(),
+                                    "non-generation slot reached batched generation prefill terminus"
+                                );
                                 start_decoding(
                                     row,
                                     scores,
