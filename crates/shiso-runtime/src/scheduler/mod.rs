@@ -290,6 +290,8 @@ struct Coordinator {
     report: report::StatsLog,
     /// What the batched prompt pass has shown so far; see [`score_pass`].
     score_pass: score_pass::ScorePass,
+    /// Whether the model permanently refused batched generation prefill.
+    gen_prefill_refused: bool,
 }
 
 /// Starts the engine thread over a loaded model.
@@ -458,6 +460,7 @@ fn start(
         held_flex: VecDeque::new(),
         report,
         score_pass: score_pass::ScorePass::default(),
+        gen_prefill_refused: false,
     };
     let join = std::thread::Builder::new()
         .name("shiso-engine".to_owned())
@@ -1504,7 +1507,9 @@ impl Coordinator {
         if !plan.prefill_batch.is_empty() {
             let quantum = batching::quantum(!plan.decode.is_empty(), &self.cfg);
             self.prefill_batch_step(&plan.prefill_batch, quantum);
-        } else if let Some(step) = plan.prefill {
+        } else if let Some(step) = plan.prefill
+            && !self.try_gen_prefill_batch(&plan)
+        {
             self.read_alone(step);
         }
         self.store_continued();
@@ -2086,6 +2091,216 @@ impl Coordinator {
             slot.time_prefill(covered, started.elapsed(), decode_steps);
         }
         self.stats.prefilled(covered as u64);
+    }
+
+    /// Attempts to batch simultaneous eligible generation prefills into one
+    /// cross-session pass (`prefill_chunk_many` or `prefill_last_many`).
+    ///
+    /// Returns `true` when the batch was handled (completed or failed), or
+    /// `false` when the caller should fall back to solo `read_alone`.
+    fn try_gen_prefill_batch(&mut self, plan: &batching::TickPlan) -> bool {
+        if self.gen_prefill_refused || !self.model.as_model_mut().supports_batched_gen_prefill() {
+            return false;
+        }
+        let mut facts = self.planned_facts();
+        for (fact, slot) in facts.iter_mut().zip(self.slots.slots()) {
+            if slot.prompt_logprobs_k().is_some()
+                || slot.media().is_some()
+                || slot.pending_media().is_some()
+            {
+                fact.indivisible_prompt = true;
+            }
+        }
+        let steps = batching::plan_gen_prefill_batch(&facts, plan, &self.cfg);
+        if steps.len() < 2 {
+            return false;
+        }
+
+        let mut runs: Vec<Quantum> = Vec::with_capacity(steps.len());
+        for step in steps {
+            let Some(slot) = self.slots.slots().get(step.slot) else {
+                continue;
+            };
+            if slot.is_done() || slot.prompt_done() {
+                continue;
+            }
+            let (start, end) = slot.prompt_window(step.tokens);
+            if start >= end {
+                continue;
+            }
+            let last = end == slot.prompt.len();
+            runs.push(Quantum {
+                step: PrefillStep {
+                    slot: step.slot,
+                    tokens: end - start,
+                    last,
+                },
+                session: slot.session,
+                prompt: Arc::clone(&slot.prompt),
+                window: start..end,
+            });
+        }
+        if runs.len() < 2 {
+            return false;
+        }
+
+        if runs.iter().all(|run| !run.step.last) {
+            self.run_gen_prefill_chunk_batch(&runs)
+        } else if runs.iter().all(|run| run.step.last) {
+            self.run_gen_prefill_last_batch(&runs)
+        } else {
+            false
+        }
+    }
+
+    /// Runs a non-final batched generation prefill chunk via `prefill_chunk_many`.
+    fn run_gen_prefill_chunk_batch(&mut self, runs: &[Quantum]) -> bool {
+        let started = Instant::now();
+        let decode_steps = self.decode_steps;
+        let res = {
+            let pieces: Vec<shiso_core::PromptRun<'_>> = runs
+                .iter()
+                .map(|run| shiso_core::PromptRun {
+                    session: run.session,
+                    tokens: &run.prompt[run.window.clone()],
+                })
+                .collect();
+            self.model.as_model_mut().prefill_chunk_many(&pieces)
+        };
+        match res {
+            Ok(()) => {
+                let elapsed = started.elapsed();
+                let mut total_covered = 0u64;
+                for run in runs {
+                    let covered = run.step.tokens;
+                    total_covered += covered as u64;
+                    if let Some(slot) = self.slots.get_mut(run.step.slot) {
+                        slot.advance_prefill(covered);
+                        slot.time_prefill(covered, elapsed, decode_steps);
+                    }
+                }
+                self.stats.prefilled(total_covered);
+                tracing::debug!(
+                    runs = runs.len(),
+                    rows = total_covered,
+                    ms = elapsed.as_secs_f64() * 1e3,
+                    "generation prompt chunks read in one batched pass"
+                );
+                true
+            }
+            Err(CoreError::Unsupported { what, .. }) => {
+                if what == shiso_core::NO_BATCHED_PROMPT_PASS {
+                    self.gen_prefill_refused = true;
+                }
+                tracing::debug!(
+                    what,
+                    "batched generation chunk prefill refused; reading solo"
+                );
+                false
+            }
+            Err(error) => {
+                for run in runs {
+                    self.fail_slot(run.step.slot, &error, "a batched prompt chunk failed");
+                }
+                true
+            }
+        }
+    }
+
+    /// Runs a final batched generation prefill tail via `prefill_last_many`.
+    fn run_gen_prefill_last_batch(&mut self, runs: &[Quantum]) -> bool {
+        let started = Instant::now();
+        let mut rows_out: Vec<(usize, usize, Result<Vec<u8>, CoreError>)> =
+            Vec::with_capacity(runs.len());
+        let call_res = {
+            let Self { model, backend, .. } = self;
+            let pieces: Vec<shiso_core::PromptRun<'_>> = runs
+                .iter()
+                .map(|run| shiso_core::PromptRun {
+                    session: run.session,
+                    tokens: &run.prompt[run.window.clone()],
+                })
+                .collect();
+            let vocab_bytes = usize::try_from(model.as_model_mut().info().logits_row_bytes())
+                .unwrap_or(usize::MAX);
+            model
+                .as_model_mut()
+                .prefill_last_many(&pieces)
+                .map(|logits| {
+                    for (at, run) in (0_u32..).zip(runs) {
+                        let mut buf = vec![0u8; vocab_bytes];
+                        let read = logits
+                            .row(at)
+                            .and_then(|view| backend.copy_d2h(view, buf.as_mut_slice()))
+                            .map(|()| buf);
+                        rows_out.push((run.step.slot, run.step.tokens, read));
+                    }
+                })
+        };
+        match call_res {
+            Ok(()) => {
+                let now = self.cfg.clock.now();
+                let mut total_covered = 0usize;
+                for (slot_idx, covered, read) in rows_out {
+                    match read {
+                        Ok(buf) => {
+                            total_covered += covered;
+                            self.finish_prompt(slot_idx, covered, started);
+                            let Self {
+                                slots,
+                                row,
+                                scores,
+                                vocabulary,
+                                stats,
+                                stop,
+                                ..
+                            } = self;
+                            row.copy_from_slice(&buf);
+                            if let Some(slot) = slots.get_mut(slot_idx)
+                                && !slot.is_done()
+                            {
+                                start_decoding(
+                                    row,
+                                    scores,
+                                    vocabulary.as_deref(),
+                                    *stop,
+                                    now,
+                                    stats,
+                                    slot,
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            self.fail_slot(
+                                slot_idx,
+                                &error,
+                                "a batched prompt row did not read back",
+                            );
+                        }
+                    }
+                }
+                tracing::debug!(
+                    runs = runs.len(),
+                    rows = total_covered,
+                    ms = started.elapsed().as_secs_f64() * 1e3,
+                    "generation prompt tails read in one batched pass"
+                );
+                true
+            }
+            Err(CoreError::Unsupported { what, .. }) => {
+                if what == shiso_core::NO_BATCHED_PROMPT_PASS {
+                    self.gen_prefill_refused = true;
+                }
+                tracing::debug!(what, "batched generation prefill refused; reading solo");
+                false
+            }
+            Err(error) => {
+                for run in runs {
+                    self.fail_slot(run.step.slot, &error, "a batched prompt pass failed");
+                }
+                true
+            }
+        }
     }
 
     /// One bounded quantum of one sequence's prompt.

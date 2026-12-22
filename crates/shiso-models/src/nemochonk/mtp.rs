@@ -675,6 +675,22 @@ impl NemoChonkMtpDrafter {
         }
         let dim = self.cfg.dim;
         let row_bytes = u64::from(dim) * 4;
+        if rows > MAX_MTP_PASS_ROWS {
+            let mut done = 0u32;
+            while done < rows {
+                let take = (rows - done).min(MAX_MTP_PASS_ROWS);
+                let off = u64::from(done) * row_bytes;
+                let len = u64::from(take) * row_bytes;
+                self.absorb_after_target_pass(
+                    session,
+                    embeds_f32.slice(off, len)?,
+                    target_hiddens_f32.slice(off, len)?,
+                    take,
+                )?;
+                done += take;
+            }
+            return Ok(());
+        }
         let (has_pending, cur_pos) = {
             let s = self
                 .sessions

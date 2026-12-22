@@ -4062,3 +4062,1464 @@ fn batched_model_decode_and_verify_blocks_match_single_session() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn prefill_fast_kernels_match_scalar_reference() {
+    use shiso_models::nemochonk::ops::{
+        self, BatchRowMeta, BatchSessMeta, FastCaps, GdpConvQkvPrefillViews, GdpConvQkvSnapArgs,
+        GdpConvQkvSnapViews, GdpPrefillPrepArgs, GdpPrefillPrepViews, GdpPrefillScanArgs,
+        GdpPrefillScanBatchArgs, GdpPrefillScanBatchViews, GdpPrefillScanViews, GdpRecSnapArgs,
+        GdpRecurrenceViews, IdxKCacheArgs, IdxQQuantArgs, IdxScoresArgs, LinearArgs,
+        MOE_PREFILL_GROUP_ROWS, MoePlanPrefillArgs, MoeW1Args, MoeW1TcArgs, MoeW1TcViews,
+        MoeW2Args, MoeW2TcArgs, MoeW2TcViews, MqaAttnArgs, MqaAttnBatchArgs, MqaKvWriteArgs,
+    };
+
+    let Some(gpu) = open_gpu() else { return };
+    let backend = Arc::clone(gpu.device());
+    let caps = FastCaps::probe(backend.as_ref());
+    assert!(
+        caps.prefill_fast,
+        "CUDA backend must expose prefill_fast kernels"
+    );
+    let pack = backend
+        .as_pointers()
+        .expect("CUDA backend must expose PointerPack");
+
+    // 1. Exact 2-pass BF16 (hi + lo residual) GEMM vs scalar FP32 `linear_bf16_direct`.
+    {
+        let rows = 64u32;
+        let in_dim = 512u32;
+        let out_dim = 128u32;
+        let x_d = upload_f32(
+            &backend,
+            &deterministic_vec((rows * in_dim) as usize, 1001, 0.4),
+        );
+        let w_d = upload_u16(
+            &backend,
+            &deterministic_vec((out_dim * in_dim) as usize, 1002, 0.2)
+                .into_iter()
+                .map(bf16_from_f32)
+                .collect::<Vec<_>>(),
+        );
+        let x_bf16 = shiso_core::alloc(&backend, u64::from(rows * in_dim) * 2).expect("xb");
+        let out_ref = shiso_core::alloc(&backend, u64::from(rows * out_dim) * 4).expect("or");
+        let out_got = shiso_core::alloc(&backend, u64::from(rows * out_dim) * 4).expect("og");
+        let args = LinearArgs {
+            rows,
+            in_dim,
+            out_dim,
+        };
+        ops::linear_bf16_direct(
+            backend.as_ref(),
+            args,
+            x_d.view(),
+            w_d.view(),
+            out_ref.view(),
+        )
+        .expect("direct");
+        ops::f32_to_bf16(backend.as_ref(), rows * in_dim, x_d.view(), x_bf16.view()).expect("hi");
+        assert!(
+            ops::linear_bf16_precast(
+                backend.as_ref(),
+                args,
+                x_bf16.view(),
+                w_d.view(),
+                out_got.view(),
+                0.0
+            )
+            .expect("gemm hi")
+        );
+        ops::f32_to_bf16_lo(backend.as_ref(), rows * in_dim, x_d.view(), x_bf16.view())
+            .expect("lo");
+        assert!(
+            ops::linear_bf16_precast(
+                backend.as_ref(),
+                args,
+                x_bf16.view(),
+                w_d.view(),
+                out_got.view(),
+                1.0
+            )
+            .expect("gemm lo")
+        );
+        let got = read_f32(&backend, &out_got, (rows * out_dim) as usize);
+        let want = read_f32(&backend, &out_ref, (rows * out_dim) as usize);
+        let diff = max_abs_diff(&got, &want);
+        assert!(
+            diff < 5e-4,
+            "2-pass hi+lo BF16 GEMM diverged from FP32 linear_bf16_direct (diff={diff})"
+        );
+    }
+
+    // 2. BF16 Tensor-Core grouped compacted MXFP4 W1 + W2 vs dense scalar W1 + W2.
+    {
+        let ne = 8usize;
+        let ld = 768usize;
+        let eh = 256usize;
+        let n_blks = eh / 32;
+        let w1_row_bytes = ld / 2;
+        let s1_row_bytes = ld / 32;
+        let half_eh = eh / 2;
+        let clamp_scale = 16.0_f32;
+
+        let mut w1_dense = Vec::new();
+        let mut s1_dense = Vec::new();
+        let mut w2_dense = Vec::new();
+        let mut s2_dense = Vec::new();
+        let mut w1_comp = Vec::new();
+        let mut s1_comp = Vec::new();
+        let mut w2_col = Vec::new();
+        let mut s2_blk = Vec::new();
+        let mut live_blk_idx = Vec::new();
+        let mut meta = Vec::new();
+        let mut max_live = 0u32;
+        let mut rng = 0x77b1_34c9_9012_44de_u64;
+        let mut next_u8 = || -> u8 {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (rng >> 56) as u8
+        };
+        let mut offset = 0u32;
+        for e in 0..ne {
+            let mut w1_e = vec![0u8; eh * w1_row_bytes];
+            let mut s1_e = vec![125u8; eh * s1_row_bytes];
+            let mut w2_e = vec![0u8; ld * half_eh];
+            let mut s2_e = vec![125u8; ld * n_blks];
+            for b in &mut w1_e {
+                *b = next_u8();
+            }
+            for b in &mut s1_e {
+                *b = 123 + (next_u8() % 5);
+            }
+            for b in &mut w2_e {
+                *b = next_u8();
+            }
+            for b in &mut s2_e {
+                *b = 123 + (next_u8() % 5);
+            }
+            let dead_start = (e * 17) % (eh - 32);
+            for c in dead_start..dead_start + 29 {
+                let cb = c >> 1;
+                let mask = if (c & 1) == 0 { 0xF0u8 } else { 0x0Fu8 };
+                for r in 0..ld {
+                    w2_e[r * half_eh + cb] &= mask;
+                }
+            }
+            let mut live = Vec::new();
+            for c in 0..eh {
+                let cb = c >> 1;
+                let sh = (c & 1) * 4;
+                let is_dead = (0..ld).all(|r| (w2_e[r * half_eh + cb] >> sh).trailing_zeros() >= 3);
+                if !is_dead {
+                    live.push(c);
+                }
+            }
+            max_live = max_live.max(live.len() as u32);
+            meta.push(ops::ExpertMeta {
+                offset,
+                n_live: live.len() as u32,
+            });
+            offset += live.len() as u32;
+            w1_dense.extend_from_slice(&w1_e);
+            s1_dense.extend_from_slice(&s1_e);
+            w2_dense.extend_from_slice(&w2_e);
+            s2_dense.extend_from_slice(&s2_e);
+            for &c in &live {
+                w1_comp.extend_from_slice(&w1_e[c * w1_row_bytes..(c + 1) * w1_row_bytes]);
+                s1_comp.extend_from_slice(&s1_e[c * s1_row_bytes..(c + 1) * s1_row_bytes]);
+                live_blk_idx.push((c >> 5) as u8);
+                let cb = c >> 1;
+                let sh = (c & 1) * 4;
+                for k in 0..w1_row_bytes {
+                    let n0 = (w2_e[(2 * k) * half_eh + cb] >> sh) & 0x0F;
+                    let n1 = (w2_e[(2 * k + 1) * half_eh + cb] >> sh) & 0x0F;
+                    w2_col.push(n0 | (n1 << 4));
+                }
+            }
+            for b in 0..n_blks {
+                for r in 0..ld {
+                    s2_blk.push(s2_e[r * n_blks + b]);
+                }
+            }
+        }
+
+        let rows = 96u32;
+        let top_k = 4u32;
+        let total_pairs = rows * top_k;
+        let max_items = total_pairs
+            .min(ne as u32 + total_pairs / MOE_PREFILL_GROUP_ROWS)
+            .max(1);
+        let ids: Vec<u32> = (0..total_pairs)
+            .map(|p| ((p * 5 + p / 7) as usize % ne) as u32)
+            .collect();
+        let x_host = deterministic_vec(rows as usize * ld, 1010, 0.15);
+        let x_d = upload_f32(&backend, &x_host);
+        let x_bf16 = shiso_core::alloc(&backend, u64::from(rows) * ld as u64 * 2).expect("xb");
+        ops::f32_to_bf16(
+            backend.as_ref(),
+            rows * ld as u32,
+            x_d.view(),
+            x_bf16.view(),
+        )
+        .expect("cast x");
+        let ids_d = upload_u32(&backend, &ids);
+        let wts_d = upload_f32(
+            &backend,
+            &deterministic_vec(total_pairs as usize, 1011, 0.5)
+                .into_iter()
+                .map(|v| v.abs() + 0.1)
+                .collect::<Vec<_>>(),
+        );
+        let w1_dense_d = upload_u8(&backend, &w1_dense);
+        let s1_dense_d = upload_u8(&backend, &s1_dense);
+        let w2_dense_d = upload_u8(&backend, &w2_dense);
+        let s2_dense_d = upload_u8(&backend, &s2_dense);
+        let w1_comp_d = upload_u8(&backend, &w1_comp);
+        let s1_comp_d = upload_u8(&backend, &s1_comp);
+        let w2_col_d = upload_u8(&backend, &w2_col);
+        let s2_blk_d = upload_u8(&backend, &s2_blk);
+        let blk_idx_d = upload_u8(&backend, &live_blk_idx);
+        let meta_bytes: Vec<u8> = meta
+            .iter()
+            .flat_map(|m| [m.offset.to_le_bytes(), m.n_live.to_le_bytes()].concat())
+            .collect();
+        let meta_d = upload_u8(&backend, &meta_bytes);
+
+        let act_ref =
+            shiso_core::alloc(&backend, u64::from(total_pairs) * eh as u64 * 4).expect("ar");
+        let slots_ref =
+            shiso_core::alloc(&backend, u64::from(total_pairs) * ld as u64 * 4).expect("sr");
+        let out_ref = shiso_core::alloc(&backend, u64::from(rows) * ld as u64 * 4).expect("or");
+        let act_tc =
+            shiso_core::alloc(&backend, u64::from(total_pairs) * eh as u64 * 2).expect("atc");
+        let slots_tc =
+            shiso_core::alloc(&backend, u64::from(total_pairs) * ld as u64 * 4).expect("stc");
+        let out_tc = shiso_core::alloc(&backend, u64::from(rows) * ld as u64 * 4).expect("otc");
+        let sorted = shiso_core::alloc(&backend, u64::from(total_pairs) * 4).expect("srt");
+        let items = shiso_core::alloc(&backend, u64::from(max_items) * 16).expect("it");
+        let num_items = shiso_core::alloc(&backend, 4).expect("ni");
+
+        ops::moe_mxfp4_w1(
+            backend.as_ref(),
+            MoeW1Args {
+                rows,
+                top_k,
+                in_dim: ld as u32,
+                out_dim: eh as u32,
+                clamp_scale,
+            },
+            x_d.view(),
+            w1_dense_d.view(),
+            s1_dense_d.view(),
+            ids_d.view(),
+            act_ref.view(),
+        )
+        .expect("ref w1");
+        ops::moe_mxfp4_w2(
+            backend.as_ref(),
+            MoeW2Args {
+                rows,
+                top_k,
+                in_dim: eh as u32,
+                out_dim: ld as u32,
+            },
+            act_ref.view(),
+            w2_dense_d.view(),
+            s2_dense_d.view(),
+            ids_d.view(),
+            slots_ref.view(),
+        )
+        .expect("ref w2");
+        ops::moe_reduce_topk(
+            backend.as_ref(),
+            MoeW2Args {
+                rows,
+                top_k,
+                in_dim: eh as u32,
+                out_dim: ld as u32,
+            },
+            slots_ref.view(),
+            wts_d.view(),
+            out_ref.view(),
+        )
+        .expect("ref red");
+
+        ops::moe_plan_groups_prefill(
+            backend.as_ref(),
+            MoePlanPrefillArgs {
+                rows,
+                top_k,
+                n_experts: ne as u32,
+                max_items,
+                group_rows: MOE_PREFILL_GROUP_ROWS,
+            },
+            ids_d.view(),
+            sorted.view(),
+            items.view(),
+            num_items.view(),
+        )
+        .expect("plan prefill");
+        ops::moe_mxfp4_w1_tc_grouped(
+            backend.as_ref(),
+            MoeW1TcArgs {
+                rows,
+                top_k,
+                in_dim: ld as u32,
+                max_out_dim: eh as u32,
+                clamp_scale,
+            },
+            max_live,
+            max_items,
+            &MoeW1TcViews {
+                x_bf16: x_bf16.view(),
+                w1_compact: w1_comp_d.view(),
+                s1_compact: s1_comp_d.view(),
+                meta: meta_d.view(),
+                sorted_pairs: sorted.view(),
+                items: items.view(),
+                num_items: num_items.view(),
+                act_bf16: act_tc.view(),
+            },
+        )
+        .expect("w1 tc");
+        ops::moe_mxfp4_w2_tc_grouped(
+            backend.as_ref(),
+            MoeW2TcArgs {
+                rows,
+                top_k,
+                max_in_dim: eh as u32,
+                out_dim: ld as u32,
+                orig_k_blocks: n_blks as u32,
+            },
+            max_items,
+            &MoeW2TcViews {
+                act_bf16: act_tc.view(),
+                w2_col: w2_col_d.view(),
+                s2_blk: s2_blk_d.view(),
+                live_blk_idx: blk_idx_d.view(),
+                meta: meta_d.view(),
+                sorted_pairs: sorted.view(),
+                items: items.view(),
+                num_items: num_items.view(),
+                slots_out: slots_tc.view(),
+            },
+        )
+        .expect("w2 tc");
+        ops::moe_reduce_topk(
+            backend.as_ref(),
+            MoeW2Args {
+                rows,
+                top_k,
+                in_dim: eh as u32,
+                out_dim: ld as u32,
+            },
+            slots_tc.view(),
+            wts_d.view(),
+            out_tc.view(),
+        )
+        .expect("tc red");
+
+        let got = read_f32(&backend, &out_tc, rows as usize * ld);
+        let want = read_f32(&backend, &out_ref, rows as usize * ld);
+        let (mut dot, mut ng, mut nw) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (&g, &w) in got.iter().zip(&want) {
+            assert!(g.is_finite());
+            dot += f64::from(g) * f64::from(w);
+            ng += f64::from(g) * f64::from(g);
+            nw += f64::from(w) * f64::from(w);
+        }
+        let cos = dot / (ng.sqrt() * nw.sqrt());
+        assert!(
+            cos > 0.9999,
+            "TC MXFP4 W1+W2 cosine {cos:.6} below 0.9999 (max_abs={})",
+            max_abs_diff(&got, &want)
+        );
+    }
+
+    // 3. Shared-KV Tensor-Core FP8 MQA prefill (single & batched, dense & sparse).
+    {
+        let n_heads = 16u32;
+        let head_dim = 256u32;
+        let kv_cap = 128u32;
+        let topk = 40u32;
+        let scale = (head_dim as f32).powf(-0.5);
+        let q_rows = 48u32;
+        let pos0 = 24u32;
+        let total_kv = pos0 + q_rows;
+
+        let k_all = upload_f32(
+            &backend,
+            &deterministic_vec((total_kv * head_dim) as usize, 1020, 0.3),
+        );
+        let v_all = upload_f32(
+            &backend,
+            &deterministic_vec((total_kv * head_dim) as usize, 1021, 0.3),
+        );
+        let kv_cache =
+            shiso_core::alloc(&backend, u64::from(kv_cap) * ops::FP8_MQA_KV_ROW_BYTES).expect("kv");
+        ops::mqa_fp8_kv_write(
+            backend.as_ref(),
+            MqaKvWriteArgs {
+                rows: total_kv,
+                head_dim,
+                pos0: 0,
+                kv_cap,
+                amax_floor: 0.0,
+            },
+            k_all.view(),
+            v_all.view(),
+            kv_cache.view(),
+        )
+        .expect("kv write");
+
+        let q_d = upload_f32(
+            &backend,
+            &deterministic_vec((q_rows * n_heads * head_dim) as usize, 1022, 0.3),
+        );
+        let mut topk_host = vec![-1i32; (q_rows * topk) as usize];
+        for r in 0..q_rows {
+            let sl = pos0 + r + 1;
+            if sl > topk {
+                for j in 0..topk {
+                    topk_host[(r * topk + j) as usize] = ((j * 3 + r) % sl) as i32;
+                }
+            }
+        }
+        let topk_d = upload_u32(
+            &backend,
+            &topk_host.iter().map(|&v| v as u32).collect::<Vec<_>>(),
+        );
+        let out_ref =
+            shiso_core::alloc(&backend, u64::from(q_rows * n_heads * head_dim) * 4).expect("or");
+        let out_tc =
+            shiso_core::alloc(&backend, u64::from(q_rows * n_heads * head_dim) * 4).expect("ot");
+        let out_bat =
+            shiso_core::alloc(&backend, u64::from(q_rows * n_heads * head_dim) * 4).expect("ob");
+
+        let args = MqaAttnArgs {
+            rows: q_rows,
+            n_heads,
+            head_dim,
+            pos0,
+            topk,
+            scale,
+        };
+        ops::mqa_fp8_attn(
+            backend.as_ref(),
+            args,
+            q_d.view(),
+            kv_cache.view(),
+            topk_d.view(),
+            out_ref.view(),
+        )
+        .expect("mqa ref");
+        ops::mqa_fp8_attn_tc_prefill(
+            backend.as_ref(),
+            args,
+            q_d.view(),
+            kv_cache.view(),
+            topk_d.view(),
+            out_tc.view(),
+        )
+        .expect("mqa tc");
+
+        let row_meta_host: Vec<BatchRowMeta> = (0..q_rows)
+            .map(|r| BatchRowMeta {
+                sess_idx: 0,
+                pos: pos0 + r,
+                kv_cap,
+                row_in_sess: r,
+            })
+            .collect();
+        let row_meta_bytes: Vec<u8> = row_meta_host
+            .iter()
+            .flat_map(|m| {
+                [
+                    m.sess_idx.to_le_bytes(),
+                    m.pos.to_le_bytes(),
+                    m.kv_cap.to_le_bytes(),
+                    m.row_in_sess.to_le_bytes(),
+                ]
+                .concat()
+            })
+            .collect();
+        let row_meta_d = upload_u8(&backend, &row_meta_bytes);
+        let kv_ptrs_d = shiso_core::alloc(&backend, 8).expect("kvp");
+        pack.pack_pointers(kv_ptrs_d.view(), &[kv_cache.view()])
+            .expect("pack kv");
+        ops::mqa_fp8_attn_tc_batch(
+            backend.as_ref(),
+            MqaAttnBatchArgs {
+                rows: q_rows,
+                n_heads,
+                head_dim,
+                topk,
+                scale,
+            },
+            row_meta_d.view(),
+            q_d.view(),
+            kv_ptrs_d.view(),
+            topk_d.view(),
+            out_bat.view(),
+        )
+        .expect("mqa tc batch");
+
+        let want = read_f32(&backend, &out_ref, (q_rows * n_heads * head_dim) as usize);
+        let got_tc = read_f32(&backend, &out_tc, (q_rows * n_heads * head_dim) as usize);
+        let got_bat = read_f32(&backend, &out_bat, (q_rows * n_heads * head_dim) as usize);
+        let d_tc = max_abs_diff(&got_tc, &want);
+        let d_bat = max_abs_diff(&got_bat, &got_tc);
+        assert!(d_tc < 2e-3, "mqa_fp8_attn_tc_prefill diff {d_tc} too large");
+        assert!(
+            d_bat == 0.0,
+            "mqa_fp8_attn_tc_batch must match single tc bit-exact ({d_bat})"
+        );
+    }
+
+    // 4. Parallel GDP conv1d + Gram-staged exact FP32 GDP scan (single & batched) vs snap reference.
+    {
+        let rows = 80u32;
+        let n_heads = 4u32;
+        let qk_dim = 128u32;
+        let v_dim = 64u32;
+        let num_hh = 3u32;
+        let conv_k = 4u32;
+        let lags = conv_k - 1;
+        let q_ch = n_heads * qk_dim;
+        let k_ch = q_ch * num_hh;
+        let v_ch = n_heads * v_dim * num_hh;
+        let v_out = n_heads * v_dim;
+        let st_elems = (n_heads * v_dim * qk_dim) as usize;
+
+        let qw_d = upload_u16(
+            &backend,
+            &deterministic_vec((q_ch * conv_k) as usize, 1030, 0.3)
+                .into_iter()
+                .map(bf16_from_f32)
+                .collect::<Vec<_>>(),
+        );
+        let kw_d = upload_u16(
+            &backend,
+            &deterministic_vec((k_ch * conv_k) as usize, 1031, 0.3)
+                .into_iter()
+                .map(bf16_from_f32)
+                .collect::<Vec<_>>(),
+        );
+        let vw_d = upload_u16(
+            &backend,
+            &deterministic_vec((v_ch * conv_k) as usize, 1032, 0.3)
+                .into_iter()
+                .map(bf16_from_f32)
+                .collect::<Vec<_>>(),
+        );
+        let a_log_d = upload_u16(
+            &backend,
+            &deterministic_vec(n_heads as usize, 1033, 0.4)
+                .into_iter()
+                .map(bf16_from_f32)
+                .collect::<Vec<_>>(),
+        );
+        let dt_bias_d = upload_u16(
+            &backend,
+            &deterministic_vec(n_heads as usize, 1034, 0.4)
+                .into_iter()
+                .map(bf16_from_f32)
+                .collect::<Vec<_>>(),
+        );
+
+        let q_src = upload_f32(
+            &backend,
+            &deterministic_vec((rows * q_ch) as usize, 1035, 0.3),
+        );
+        let k_src = upload_f32(
+            &backend,
+            &deterministic_vec((rows * k_ch) as usize, 1036, 0.3),
+        );
+        let v_src = upload_f32(
+            &backend,
+            &deterministic_vec((rows * v_ch) as usize, 1037, 0.3),
+        );
+        let dec = upload_f32(
+            &backend,
+            &deterministic_vec((rows * n_heads) as usize, 1038, 0.5),
+        );
+        let beta = upload_f32(
+            &backend,
+            &deterministic_vec((rows * n_heads * num_hh) as usize, 1039, 0.5),
+        );
+
+        let q0 = deterministic_vec((lags * q_ch) as usize, 1040, 0.2);
+        let k0 = deterministic_vec((lags * k_ch) as usize, 1041, 0.2);
+        let v0 = deterministic_vec((lags * v_ch) as usize, 1042, 0.2);
+        let r0 = deterministic_vec(st_elems, 1043, 0.1);
+
+        let q_st_ref = upload_f32(&backend, &q0);
+        let k_st_ref = upload_f32(&backend, &k0);
+        let v_st_ref = upload_f32(&backend, &v0);
+        let r_st_ref = upload_f32(&backend, &r0);
+        let q_st_pf = upload_f32(&backend, &q0);
+        let k_st_pf = upload_f32(&backend, &k0);
+        let v_st_pf = upload_f32(&backend, &v0);
+        let r_st_pf = upload_f32(&backend, &r0);
+        let r_st_bat = upload_f32(&backend, &r0);
+
+        let q_ref = shiso_core::alloc(&backend, u64::from(rows * q_ch) * 4).expect("qr");
+        let k_ref = shiso_core::alloc(&backend, u64::from(rows * k_ch) * 4).expect("kr");
+        let v_ref = shiso_core::alloc(&backend, u64::from(rows * v_ch) * 4).expect("vr");
+        let o_ref = shiso_core::alloc(&backend, u64::from(rows * v_out) * 4).expect("or");
+
+        let q_pf = shiso_core::alloc(&backend, u64::from(rows * q_ch) * 4).expect("qp");
+        let k_pf = shiso_core::alloc(&backend, u64::from(rows * k_ch) * 4).expect("kp");
+        let v_pf = shiso_core::alloc(&backend, u64::from(rows * v_ch) * 4).expect("vp");
+        let gram = shiso_core::alloc(&backend, u64::from(rows * n_heads * 16) * 4).expect("gr");
+        let o_pf = shiso_core::alloc(&backend, u64::from(rows * v_out) * 4).expect("op");
+        let o_bat = shiso_core::alloc(&backend, u64::from(rows * v_out) * 4).expect("ob");
+
+        let conv_args = GdpConvQkvSnapArgs {
+            rows,
+            q_channels: q_ch,
+            k_channels: k_ch,
+            v_channels: v_ch,
+            kernel_size: conv_k,
+            save_snaps: 0,
+        };
+        ops::gdp_conv1d_silu_qkv_snap(
+            backend.as_ref(),
+            conv_args,
+            &GdpConvQkvSnapViews {
+                q_src: q_src.view(),
+                k_src: k_src.view(),
+                v_src: v_src.view(),
+                q_w: qw_d.view(),
+                k_w: kw_d.view(),
+                v_w: vw_d.view(),
+                q_state: q_st_ref.view(),
+                k_state: k_st_ref.view(),
+                v_state: v_st_ref.view(),
+                q_dst: q_ref.view(),
+                k_dst: k_ref.view(),
+                v_dst: v_ref.view(),
+                q_snaps: q_st_ref.view(),
+                k_snaps: k_st_ref.view(),
+                v_snaps: v_st_ref.view(),
+            },
+        )
+        .expect("conv snap");
+        ops::gdp_recurrence_snap(
+            backend.as_ref(),
+            GdpRecSnapArgs {
+                rows,
+                n_heads,
+                qk_dim,
+                v_dim,
+                num_householder: num_hh,
+                save_snaps: 0,
+                eps: 1e-6,
+                q_scale: (qk_dim as f32).powf(-0.5),
+            },
+            &GdpRecurrenceViews {
+                q: q_ref.view(),
+                k: k_ref.view(),
+                v: v_ref.view(),
+                decay_in: dec.view(),
+                beta_in: beta.view(),
+                a_log: a_log_d.view(),
+                dt_bias: dt_bias_d.view(),
+                state: r_st_ref.view(),
+                out: o_ref.view(),
+            },
+            r_st_ref.view(),
+        )
+        .expect("rec snap");
+
+        ops::gdp_conv1d_silu_qkv_prefill(
+            backend.as_ref(),
+            conv_args,
+            &GdpConvQkvPrefillViews {
+                q_src: q_src.view(),
+                k_src: k_src.view(),
+                v_src: v_src.view(),
+                q_w: qw_d.view(),
+                k_w: kw_d.view(),
+                v_w: vw_d.view(),
+                q_state: q_st_pf.view(),
+                k_state: k_st_pf.view(),
+                v_state: v_st_pf.view(),
+                q_dst: q_pf.view(),
+                k_dst: k_pf.view(),
+                v_dst: v_pf.view(),
+            },
+        )
+        .expect("conv prefill");
+
+        assert!(
+            max_abs_diff(
+                &read_f32(&backend, &q_pf, (rows * q_ch) as usize),
+                &read_f32(&backend, &q_ref, (rows * q_ch) as usize),
+            ) < 1e-6,
+            "gdp_conv1d_silu_qkv_prefill Q output mismatch"
+        );
+        assert!(
+            max_abs_diff(
+                &read_f32(&backend, &q_st_pf, (lags * q_ch) as usize),
+                &read_f32(&backend, &q_st_ref, (lags * q_ch) as usize),
+            ) == 0.0,
+            "gdp_conv1d_qkv_state_update Q state mismatch"
+        );
+
+        ops::gdp_prefill_prep(
+            backend.as_ref(),
+            GdpPrefillPrepArgs {
+                rows,
+                n_heads,
+                eps: 1e-6,
+                q_scale: (qk_dim as f32).powf(-0.5),
+            },
+            &GdpPrefillPrepViews {
+                q: q_pf.view(),
+                k: k_pf.view(),
+                decay_in: dec.view(),
+                beta_in: beta.view(),
+                a_log: a_log_d.view(),
+                dt_bias: dt_bias_d.view(),
+                gram_out: gram.view(),
+            },
+        )
+        .expect("gdp prep");
+        ops::gdp_prefill_scan(
+            backend.as_ref(),
+            GdpPrefillScanArgs {
+                rows,
+                n_heads,
+                v_dim,
+            },
+            &GdpPrefillScanViews {
+                q: q_pf.view(),
+                k: k_pf.view(),
+                v: v_pf.view(),
+                gram: gram.view(),
+                state: r_st_pf.view(),
+                out: o_pf.view(),
+            },
+        )
+        .expect("gdp scan");
+
+        let sm = [BatchSessMeta {
+            row_start: 0,
+            row_len: rows,
+            pos0: 0,
+            kv_cap: rows,
+        }];
+        let sm_bytes: Vec<u8> = sm
+            .iter()
+            .flat_map(|m| {
+                [
+                    m.row_start.to_le_bytes(),
+                    m.row_len.to_le_bytes(),
+                    m.pos0.to_le_bytes(),
+                    m.kv_cap.to_le_bytes(),
+                ]
+                .concat()
+            })
+            .collect();
+        let sm_d = upload_u8(&backend, &sm_bytes);
+        let st_ptrs = shiso_core::alloc(&backend, 8).expect("stp");
+        pack.pack_pointers(st_ptrs.view(), &[r_st_bat.view()])
+            .expect("pack st");
+        ops::gdp_prefill_scan_batch(
+            backend.as_ref(),
+            GdpPrefillScanBatchArgs {
+                n_sessions: 1,
+                n_heads,
+                v_dim,
+            },
+            &GdpPrefillScanBatchViews {
+                sess_meta: sm_d.view(),
+                q: q_pf.view(),
+                k: k_pf.view(),
+                v: v_pf.view(),
+                gram: gram.view(),
+                state_ptrs: st_ptrs.view(),
+                out: o_bat.view(),
+            },
+        )
+        .expect("gdp scan batch");
+
+        let d_out = max_abs_diff(
+            &read_f32(&backend, &o_pf, (rows * v_out) as usize),
+            &read_f32(&backend, &o_ref, (rows * v_out) as usize),
+        );
+        let d_st = max_abs_diff(
+            &read_f32(&backend, &r_st_pf, st_elems),
+            &read_f32(&backend, &r_st_ref, st_elems),
+        );
+        let d_bat = max_abs_diff(
+            &read_f32(&backend, &o_bat, (rows * v_out) as usize),
+            &read_f32(&backend, &o_pf, (rows * v_out) as usize),
+        );
+        assert!(d_out < 5e-5, "gdp_prefill_scan output diff {d_out}");
+        assert!(d_st < 5e-5, "gdp_prefill_scan state diff {d_st}");
+        assert!(d_bat == 0.0, "gdp_prefill_scan_batch diff {d_bat}");
+    }
+
+    // 5. Tensor-Core tiled exact E4M3 DSA indexer scoring vs scalar `idx_scores`.
+    {
+        let rows = 32u32;
+        let pos0 = 48u32;
+        let total_k = pos0 + rows;
+        let n_heads = 8u32;
+        let head_dim = 128u32;
+        let k_raw = upload_f32(
+            &backend,
+            &deterministic_vec((total_k * head_dim) as usize, 1050, 0.3),
+        );
+        let nw = upload_u16(&backend, &vec![bf16_from_f32(1.0); head_dim as usize]);
+        let nb = upload_u16(&backend, &vec![bf16_from_f32(0.0); head_dim as usize]);
+        let k_cache = shiso_core::alloc(&backend, u64::from(total_k) * 132).expect("kc");
+        ops::idx_k_cache_write(
+            backend.as_ref(),
+            IdxKCacheArgs {
+                rows: total_k,
+                head_dim,
+                pos0: 0,
+                kv_cap: total_k,
+                eps: 1e-6,
+                amax_floor: 1e-10,
+            },
+            k_raw.view(),
+            nw.view(),
+            nb.view(),
+            k_cache.view(),
+        )
+        .expect("idx k write");
+
+        let q_raw = upload_f32(
+            &backend,
+            &deterministic_vec((rows * n_heads * head_dim) as usize, 1051, 0.3),
+        );
+        let w_raw = upload_f32(
+            &backend,
+            &deterministic_vec((rows * n_heads) as usize, 1052, 0.5),
+        );
+        let q_fp8 = shiso_core::alloc(&backend, u64::from(rows * n_heads * head_dim)).expect("qf");
+        let w_sc = shiso_core::alloc(&backend, u64::from(rows * n_heads) * 4).expect("ws");
+        ops::idx_q_quant(
+            backend.as_ref(),
+            IdxQQuantArgs {
+                rows,
+                n_heads,
+                head_dim,
+                weights_scale: (head_dim as f32).powf(-0.5) * (n_heads as f32).powf(-0.5),
+                amax_floor: 1e-10,
+            },
+            q_raw.view(),
+            w_raw.view(),
+            q_fp8.view(),
+            w_sc.view(),
+        )
+        .expect("idx q quant");
+
+        let sc_ref = shiso_core::alloc(&backend, u64::from(rows * total_k) * 4).expect("scr");
+        let sc_tc = shiso_core::alloc(&backend, u64::from(rows * total_k) * 4).expect("sct");
+        backend.fill_zero(sc_ref.view()).expect("z1");
+        backend.fill_zero(sc_tc.view()).expect("z2");
+        let args = IdxScoresArgs {
+            rows,
+            n_heads,
+            head_dim,
+            pos0,
+            score_stride: total_k,
+        };
+        ops::idx_scores(
+            backend.as_ref(),
+            args,
+            q_fp8.view(),
+            w_sc.view(),
+            k_cache.view(),
+            sc_ref.view(),
+        )
+        .expect("idx ref");
+        ops::idx_scores_tc(
+            backend.as_ref(),
+            args,
+            q_fp8.view(),
+            w_sc.view(),
+            k_cache.view(),
+            sc_tc.view(),
+        )
+        .expect("idx tc");
+
+        let want = read_f32(&backend, &sc_ref, (rows * total_k) as usize);
+        let got = read_f32(&backend, &sc_tc, (rows * total_k) as usize);
+        let diff = max_abs_diff(&got, &want);
+        assert!(
+            diff < 1e-4,
+            "idx_scores_tc diverged from scalar idx_scores (diff={diff})"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn batched_prefill_model_matches_solo_prefill() {
+    use shiso_core::model::PromptRun;
+    use shiso_core::{DecodeStep, Model, Speculating, TokenId};
+    use shiso_models::nemochonk::NemoChonkModel;
+
+    let Some(gpu) = open_gpu() else { return };
+    let backend = Arc::clone(gpu.device());
+
+    let dir = std::env::temp_dir().join(format!(
+        "shiso_nemochonk_batched_prefill_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+
+    // Realistic head dimensions so every Section 10 prefill kernel executes
+    // (MQA 16x256, GDP qk=128/v=64/hh=3, MoE ld=768, topk=32).
+    let dim = 256usize;
+    let hidden_dim = 512usize;
+    let vocab = 128usize;
+    let n_streams = 3usize;
+    let gdp_heads = 2usize;
+    let gdp_qk = 128usize;
+    let gdp_v = 64usize;
+    let gdp_hh = 3usize;
+    let conv_k = 4usize;
+    let n_heads = 16usize;
+    let n_kv_heads = 1usize;
+    let head_dim = 256usize;
+    let idx_h = 4usize;
+    let idx_d = 128usize;
+    let idx_topk = 32usize;
+    let ne = 8usize;
+    let top_k = 2usize;
+    let ld = 128usize;
+    let eh = 128usize;
+
+    let params_json = format!(
+        r#"{{
+            "dim": {dim},
+            "n_layers": 5,
+            "head_dim": {head_dim},
+            "hidden_dim": {hidden_dim},
+            "n_heads": {n_heads},
+            "n_kv_heads": {n_kv_heads},
+            "norm_eps": 1e-5,
+            "vocab_size": {vocab},
+            "tied_embeddings": false,
+            "max_position_embeddings": 256,
+            "nope": "nope",
+            "ffn_type": "squared_relu",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "unemb_logits_in_fp32": true,
+            "hybrid_layer_pattern": "M-M*E",
+            "gdp": {{
+                "n_qk_heads": {gdp_heads},
+                "n_v_heads": {gdp_heads},
+                "qk_head_dim": {gdp_qk},
+                "v_head_dim": {gdp_v},
+                "conv_kernel_size": {conv_k},
+                "output_gate": "mamba2",
+                "decay": {{ "activation": "softplus", "lower_bound": null }},
+                "num_householder": {gdp_hh}
+            }},
+            "dsa": {{
+                "topk": {idx_topk},
+                "n_heads": {idx_h},
+                "head_dim": {idx_d},
+                "rope_head_dim": 0,
+                "ssmax_scaling": false,
+                "norm_eps": 1e-6,
+                "sharing": "off,off,off,full,off",
+                "fp8_indexer": true,
+                "fp8_kv_cache": true
+            }},
+            "moe": {{
+                "num_experts": {ne},
+                "num_experts_per_tok": {top_k},
+                "routed_scale": 3.16,
+                "expert_hidden_dim": {eh},
+                "num_shared_experts": 1,
+                "expert_latent_dim": {ld},
+                "expert_latent_rms_norm": true,
+                "shortcut_moe_pos1": true,
+                "experts_fake_quant": "mxfp4",
+                "renorm_strategy": "NORMALIZED_SIGMOID",
+                "use_load_balancing_bias": true,
+                "router_bias_space": "score"
+            }},
+            "residual": {{
+                "residual_discount": null,
+                "wide_residual": {{
+                    "num_residuals": {n_streams},
+                    "wide_embedding": false,
+                    "retention": {{ "max_forget": 0.1 }}
+                }}
+            }},
+            "mtp": {{
+                "n_layers": 1,
+                "depth": 3,
+                "is_moe": true,
+                "shortcut_moe": true,
+                "norm_strategy": "megatron",
+                "target_activation_layers": "-1",
+                "nope": "nope",
+                "dsa": {{
+                    "topk": {idx_topk},
+                    "n_heads": {idx_h},
+                    "head_dim": {idx_d},
+                    "rope_head_dim": 0,
+                    "ssmax_scaling": false,
+                    "norm_eps": 1e-6,
+                    "sharing": "full",
+                    "fp8_indexer": true,
+                    "fp8_kv_cache": false
+                }}
+            }}
+        }}"#
+    );
+    std::fs::write(dir.join("params.json"), params_json).expect("write params");
+
+    struct Tb {
+        seed: u64,
+        entries: Vec<(String, String, Vec<usize>, Vec<u8>)>,
+    }
+    impl Tb {
+        fn new() -> Self {
+            Self {
+                seed: 0x3311_2299_8877_6655,
+                entries: Vec::new(),
+            }
+        }
+        fn next_u32(&mut self) -> u32 {
+            self.seed = self
+                .seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.seed >> 32) as u32
+        }
+        fn add_bf16(&mut self, name: impl Into<String>, shape: Vec<usize>, scale: f32) {
+            let n: usize = shape.iter().product();
+            let mut bytes = Vec::with_capacity(n * 2);
+            for _ in 0..n {
+                let u = (self.next_u32() as f32 / u32::MAX as f32) * 2.0 - 1.0;
+                bytes.extend_from_slice(&bf16_from_f32(u * scale).to_le_bytes());
+            }
+            self.entries
+                .push((name.into(), "BF16".to_owned(), shape, bytes));
+        }
+        fn add_bf16_ones(&mut self, name: impl Into<String>, shape: Vec<usize>) {
+            let n: usize = shape.iter().product();
+            let one = bf16_from_f32(1.0).to_le_bytes();
+            let mut bytes = Vec::with_capacity(n * 2);
+            for _ in 0..n {
+                bytes.extend_from_slice(&one);
+            }
+            self.entries
+                .push((name.into(), "BF16".to_owned(), shape, bytes));
+        }
+        fn add_u8(&mut self, name: impl Into<String>, shape: Vec<usize>, lo: u8, span: u8) {
+            let n: usize = shape.iter().product();
+            let mut bytes = Vec::with_capacity(n);
+            for _ in 0..n {
+                let v = if span == 255 {
+                    (self.next_u32() & 0xFF) as u8
+                } else {
+                    lo.wrapping_add((self.next_u32() % u32::from(span)) as u8)
+                };
+                bytes.push(v);
+            }
+            self.entries
+                .push((name.into(), "U8".to_owned(), shape, bytes));
+        }
+        fn add_conn(&mut self, p: &str, ns: usize) {
+            self.add_bf16(format!("{p}.reader.read_logit"), vec![ns], 0.2);
+            self.add_bf16(format!("{p}.writer.write_logit"), vec![ns], 0.2);
+            self.add_bf16(
+                format!("{p}.writer.discount.retention_logit"),
+                vec![ns],
+                0.2,
+            );
+        }
+        fn write_safetensors(self, path: &std::path::Path) {
+            let mut header = serde_json::Map::new();
+            let mut payload = Vec::new();
+            for (name, dtype, shape, bytes) in self.entries {
+                let start = payload.len();
+                payload.extend_from_slice(&bytes);
+                let end = payload.len();
+                header.insert(
+                    name,
+                    serde_json::json!({
+                        "dtype": dtype,
+                        "shape": shape,
+                        "data_offsets": [start, end],
+                    }),
+                );
+            }
+            let header_bytes = serde_json::to_vec(&header).expect("hdr");
+            let mut out = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+            out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(&header_bytes);
+            out.extend_from_slice(&payload);
+            std::fs::write(path, out).expect("write st");
+        }
+    }
+
+    let mut tb = Tb::new();
+    tb.add_bf16("tok_embeddings.weight", vec![vocab, dim], 0.3);
+    tb.add_bf16("wide_residual_readout.read_logit", vec![n_streams], 0.2);
+    tb.add_bf16_ones("norm.weight", vec![dim]);
+    tb.add_bf16("output.weight", vec![vocab, dim], 0.25);
+
+    let add_gdp = |tb: &mut Tb, p: &str| {
+        let qd = gdp_heads * gdp_qk;
+        let kd = qd * gdp_hh;
+        let vo = gdp_heads * gdp_v;
+        let vd = vo * gdp_hh;
+        tb.add_bf16_ones(format!("{p}.attention_norm.weight"), vec![dim]);
+        tb.add_bf16(format!("{p}.attention.wq.weight"), vec![qd, dim], 0.08);
+        tb.add_bf16(format!("{p}.attention.wk.weight"), vec![kd, dim], 0.08);
+        tb.add_bf16(format!("{p}.attention.wv.weight"), vec![vd, dim], 0.08);
+        tb.add_bf16(format!("{p}.attention.wo_gate.weight"), vec![vo, dim], 0.08);
+        tb.add_bf16(
+            format!("{p}.attention.w_decay.weight"),
+            vec![gdp_heads, dim],
+            0.08,
+        );
+        tb.add_bf16(
+            format!("{p}.attention.w_beta.weight"),
+            vec![gdp_heads * gdp_hh, dim],
+            0.08,
+        );
+        tb.add_bf16(
+            format!("{p}.attention.q_conv1d.weight"),
+            vec![qd, conv_k],
+            0.2,
+        );
+        tb.add_bf16(
+            format!("{p}.attention.k_conv1d.weight"),
+            vec![kd, conv_k],
+            0.2,
+        );
+        tb.add_bf16(
+            format!("{p}.attention.v_conv1d.weight"),
+            vec![vd, conv_k],
+            0.2,
+        );
+        tb.add_bf16(format!("{p}.attention.decay.A_log"), vec![gdp_heads], 0.3);
+        tb.add_bf16(format!("{p}.attention.decay.dt_bias"), vec![gdp_heads], 0.3);
+        tb.add_bf16_ones(format!("{p}.attention.o_norm.weight"), vec![vo]);
+        tb.add_bf16(format!("{p}.attention.wo.weight"), vec![dim, vo], 0.08);
+    };
+    let add_mqa = |tb: &mut Tb, p: &str| {
+        let qd = n_heads * head_dim;
+        let kvd = n_kv_heads * head_dim;
+        tb.add_bf16_ones(format!("{p}.attention_norm.weight"), vec![dim]);
+        tb.add_bf16(format!("{p}.attention.wq.weight"), vec![qd, dim], 0.06);
+        tb.add_bf16(format!("{p}.attention.wk.weight"), vec![kvd, dim], 0.06);
+        tb.add_bf16(format!("{p}.attention.wv.weight"), vec![kvd, dim], 0.06);
+        tb.add_bf16(format!("{p}.attention.wo.weight"), vec![dim, qd], 0.06);
+        tb.add_bf16_ones(
+            format!("{p}.attention.indexer.q_input_norm.weight"),
+            vec![dim],
+        );
+        tb.add_bf16(
+            format!("{p}.attention.indexer.q_input_norm.bias"),
+            vec![dim],
+            0.05,
+        );
+        tb.add_bf16(
+            format!("{p}.attention.indexer.wq_b.weight"),
+            vec![idx_h * idx_d, dim],
+            0.08,
+        );
+        tb.add_bf16(
+            format!("{p}.attention.indexer.wk.weight"),
+            vec![idx_d, dim],
+            0.08,
+        );
+        tb.add_bf16_ones(format!("{p}.attention.indexer.k_norm.weight"), vec![idx_d]);
+        tb.add_bf16(
+            format!("{p}.attention.indexer.k_norm.bias"),
+            vec![idx_d],
+            0.05,
+        );
+        tb.add_bf16(
+            format!("{p}.attention.indexer.weights_proj.weight"),
+            vec![idx_h, dim],
+            0.08,
+        );
+    };
+    let add_moe = |tb: &mut Tb, p: &str, wide: bool| {
+        if wide {
+            tb.add_conn(&format!("{p}.ffn_connection"), n_streams);
+            tb.add_bf16(
+                format!("{p}.shortcut_moe_reader.read_logit"),
+                vec![n_streams],
+                0.2,
+            );
+        }
+        tb.add_bf16_ones(format!("{p}.ffn_norm.weight"), vec![dim]);
+        tb.add_bf16_ones(format!("{p}.shortcut_moe_pre_norm.weight"), vec![dim]);
+        tb.add_bf16(format!("{p}.gate.weight"), vec![ne, dim], 0.08);
+        // Use well-separated router biases so 1e-5 cuBLAS tile-order rounding
+        // between N=52 and N=148 does not flip a random synthetic top-2 tie.
+        {
+            let mut b = Vec::with_capacity(ne * 4);
+            for e in 0..ne {
+                b.extend_from_slice(&((e as f32) * 0.25).to_le_bytes());
+            }
+            tb.entries
+                .push((format!("{p}.router_biases"), "F32".to_owned(), vec![ne], b));
+        }
+        tb.add_bf16(
+            format!("{p}.routed_expert_down_proj.weight"),
+            vec![ld, dim],
+            0.08,
+        );
+        tb.add_bf16_ones(format!("{p}.routed_expert_norm.weight"), vec![ld]);
+        tb.add_bf16(
+            format!("{p}.routed_expert_up_proj.weight"),
+            vec![dim, ld],
+            0.08,
+        );
+        tb.add_bf16(format!("{p}.shared_experts.w1.weight"), vec![eh, dim], 0.08);
+        tb.add_bf16(format!("{p}.shared_experts.w2.weight"), vec![dim, eh], 0.08);
+        for e in 0..ne {
+            tb.add_u8(
+                format!("{p}.experts.{e}.w1.weight"),
+                vec![eh, ld / 2],
+                0,
+                255,
+            );
+            tb.add_u8(
+                format!("{p}.experts.{e}.w1.weight_scale"),
+                vec![eh, ld / 32],
+                122,
+                5,
+            );
+            tb.add_u8(
+                format!("{p}.experts.{e}.w2.weight"),
+                vec![ld, eh / 2],
+                0,
+                255,
+            );
+            tb.add_u8(
+                format!("{p}.experts.{e}.w2.weight_scale"),
+                vec![ld, eh / 32],
+                122,
+                5,
+            );
+        }
+    };
+
+    tb.add_conn("layers.0.attention_connection", n_streams);
+    add_gdp(&mut tb, "layers.0");
+    tb.add_conn("layers.1.ffn_connection", n_streams);
+    tb.add_bf16_ones("layers.1.ffn_norm.weight", vec![dim]);
+    tb.add_bf16("layers.1.ffn.ffn.w1.weight", vec![hidden_dim, dim], 0.08);
+    tb.add_bf16("layers.1.ffn.ffn.w2.weight", vec![dim, hidden_dim], 0.08);
+    tb.add_conn("layers.2.attention_connection", n_streams);
+    add_gdp(&mut tb, "layers.2");
+    tb.add_conn("layers.3.attention_connection", n_streams);
+    add_mqa(&mut tb, "layers.3");
+    add_moe(&mut tb, "layers.4", true);
+
+    tb.add_bf16_ones("mtp_norm_e.weight", vec![dim]);
+    tb.add_bf16_ones("mtp_norm_h.weight", vec![dim]);
+    tb.add_bf16("mtp_linear.weight", vec![dim, 2 * dim], 0.08);
+    tb.add_bf16_ones("mtp_norm.weight", vec![dim]);
+    add_mqa(&mut tb, "mtp_layers.0");
+    add_moe(&mut tb, "mtp_layers.0", false);
+    tb.write_safetensors(&dir.join("consolidated.safetensors"));
+
+    let prompt_sets: [(&str, [Vec<TokenId>; 4], f32); 2] = [
+        (
+            "all_above_v8_threshold",
+            [
+                (0..40u32)
+                    .map(|i| TokenId::new((i * 7 + 3) % vocab as u32))
+                    .collect(),
+                (0..56u32)
+                    .map(|i| TokenId::new((i * 11 + 5) % vocab as u32))
+                    .collect(),
+                (0..72u32)
+                    .map(|i| TokenId::new((i * 13 + 9) % vocab as u32))
+                    .collect(),
+                (0..60u32)
+                    .map(|i| TokenId::new((i * 17 + 1) % vocab as u32))
+                    .collect(),
+            ],
+            2e-2,
+        ),
+        (
+            "mixed_short_tail_across_v8_boundary",
+            [
+                (0..24u32)
+                    .map(|i| TokenId::new((i * 7 + 3) % vocab as u32))
+                    .collect(),
+                (0..44u32)
+                    .map(|i| TokenId::new((i * 11 + 5) % vocab as u32))
+                    .collect(),
+                (0..68u32)
+                    .map(|i| TokenId::new((i * 13 + 9) % vocab as u32))
+                    .collect(),
+                (0..52u32)
+                    .map(|i| TokenId::new((i * 17 + 1) % vocab as u32))
+                    .collect(),
+            ],
+            5e-2,
+        ),
+    ];
+
+    let read_row = |backend: &Arc<dyn Backend>, logits: &shiso_core::Logits<'_>, row: u32| {
+        let mut bytes = vec![0u8; vocab * 4];
+        backend
+            .copy_d2h(logits.row(row).expect("row"), &mut bytes)
+            .expect("d2h");
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().expect("4b")))
+            .collect::<Vec<f32>>()
+    };
+    let read_picks = |backend: &Arc<dyn Backend>, logits: &shiso_core::Logits<'_>, n: usize| {
+        let mut bytes = vec![0u8; n * 4];
+        backend
+            .copy_d2h(
+                logits
+                    .picks()
+                    .expect("picks")
+                    .slice(0, (n * 4) as u64)
+                    .expect("ps"),
+                &mut bytes,
+            )
+            .expect("d2h picks");
+        bytes
+            .chunks_exact(4)
+            .map(|c| TokenId::new(i32::from_le_bytes(c.try_into().expect("4b")) as u32))
+            .collect::<Vec<_>>()
+    };
+
+    for (case_name, prompts, tol) in &prompt_sets {
+        for spec_k in [0u32, 3u32] {
+            let mut ref_model =
+                NemoChonkModel::load_with_options(Arc::clone(&backend), &dir, 256, spec_k)
+                    .expect("load ref");
+            let mut bat_model =
+                NemoChonkModel::load_with_options(Arc::clone(&backend), &dir, 256, spec_k)
+                    .expect("load bat");
+            assert!(bat_model.supports_batched_gen_prefill());
+
+            let mut ref_s = Vec::new();
+            let mut bat_s = Vec::new();
+            let mut ref_logits = Vec::new();
+            let mut ref_picks = Vec::new();
+            for p in prompts {
+                let rs = ref_model.open_session().expect("rs");
+                let bs = bat_model.open_session().expect("bs");
+                // Split each solo prompt across a chunk boundary (first 20 tokens, then remainder).
+                ref_model.prefill_chunk(rs, &p[..20]).expect("ref chunk");
+                let l = ref_model.prefill_last(rs, &p[20..]).expect("ref last");
+                ref_logits.push(read_row(&backend, &l, 0));
+                ref_picks.push(read_picks(&backend, &l, 1)[0]);
+                ref_s.push(rs);
+                bat_s.push(bs);
+            }
+
+            // Batched chunk + batched last across all 4 sessions (mixed lengths, crossing topk=32!).
+            let chunk_runs: Vec<PromptRun<'_>> = (0..4)
+                .map(|i| PromptRun {
+                    session: bat_s[i],
+                    tokens: &prompts[i][..20],
+                })
+                .collect();
+            bat_model
+                .prefill_chunk_many(&chunk_runs)
+                .expect("prefill_chunk_many");
+            let last_runs: Vec<PromptRun<'_>> = (0..4)
+                .map(|i| PromptRun {
+                    session: bat_s[i],
+                    tokens: &prompts[i][20..],
+                })
+                .collect();
+            let bat_l = bat_model
+                .prefill_last_many(&last_runs)
+                .expect("prefill_last_many");
+            let bat_picks = read_picks(&backend, &bat_l, 4);
+            for i in 0..4 {
+                let got = read_row(&backend, &bat_l, i as u32);
+                let diff = max_abs_diff(&got, &ref_logits[i]);
+                let (mut dot, mut ng, mut nw) = (0.0_f64, 0.0_f64, 0.0_f64);
+                for (&g, &w) in got.iter().zip(&ref_logits[i]) {
+                    assert!(g.is_finite());
+                    dot += f64::from(g) * f64::from(w);
+                    ng += f64::from(g) * f64::from(g);
+                    nw += f64::from(w) * f64::from(w);
+                }
+                let cos = dot / (ng.sqrt() * nw.sqrt());
+                assert!(
+                    cos > 0.998 && diff < (*tol).max(0.35),
+                    "prefill_last_many ({case_name}, spec_k={spec_k}) sess={i} logits diverged (cos={cos:.6}, diff={diff})"
+                );
+                assert_eq!(
+                    bat_picks[i], ref_picks[i],
+                    "prefill_last_many ({case_name}, spec_k={spec_k}) sess={i} greedy pick mismatch"
+                );
+            }
+
+            // Verify subsequent decode / speculate_batch matches solo sessions (no cross-session leak!).
+            if spec_k == 0 {
+                let steps: Vec<DecodeStep> = (0..4)
+                    .map(|i| DecodeStep {
+                        session: bat_s[i],
+                        token: bat_picks[i],
+                    })
+                    .collect();
+                let dl = bat_model.decode_batch(&steps).expect("bat decode");
+                for i in 0..4 {
+                    let rl = ref_model
+                        .decode_batch(&[DecodeStep {
+                            session: ref_s[i],
+                            token: ref_picks[i],
+                        }])
+                        .expect("ref decode");
+                    let got_d = read_row(&backend, &dl, i as u32);
+                    let want_d = read_row(&backend, &rl, 0);
+                    let d = max_abs_diff(&got_d, &want_d);
+                    let (mut dot, mut ng, mut nw) = (0.0_f64, 0.0_f64, 0.0_f64);
+                    for (&g, &w) in got_d.iter().zip(&want_d) {
+                        dot += f64::from(g) * f64::from(w);
+                        ng += f64::from(g) * f64::from(g);
+                        nw += f64::from(w) * f64::from(w);
+                    }
+                    let cos_d = dot / (ng.sqrt() * nw.sqrt());
+                    assert!(
+                        cos_d > 0.998 && d < (*tol).max(0.35),
+                        "post-batched-prefill decode ({case_name}) sess={i} diverged (cos={cos_d:.6}, diff={d})"
+                    );
+                }
+            } else {
+                let pairs: Vec<(shiso_core::SessionId, TokenId)> =
+                    (0..4).map(|i| (bat_s[i], bat_picks[i])).collect();
+                let bspec = bat_model.speculate_batch(&pairs).expect("bat spec");
+                for i in 0..4 {
+                    let rspec = ref_model
+                        .speculate(ref_s[i], ref_picks[i])
+                        .expect("ref spec");
+                    assert_eq!(
+                        bspec[i].produced, rspec.produced,
+                        "post-batched-prefill speculate ({case_name}) sess={i} diverged"
+                    );
+                }
+            }
+
+            ref_model.teardown().expect("td ref");
+            bat_model.teardown().expect("td bat");
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
