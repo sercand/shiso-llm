@@ -29,15 +29,16 @@ use shiso_modelfile::st_header::StDType;
 
 use super::config::{DsaConfig, MoeConfig, MtpConfig, NemoChonkConfig};
 use super::ops::{
-    self, ARGMAX_STAGE1_BLOCKS, ArgmaxArgs, BF16_MQA_KV_ROW_BYTES, DRAFT_Q2_SCREEN_BLOCKS,
-    EmbedF32Args, FP8_MQA_KV_ROW_BYTES, FastCaps, IDX_TOPK_MULTIBLOCK_MIN_SEQ, IdxKCacheArgs,
-    IdxQQuantArgs, IdxScoresArgs, IdxTopkArgs, IdxTopkMbViews, KvWriteDposArgs, LinearArgs,
-    LinearRelu2Args, LinearSplit2Args, LinearSplit4Args, LmHeadQ2DraftViews, LmScreenArgs,
-    MOE_W1W2_K_SPLITS_MAX, MQA_SPLITK_SPLITS, MoeGroupedViews, MoePlanArgs, MoeReduceSplitArgs,
-    MoeRouteArgs, MoeW1Args, MoeW1CompactArgs, MoeW1CompactViews, MoeW1W2FusedArgs,
-    MoeW1W2FusedViews, MoeW2Args, MoeW2SparseArgs, MoeW2SparseViews, MqaAttnArgs,
-    MqaAttnSplitkArgs, MqaKvWriteArgs, MqaSharedKvArgs, MqaSplitkViews, MtpFuseNormViews, NormArgs,
-    Split4Views, SuppressArgs,
+    self, ARGMAX_STAGE1_BLOCKS, ArgmaxArgs, BF16_MQA_KV_ROW_BYTES, BatchRowMeta,
+    DRAFT_Q2_SCREEN_BLOCKS, EmbedF32Args, FP8_MQA_KV_ROW_BYTES, FastCaps,
+    IDX_TOPK_MULTIBLOCK_MIN_SEQ, IdxKCacheArgs, IdxQQuantArgs, IdxScoresArgs, IdxScoresBatchArgs,
+    IdxTopkArgs, IdxTopkBatchArgs, IdxTopkMbViews, KvWriteBatchArgs, KvWriteDposArgs, LinearArgs,
+    LinearRelu2Args, LinearSplit2Args, LinearSplit4Args, LmHeadQ1DraftBatchViews,
+    LmHeadQ2DraftViews, LmScreenArgs, MOE_W1W2_K_SPLITS_MAX, MQA_SPLITK_SPLITS, MoeGroupedViews,
+    MoePlanArgs, MoeReduceSplitArgs, MoeRouteArgs, MoeW1Args, MoeW1CompactArgs, MoeW1CompactViews,
+    MoeW1W2FusedArgs, MoeW1W2FusedViews, MoeW2Args, MoeW2SparseArgs, MoeW2SparseViews, MqaAttnArgs,
+    MqaAttnBatchArgs, MqaAttnSplitkArgs, MqaKvWriteArgs, MqaSharedKvArgs, MqaSplitkViews,
+    MtpFuseNormViews, NormArgs, Q1_BATCH_MAX_ROWS, Split4Views, SuppressArgs,
 };
 use super::weights::{
     ConsolidatedDir, DenseFfnWeights, ExpertStackDesc, IndexerWeights, LmHeadShadows,
@@ -184,6 +185,15 @@ struct MtpScratch {
     argmax_part_val: DeviceBuffer,
     argmax_part_idx: DeviceBuffer,
     draft_cand_ids: DeviceBuffer,
+    // Lazily grown cross-session batched MTP scratch
+    batch_sess_cap: u32,
+    batch_row_cap: u32,
+    batch_step_tokens: Option<DeviceBuffer>,
+    batch_cand_ids: Option<DeviceBuffer>,
+    batch_part_val: Option<DeviceBuffer>,
+    batch_part_idx: Option<DeviceBuffer>,
+    batch_ptrs: Option<DeviceBuffer>,
+    batch_row_meta: Option<DeviceBuffer>,
 }
 
 impl MtpScratch {
@@ -282,15 +292,71 @@ impl MtpScratch {
             step_tokens: alloc_tagged(backend, tag, u64::from(mtp.depth + 2) * 4)?,
             pos_dev: alloc_tagged(backend, tag, 4)?,
             dummy_mask,
-            step_embed: alloc_tagged(backend, tag, d * f32b)?,
-            step_hidden: alloc_tagged(backend, tag, d * f32b)?,
-            step_out_h: alloc_tagged(backend, tag, d * f32b)?,
+            step_embed: alloc_tagged(backend, tag, r * d * f32b)?,
+            step_hidden: alloc_tagged(backend, tag, r * d * f32b)?,
+            step_out_h: alloc_tagged(backend, tag, r * d * f32b)?,
             step_logits: alloc_tagged(backend, tag, vocab * f32b)?,
             step_pick: alloc_tagged(backend, tag, 4)?,
             argmax_part_val: alloc_tagged(backend, tag, u64::from(ARGMAX_STAGE1_BLOCKS) * 4)?,
             argmax_part_idx: alloc_tagged(backend, tag, u64::from(ARGMAX_STAGE1_BLOCKS) * 4)?,
             draft_cand_ids: alloc_tagged(backend, tag, u64::from(DRAFT_Q2_SCREEN_BLOCKS) * 4)?,
+            batch_sess_cap: 0,
+            batch_row_cap: 0,
+            batch_step_tokens: None,
+            batch_cand_ids: None,
+            batch_part_val: None,
+            batch_part_idx: None,
+            batch_ptrs: None,
+            batch_row_meta: None,
         })
+    }
+
+    fn ensure_batch_cap(
+        &mut self,
+        backend: &Arc<dyn Backend>,
+        mtp: &MtpConfig,
+        n_layers: usize,
+        n_sessions: u32,
+        total_rows: u32,
+    ) -> CoreResult<()> {
+        let tag = MemTag::Activations;
+        if n_sessions > self.batch_sess_cap {
+            let cap = n_sessions.next_power_of_two().max(4);
+            let slots = u64::from(mtp.depth + 2) * u64::from(cap);
+            self.batch_step_tokens = Some(alloc_tagged(backend, tag, slots * 4)?);
+            self.batch_cand_ids = Some(alloc_tagged(
+                backend,
+                tag,
+                u64::from(cap) * u64::from(DRAFT_Q2_SCREEN_BLOCKS) * 4,
+            )?);
+            self.batch_part_val = Some(alloc_tagged(
+                backend,
+                tag,
+                u64::from(cap) * u64::from(ARGMAX_STAGE1_BLOCKS) * 4,
+            )?);
+            self.batch_part_idx = Some(alloc_tagged(
+                backend,
+                tag,
+                u64::from(cap) * u64::from(ARGMAX_STAGE1_BLOCKS) * 4,
+            )?);
+            let ptr_count = (n_layers as u64) * 2 * u64::from(cap);
+            self.batch_ptrs = Some(alloc_tagged(
+                backend,
+                tag,
+                (ptr_count * shiso_core::DEVICE_POINTER_BYTES).max(8),
+            )?);
+            self.batch_sess_cap = cap;
+        }
+        if total_rows > self.batch_row_cap {
+            let cap = total_rows.next_power_of_two().max(16);
+            self.batch_row_meta = Some(alloc_tagged(
+                backend,
+                tag,
+                u64::from(cap) * (size_of::<BatchRowMeta>() as u64),
+            )?);
+            self.batch_row_cap = cap;
+        }
+        Ok(())
     }
 
     fn ensure_idx_scores(&mut self, backend: &Arc<dyn Backend>, bytes: u64) -> CoreResult<()> {
@@ -345,6 +411,25 @@ pub(crate) struct DraftBlockDesc<'a> {
     pub(crate) lm_shadows: Option<&'a LmHeadShadows>,
     pub(crate) suppressed: Option<(DeviceView<'a>, u32)>,
     pub(crate) suppressed_mask: Option<DeviceView<'a>>,
+}
+
+/// Arguments for [`NemoChonkMtpDrafter::draft_blocks_batch`].
+pub(crate) struct DraftBlocksBatchDesc<'a> {
+    pub(crate) sessions: &'a [(SessionId, TokenId)],
+    pub(crate) depth: u32,
+    pub(crate) tok_embeddings: DeviceView<'a>,
+    pub(crate) lm_head: DeviceView<'a>,
+    pub(crate) lm_shadows: Option<&'a LmHeadShadows>,
+    pub(crate) suppressed: Option<(DeviceView<'a>, u32)>,
+    pub(crate) suppressed_mask: Option<DeviceView<'a>>,
+}
+
+/// Per-session settle metadata for [`NemoChonkMtpDrafter::settle_after_verify_batch`].
+pub(crate) struct MtpSettleEntry<'a> {
+    pub(crate) session: SessionId,
+    pub(crate) row_start: u32,
+    pub(crate) verified_drafts: &'a [TokenId],
+    pub(crate) accepted: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -874,6 +959,1545 @@ impl NemoChonkMtpDrafter {
         )?;
         sess.has_pending_h = true;
         Ok(())
+    }
+
+    /// Runs sequential MTP drafting across `desc.sessions` in batched form (`rows = C`
+    /// per draft step), reading MTP layer weights and 1-bit LM head shadows once per
+    /// draft step across all sessions with zero mid-step host syncs.
+    pub(crate) fn draft_blocks_batch(
+        &mut self,
+        desc: &DraftBlocksBatchDesc<'_>,
+    ) -> CoreResult<Vec<Vec<TokenId>>> {
+        let n_usize = desc.sessions.len();
+        if n_usize == 0 {
+            return Ok(Vec::new());
+        }
+        let n = u32::try_from(n_usize).map_err(|_| CoreError::InvalidValue {
+            key: "sessions",
+            value: "batch exceeds u32".to_owned(),
+        })?;
+
+        let mut start_positions = Vec::with_capacity(n_usize);
+        let mut eff_depths = Vec::with_capacity(n_usize);
+        for &(session, _first) in desc.sessions {
+            let s = self
+                .sessions
+                .get(&session)
+                .ok_or(CoreError::UnknownSession(session))?;
+            if !s.has_pending_h {
+                return Err(CoreError::Unsupported {
+                    what: "MTP draft before prefill",
+                    backend: "nemochonk",
+                });
+            }
+            let target_pos = s.pos + 1;
+            let room = s.max_kv_cap.saturating_sub(target_pos + 1);
+            let eff = desc.depth.min(self.mtp.depth).min(room);
+            start_positions.push(s.pos);
+            eff_depths.push(eff);
+        }
+
+        let first_depth = eff_depths[0];
+        let uniform_depth = eff_depths.iter().all(|&d| d == first_depth);
+        if !uniform_depth
+            || first_depth == 0
+            || n_usize == 1
+            || !self.caps.batched_sessions
+            || !self.caps.lm_head_screen
+            || desc.lm_shadows.is_none()
+        {
+            let mut out = Vec::with_capacity(n_usize);
+            for &(session, first) in desc.sessions {
+                out.push(self.draft_block(&DraftBlockDesc {
+                    session,
+                    first,
+                    depth: desc.depth,
+                    tok_embeddings: desc.tok_embeddings,
+                    lm_head: desc.lm_head,
+                    lm_shadows: desc.lm_shadows,
+                    suppressed: desc.suppressed,
+                    suppressed_mask: desc.suppressed_mask,
+                })?);
+            }
+            return Ok(out);
+        }
+
+        let depth = first_depth;
+        let shadows = desc.lm_shadows.expect("checked above");
+        let mut kv_caps = Vec::with_capacity(n_usize);
+        for (&(session, _), &start_pos) in desc.sessions.iter().zip(&start_positions) {
+            kv_caps.push(self.ensure_session_kv(session, start_pos + depth)?);
+        }
+        self.ensure_scratch(n)?;
+        self.scratch
+            .ensure_batch_cap(&self.backend, &self.mtp, self.weights.layers.len(), n, n)?;
+
+        // Pack MTP KV + indexer K pointers for all layers and all `n` sessions in one call.
+        let session_ids: Vec<SessionId> = desc.sessions.iter().map(|(s, _)| *s).collect();
+        self.pack_layer_ptrs(&session_ids)?;
+
+        let first_raw: Vec<u32> = desc.sessions.iter().map(|(_, t)| t.get()).collect();
+        let step_tokens = self
+            .scratch
+            .batch_step_tokens
+            .as_ref()
+            .expect("allocated by ensure_batch_cap");
+        self.backend.copy_h2d(
+            step_tokens.slice(0, u64::from(n) * 4)?,
+            cast_slice(&first_raw),
+        )?;
+
+        let dim = self.cfg.dim;
+        let row_bytes = u64::from(dim) * 4;
+        let has_suppressed = u32::from(desc.suppressed_mask.is_some());
+
+        for step in 0..depth {
+            let mut row_meta_host = Vec::with_capacity(n_usize);
+            for s_idx in 0..n_usize {
+                row_meta_host.push(BatchRowMeta {
+                    sess_idx: u32::try_from(s_idx).expect("n_usize validated <= u32"),
+                    pos: start_positions[s_idx] + step,
+                    kv_cap: kv_caps[s_idx],
+                    row_in_sess: 0,
+                });
+            }
+            let row_meta_buf = self
+                .scratch
+                .batch_row_meta
+                .as_ref()
+                .expect("allocated by ensure_batch_cap");
+            self.backend.copy_h2d(
+                row_meta_buf.slice(0, (n_usize * size_of::<BatchRowMeta>()) as u64)?,
+                cast_slice(&row_meta_host),
+            )?;
+
+            let tok_in = self
+                .scratch
+                .batch_step_tokens
+                .as_ref()
+                .expect("allocated")
+                .slice(u64::from(step) * u64::from(n) * 4, u64::from(n) * 4)?;
+            ops::embed_f32(
+                self.backend.as_ref(),
+                EmbedF32Args {
+                    rows: n,
+                    hidden: dim,
+                },
+                tok_in,
+                desc.tok_embeddings,
+                self.scratch.step_embed.view(),
+            )?;
+
+            if step == 0 {
+                for (s_idx, &(session, _)) in desc.sessions.iter().enumerate() {
+                    let pending_view = self
+                        .sessions
+                        .get(&session)
+                        .ok_or(CoreError::UnknownSession(session))?
+                        .pending_h
+                        .view();
+                    self.backend.copy_d2d(
+                        self.scratch
+                            .step_hidden
+                            .view()
+                            .slice((s_idx as u64) * row_bytes, row_bytes)?,
+                        pending_view.slice(0, row_bytes)?,
+                    )?;
+                }
+            } else {
+                self.backend.copy_d2d(
+                    self.scratch
+                        .step_hidden
+                        .view()
+                        .slice(0, u64::from(n) * row_bytes)?,
+                    self.scratch
+                        .step_out_h
+                        .view()
+                        .slice(0, u64::from(n) * row_bytes)?,
+                )?;
+            }
+
+            self.run_forward_batched(&session_ids, &row_meta_host, true)?;
+
+            // Screen + refine in chunks of up to `Q1_BATCH_MAX_ROWS` (4) rows per pass over `q1`.
+            let mask_view = desc
+                .suppressed_mask
+                .unwrap_or_else(|| self.scratch.dummy_mask.view());
+            let cand_ids = self
+                .scratch
+                .batch_cand_ids
+                .as_ref()
+                .expect("allocated by ensure_batch_cap");
+            let part_val = self
+                .scratch
+                .batch_part_val
+                .as_ref()
+                .expect("allocated by ensure_batch_cap");
+            let part_idx = self
+                .scratch
+                .batch_part_idx
+                .as_ref()
+                .expect("allocated by ensure_batch_cap");
+            let step_tokens = self
+                .scratch
+                .batch_step_tokens
+                .as_ref()
+                .expect("allocated by ensure_batch_cap");
+            let mut done = 0u32;
+            while done < n {
+                let cr = (n - done).min(Q1_BATCH_MAX_ROWS);
+                let x_slice = self
+                    .scratch
+                    .step_out_h
+                    .slice(u64::from(done) * row_bytes, u64::from(cr) * row_bytes)?;
+                ops::lm_head_q1_draft_batch(
+                    self.backend.as_ref(),
+                    LmScreenArgs {
+                        rows: cr,
+                        vocab: self.cfg.vocab_size,
+                        in_dim: dim,
+                        has_suppressed,
+                    },
+                    (step + 1) * n + done,
+                    &LmHeadQ1DraftBatchViews {
+                        x: x_slice,
+                        w_bf16: desc.lm_head,
+                        q1: shadows.q2.view(),
+                        s1_row: shadows.s2.view(),
+                        suppressed_mask: mask_view,
+                        cand_ids: cand_ids.view(),
+                        part_val: part_val.view(),
+                        part_idx: part_idx.view(),
+                        step_tokens: step_tokens.view(),
+                    },
+                )?;
+                done += cr;
+            }
+        }
+
+        let total_drafts = (depth as usize) * n_usize;
+        let mut tok_bytes = vec![0u8; total_drafts * 4];
+        let step_tokens = self
+            .scratch
+            .batch_step_tokens
+            .as_ref()
+            .expect("allocated by ensure_batch_cap");
+        self.backend.sync()?;
+        self.backend.copy_d2h(
+            step_tokens.slice(u64::from(n) * 4, (total_drafts * 4) as u64)?,
+            &mut tok_bytes,
+        )?;
+        let raw_drafts: &[u32] = cast_slice(&tok_bytes);
+
+        let mut per_sess: Vec<Vec<TokenId>> = (0..n_usize)
+            .map(|_| Vec::with_capacity(depth as usize))
+            .collect();
+        for step in 0..(depth as usize) {
+            for s_idx in 0..n_usize {
+                let id = raw_drafts[step * n_usize + s_idx];
+                if id >= self.cfg.vocab_size {
+                    return Err(CoreError::InvalidValue {
+                        key: "mtp_draft_pick",
+                        value: format!("out-of-range batched Q1 draft pick {id}"),
+                    });
+                }
+                per_sess[s_idx].push(TokenId::new(id));
+            }
+        }
+
+        // Only step 0 used real `(first, pending_h)` -> commit `start_pos + 1` per session.
+        for (&(session, _), &start_pos) in desc.sessions.iter().zip(&start_positions) {
+            if let Some(sess) = self.sessions.get_mut(&session) {
+                sess.pos = start_pos + 1;
+            }
+        }
+        Ok(per_sess)
+    }
+
+    /// Commits accepted draft tokens across multiple sessions in one batched MTP absorb pass
+    /// and updates every session's `pending_h` to its last committed target hidden row.
+    pub(crate) fn settle_after_verify_batch(
+        &mut self,
+        entries: &[MtpSettleEntry<'_>],
+        target_hiddens_f32: DeviceView<'_>,
+        tok_embeddings: DeviceView<'_>,
+    ) -> CoreResult<()> {
+        let dim = self.cfg.dim;
+        let row_bytes = u64::from(dim) * 4;
+
+        let mut absorbing: Vec<(usize, SessionId, u32)> = Vec::new();
+        let mut total_absorb = 0u32;
+        for (idx, entry) in entries.iter().enumerate() {
+            let s = self
+                .sessions
+                .get(&entry.session)
+                .ok_or(CoreError::UnknownSession(entry.session))?;
+            if (entry.accepted as usize) > entry.verified_drafts.len() {
+                return Err(CoreError::ShapeMismatch {
+                    field: "mtp accepted drafts",
+                    expected: entry.verified_drafts.len() as u64,
+                    got: u64::from(entry.accepted),
+                });
+            }
+            if entry.accepted > 0 {
+                absorbing.push((idx, entry.session, s.pos));
+                total_absorb = total_absorb.saturating_add(entry.accepted);
+            }
+        }
+
+        if total_absorb > 0 {
+            if self.caps.batched_sessions && absorbing.len() > 1 {
+                let n_abs =
+                    u32::try_from(absorbing.len()).map_err(|_| CoreError::InvalidValue {
+                        key: "absorbing",
+                        value: "absorbing session count exceeds u32".to_owned(),
+                    })?;
+                let mut kv_caps = Vec::with_capacity(absorbing.len());
+                let mut abs_sessions = Vec::with_capacity(absorbing.len());
+                for &(entry_idx, session, cur_pos) in &absorbing {
+                    let acc = entries[entry_idx].accepted;
+                    kv_caps.push(self.ensure_session_kv(session, cur_pos + acc)?);
+                    abs_sessions.push(session);
+                }
+                self.ensure_scratch(total_absorb)?;
+                self.scratch.ensure_batch_cap(
+                    &self.backend,
+                    &self.mtp,
+                    self.weights.layers.len(),
+                    n_abs,
+                    total_absorb,
+                )?;
+                self.pack_layer_ptrs(&abs_sessions)?;
+
+                let mut raw_ids = Vec::with_capacity(total_absorb as usize);
+                let mut row_meta_host = Vec::with_capacity(total_absorb as usize);
+                let mut dst_row = 0u32;
+                for (s_idx, &(entry_idx, _session, cur_pos)) in absorbing.iter().enumerate() {
+                    let entry = &entries[entry_idx];
+                    let acc = entry.accepted;
+                    for r in 0..acc {
+                        raw_ids.push(entry.verified_drafts[r as usize].get());
+                        row_meta_host.push(BatchRowMeta {
+                            sess_idx: u32::try_from(s_idx).expect("n_abs validated <= u32"),
+                            pos: cur_pos + r,
+                            kv_cap: kv_caps[s_idx],
+                            row_in_sess: r,
+                        });
+                    }
+                    let copy_bytes = u64::from(acc) * row_bytes;
+                    self.backend.copy_d2d(
+                        self.scratch
+                            .absorb_hiddens
+                            .view()
+                            .slice(u64::from(dst_row) * row_bytes, copy_bytes)?,
+                        target_hiddens_f32
+                            .slice(u64::from(entry.row_start) * row_bytes, copy_bytes)?,
+                    )?;
+                    dst_row += acc;
+                }
+                self.backend.copy_h2d(
+                    self.scratch
+                        .absorb_tokens
+                        .view()
+                        .slice(0, u64::from(total_absorb) * 4)?,
+                    cast_slice(&raw_ids),
+                )?;
+                let row_meta_buf = self
+                    .scratch
+                    .batch_row_meta
+                    .as_ref()
+                    .expect("allocated by ensure_batch_cap");
+                self.backend.copy_h2d(
+                    row_meta_buf
+                        .slice(0, (row_meta_host.len() * size_of::<BatchRowMeta>()) as u64)?,
+                    cast_slice(&row_meta_host),
+                )?;
+                ops::embed_f32(
+                    self.backend.as_ref(),
+                    EmbedF32Args {
+                        rows: total_absorb,
+                        hidden: dim,
+                    },
+                    self.scratch.absorb_tokens.view(),
+                    tok_embeddings,
+                    self.scratch.absorb_embeds.view(),
+                )?;
+                self.run_forward_batched(&abs_sessions, &row_meta_host, false)?;
+                for &(entry_idx, session, cur_pos) in &absorbing {
+                    if let Some(sess) = self.sessions.get_mut(&session) {
+                        sess.pos = cur_pos + entries[entry_idx].accepted;
+                    }
+                }
+            } else {
+                // Single absorbing session or non-batched backend: reuse single-session settle.
+                for entry in entries {
+                    let block_rows = (entry.verified_drafts.len() as u64) + 1;
+                    let h_slice = target_hiddens_f32.slice(
+                        u64::from(entry.row_start) * row_bytes,
+                        block_rows * row_bytes,
+                    )?;
+                    self.settle_after_verify(
+                        entry.session,
+                        entry.verified_drafts,
+                        entry.accepted,
+                        h_slice,
+                        tok_embeddings,
+                    )?;
+                }
+                return Ok(());
+            }
+        }
+
+        // Update every session's `pending_h` to `target_hiddens[row_start + accepted]`.
+        for entry in entries {
+            let next_off = u64::from(entry.row_start + entry.accepted) * row_bytes;
+            let sess = self
+                .sessions
+                .get_mut(&entry.session)
+                .ok_or(CoreError::UnknownSession(entry.session))?;
+            self.backend.copy_d2d(
+                sess.pending_h.view().slice(0, row_bytes)?,
+                target_hiddens_f32.slice(next_off, row_bytes)?,
+            )?;
+            sess.has_pending_h = true;
+        }
+        Ok(())
+    }
+
+    /// Absorbs one batched 1-token-per-session decode pass into MTP KV caches.
+    pub(crate) fn absorb_decode_batch(
+        &mut self,
+        sessions: &[SessionId],
+        embeds_f32: DeviceView<'_>,
+        target_hiddens_f32: DeviceView<'_>,
+    ) -> CoreResult<()> {
+        let dim = self.cfg.dim;
+        let row_bytes = u64::from(dim) * 4;
+        let mut absorbing: Vec<(usize, SessionId, u32)> = Vec::new();
+        for (idx, &session) in sessions.iter().enumerate() {
+            let s = self
+                .sessions
+                .get(&session)
+                .ok_or(CoreError::UnknownSession(session))?;
+            if s.has_pending_h {
+                absorbing.push((idx, session, s.pos));
+            }
+        }
+
+        if !absorbing.is_empty() {
+            if self.caps.batched_sessions && absorbing.len() > 1 {
+                let n_abs =
+                    u32::try_from(absorbing.len()).map_err(|_| CoreError::InvalidValue {
+                        key: "absorbing",
+                        value: "absorbing session count exceeds u32".to_owned(),
+                    })?;
+                let mut kv_caps = Vec::with_capacity(absorbing.len());
+                let mut abs_sessions = Vec::with_capacity(absorbing.len());
+                for &(_idx, session, cur_pos) in &absorbing {
+                    kv_caps.push(self.ensure_session_kv(session, cur_pos + 1)?);
+                    abs_sessions.push(session);
+                }
+                self.ensure_scratch(n_abs)?;
+                self.scratch.ensure_batch_cap(
+                    &self.backend,
+                    &self.mtp,
+                    self.weights.layers.len(),
+                    n_abs,
+                    n_abs,
+                )?;
+                self.pack_layer_ptrs(&abs_sessions)?;
+
+                let mut row_meta_host = Vec::with_capacity(absorbing.len());
+                for (s_idx, &(row_idx, session, cur_pos)) in absorbing.iter().enumerate() {
+                    let pending_view = self
+                        .sessions
+                        .get(&session)
+                        .ok_or(CoreError::UnknownSession(session))?
+                        .pending_h
+                        .view();
+                    self.backend.copy_d2d(
+                        self.scratch
+                            .absorb_embeds
+                            .view()
+                            .slice((s_idx as u64) * row_bytes, row_bytes)?,
+                        embeds_f32.slice((row_idx as u64) * row_bytes, row_bytes)?,
+                    )?;
+                    self.backend.copy_d2d(
+                        self.scratch
+                            .absorb_hiddens
+                            .view()
+                            .slice((s_idx as u64) * row_bytes, row_bytes)?,
+                        pending_view.slice(0, row_bytes)?,
+                    )?;
+                    row_meta_host.push(BatchRowMeta {
+                        sess_idx: u32::try_from(s_idx).expect("n_abs validated <= u32"),
+                        pos: cur_pos,
+                        kv_cap: kv_caps[s_idx],
+                        row_in_sess: 0,
+                    });
+                }
+                let row_meta_buf = self
+                    .scratch
+                    .batch_row_meta
+                    .as_ref()
+                    .expect("allocated by ensure_batch_cap");
+                self.backend.copy_h2d(
+                    row_meta_buf
+                        .slice(0, (row_meta_host.len() * size_of::<BatchRowMeta>()) as u64)?,
+                    cast_slice(&row_meta_host),
+                )?;
+                self.run_forward_batched(&abs_sessions, &row_meta_host, false)?;
+                for &(_idx, session, cur_pos) in &absorbing {
+                    if let Some(sess) = self.sessions.get_mut(&session) {
+                        sess.pos = cur_pos + 1;
+                    }
+                }
+            } else {
+                for (row_idx, &session) in sessions.iter().enumerate() {
+                    let off = (row_idx as u64) * row_bytes;
+                    self.absorb_after_target_pass(
+                        session,
+                        embeds_f32.slice(off, row_bytes)?,
+                        target_hiddens_f32.slice(off, row_bytes)?,
+                        1,
+                    )?;
+                }
+                return Ok(());
+            }
+        }
+
+        for (row_idx, &session) in sessions.iter().enumerate() {
+            let off = (row_idx as u64) * row_bytes;
+            let sess = self
+                .sessions
+                .get_mut(&session)
+                .ok_or(CoreError::UnknownSession(session))?;
+            self.backend.copy_d2d(
+                sess.pending_h.view().slice(0, row_bytes)?,
+                target_hiddens_f32.slice(off, row_bytes)?,
+            )?;
+            sess.has_pending_h = true;
+        }
+        Ok(())
+    }
+
+    fn pack_layer_ptrs(&self, sessions: &[SessionId]) -> CoreResult<()> {
+        let pack = self.backend.as_pointers().ok_or(CoreError::Unsupported {
+            what: "PointerPack for batched MTP",
+            backend: "nemochonk",
+        })?;
+        let n_layers = self.weights.layers.len();
+        let n_sess = sessions.len();
+        let mut views = Vec::with_capacity(n_layers * 2 * n_sess);
+        for layer_idx in 0..n_layers {
+            for &sid in sessions {
+                let s = self
+                    .sessions
+                    .get(&sid)
+                    .ok_or(CoreError::UnknownSession(sid))?;
+                views.push(s.layers[layer_idx].kv_cache.view());
+            }
+            for &sid in sessions {
+                let s = self
+                    .sessions
+                    .get(&sid)
+                    .ok_or(CoreError::UnknownSession(sid))?;
+                views.push(s.layers[layer_idx].idx_k_cache.view());
+            }
+        }
+        let ptrs_buf = self
+            .scratch
+            .batch_ptrs
+            .as_ref()
+            .expect("allocated by ensure_batch_cap");
+        let want_bytes = (views.len() as u64) * shiso_core::DEVICE_POINTER_BYTES;
+        pack.pack_pointers(ptrs_buf.slice(0, want_bytes)?, &views)
+    }
+
+    fn run_forward_batched(
+        &mut self,
+        sessions: &[SessionId],
+        row_meta_host: &[BatchRowMeta],
+        draft_step: bool,
+    ) -> CoreResult<()> {
+        let rows = u32::try_from(row_meta_host.len()).map_err(|_| CoreError::InvalidValue {
+            key: "rows",
+            value: "row count exceeds u32".to_owned(),
+        })?;
+        let d = self.cfg.dim;
+        let eps = self.cfg.norm_eps;
+
+        let (embed_view, hidden_view) = if draft_step {
+            (
+                self.scratch.step_embed.view(),
+                self.scratch.step_hidden.view(),
+            )
+        } else {
+            (
+                self.scratch.absorb_embeds.view(),
+                self.scratch.absorb_hiddens.view(),
+            )
+        };
+        if let (Some(norm_e), Some(norm_h)) = (&self.weights.norm_e, &self.weights.norm_h) {
+            ops::mtp_fuse_norm(
+                self.backend.as_ref(),
+                NormArgs { rows, dim: d, eps },
+                &MtpFuseNormViews {
+                    embed: embed_view,
+                    hidden: hidden_view,
+                    norm_e: norm_e.view(),
+                    norm_h: norm_h.view(),
+                    out: self.scratch.fused.view(),
+                },
+            )?;
+        } else {
+            let row_bytes = u64::from(d) * 4;
+            for r in 0..u64::from(rows) {
+                self.backend.copy_d2d(
+                    self.scratch
+                        .fused
+                        .view()
+                        .slice(r * 2 * row_bytes, row_bytes)?,
+                    embed_view.slice(r * row_bytes, row_bytes)?,
+                )?;
+                self.backend.copy_d2d(
+                    self.scratch
+                        .fused
+                        .view()
+                        .slice((r * 2 + 1) * row_bytes, row_bytes)?,
+                    hidden_view.slice(r * row_bytes, row_bytes)?,
+                )?;
+            }
+        }
+        self.mtp_linear(
+            LinearArgs {
+                rows,
+                in_dim: 2 * d,
+                out_dim: d,
+            },
+            self.scratch.fused.view(),
+            self.weights.linear.view(),
+            self.scratch.residual.view(),
+        )?;
+
+        let n_layers = self.weights.layers.len();
+        for layer_idx in 0..n_layers {
+            let need_layer_out = draft_step || layer_idx + 1 < n_layers;
+            self.run_mtp_layer_batched(sessions, row_meta_host, layer_idx, need_layer_out)?;
+        }
+
+        if draft_step {
+            ops::rmsnorm_bf16(
+                self.backend.as_ref(),
+                NormArgs { rows, dim: d, eps },
+                self.scratch.residual.view(),
+                self.weights.final_norm.view(),
+                self.scratch.step_out_h.view(),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn run_mtp_layer_batched(
+        &mut self,
+        sessions: &[SessionId],
+        row_meta_host: &[BatchRowMeta],
+        layer_idx: usize,
+        need_layer_out: bool,
+    ) -> CoreResult<()> {
+        let rows = u32::try_from(row_meta_host.len()).map_err(|_| CoreError::InvalidValue {
+            key: "rows",
+            value: "row count exceeds u32".to_owned(),
+        })?;
+        let d = self.cfg.dim;
+        let eps = self.cfg.norm_eps;
+        let count = rows * d;
+        let row_bytes = u64::from(d) * 4;
+
+        let mut forked_moe_side = false;
+        if need_layer_out && self.mtp.shortcut_moe {
+            if rows <= 4
+                && self.caps.fused_mega
+                && self.caps.linear_v8
+                && let MtpFfnWeights::Moe(moe_w) = &self.weights.layers[layer_idx].ffn
+                && let Some(sc_norm) = &moe_w.shortcut_pre_norm
+                && let Some(compacted) = moe_w.bank.compacted()
+                && let Some(moe_cfg) = &self.cfg.moe
+                && moe_cfg.expert_latent_dim <= 768
+                && moe_cfg.expert_latent_dim.is_multiple_of(32)
+            {
+                let ne = moe_cfg.num_experts;
+                let top_k = moe_cfg.num_experts_per_tok;
+                let ld = moe_cfg.expert_latent_dim;
+                let eh = moe_cfg.expert_hidden_dim;
+                let total_pairs = rows * top_k;
+                let max_items = total_pairs.min(ne + total_pairs / 8).max(1);
+                let k_splits = if rows == 1 {
+                    MOE_W1W2_K_SPLITS_MAX
+                } else {
+                    6u32.min(MOE_W1W2_K_SPLITS_MAX)
+                };
+                ops::rmsnorm_bf16(
+                    self.backend.as_ref(),
+                    NormArgs { rows, dim: d, eps },
+                    self.scratch.residual.view(),
+                    sc_norm.view(),
+                    self.scratch.routed_in.view(),
+                )?;
+                self.backend.fork()?;
+                ops::linear_bf16_split2(
+                    self.backend.as_ref(),
+                    LinearSplit2Args {
+                        rows,
+                        in_dim: d,
+                        d0: ne,
+                        d1: ld,
+                    },
+                    self.scratch.routed_in.view(),
+                    moe_w.w_gate_down.view(),
+                    self.scratch.router_logits.view(),
+                    self.scratch.moe_latent_in.view(),
+                )?;
+                ops::moe_route_sigmoid_bias(
+                    self.backend.as_ref(),
+                    MoeRouteArgs {
+                        rows,
+                        n_experts: ne,
+                        top_k,
+                        routed_scale: moe_cfg.routed_scale,
+                    },
+                    self.scratch.router_logits.view(),
+                    moe_w.router_biases.view(),
+                    self.scratch.topk_ids.view(),
+                    self.scratch.topk_weights.view(),
+                )?;
+                ops::moe_plan_groups(
+                    self.backend.as_ref(),
+                    MoePlanArgs {
+                        rows,
+                        top_k,
+                        n_experts: ne,
+                        max_items,
+                    },
+                    self.scratch.topk_ids.view(),
+                    self.scratch.moe_sorted_pairs.view(),
+                    self.scratch.moe_work_items.view(),
+                    self.scratch.moe_num_items.view(),
+                )?;
+                ops::moe_mxfp4_w1w2_fused(
+                    self.backend.as_ref(),
+                    MoeW1W2FusedArgs {
+                        rows,
+                        top_k,
+                        in_dim: ld,
+                        out_dim: ld,
+                        orig_k_blocks: eh / 32,
+                        k_splits,
+                        clamp_scale: self.cfg.clamped_relu2_scale,
+                    },
+                    max_items,
+                    &MoeW1W2FusedViews {
+                        input: self.scratch.moe_latent_in.view(),
+                        w1_compact: compacted.w1_compact.view(),
+                        s1_compact: compacted.s1_compact.view(),
+                        w2_col: compacted.w2_col.view(),
+                        s2_blk: compacted.s2_blk.view(),
+                        live_blk_idx: compacted.live_blk_idx.view(),
+                        meta: compacted.meta.view(),
+                        sorted_pairs: self.scratch.moe_sorted_pairs.view(),
+                        items: self.scratch.moe_work_items.view(),
+                        num_items: self.scratch.moe_num_items.view(),
+                        slots_part: self.scratch.moe_w2_slots.view(),
+                    },
+                )?;
+                ops::moe_reduce_topk_split(
+                    self.backend.as_ref(),
+                    MoeReduceSplitArgs {
+                        rows,
+                        top_k,
+                        dim: ld,
+                        k_splits,
+                    },
+                    self.scratch.moe_w2_slots.view(),
+                    self.scratch.topk_weights.view(),
+                    self.scratch.moe_latent_out.view(),
+                )?;
+                self.backend.resume()?;
+                forked_moe_side = true;
+            } else {
+                self.backend.copy_d2d(
+                    self.scratch
+                        .shortcut_in
+                        .view()
+                        .slice(0, u64::from(rows) * row_bytes)?,
+                    self.scratch
+                        .residual
+                        .view()
+                        .slice(0, u64::from(rows) * row_bytes)?,
+                )?;
+            }
+        }
+
+        ops::rmsnorm_bf16(
+            self.backend.as_ref(),
+            NormArgs { rows, dim: d, eps },
+            self.scratch.residual.view(),
+            self.weights.layers[layer_idx].attn_norm.view(),
+            self.scratch.normed.view(),
+        )?;
+
+        self.run_mtp_sparse_mqa_batched(sessions, row_meta_host, layer_idx, need_layer_out)?;
+
+        if !need_layer_out {
+            return Ok(());
+        }
+
+        ops::add_f32(
+            self.backend.as_ref(),
+            count,
+            self.scratch.residual.view(),
+            self.scratch.mqa_proj_out.view(),
+            self.scratch.residual.view(),
+        )?;
+        ops::rmsnorm_bf16(
+            self.backend.as_ref(),
+            NormArgs { rows, dim: d, eps },
+            self.scratch.residual.view(),
+            self.weights.layers[layer_idx].ffn_norm.view(),
+            self.scratch.normed.view(),
+        )?;
+
+        match &self.weights.layers[layer_idx].ffn {
+            MtpFfnWeights::Dense(dense) => {
+                let h = self.cfg.hidden_dim;
+                self.mtp_linear(
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim: h,
+                    },
+                    self.scratch.normed.view(),
+                    dense.w1.view(),
+                    self.scratch.ffn_hidden.view(),
+                )?;
+                ops::clamped_relu2_f32(
+                    self.backend.as_ref(),
+                    rows * h,
+                    self.cfg.clamped_relu2_scale,
+                    self.scratch.ffn_hidden.view(),
+                    self.scratch.ffn_hidden.view(),
+                )?;
+                self.mtp_linear(
+                    LinearArgs {
+                        rows,
+                        in_dim: h,
+                        out_dim: d,
+                    },
+                    self.scratch.ffn_hidden.view(),
+                    dense.w2.view(),
+                    self.scratch.ffn_out.view(),
+                )?;
+                ops::add_f32(
+                    self.backend.as_ref(),
+                    count,
+                    self.scratch.residual.view(),
+                    self.scratch.ffn_out.view(),
+                    self.scratch.residual.view(),
+                )?;
+            }
+            MtpFfnWeights::Moe(moe_w) => {
+                let moe_cfg = self
+                    .cfg
+                    .moe
+                    .as_ref()
+                    .ok_or_else(|| CoreError::ConfigMissing {
+                        key: "moe".to_owned(),
+                    })?;
+                let eh = moe_cfg.expert_hidden_dim;
+                let ld = moe_cfg.expert_latent_dim;
+                if forked_moe_side {
+                    ops::linear_bf16_v8_relu2(
+                        self.backend.as_ref(),
+                        LinearRelu2Args {
+                            rows,
+                            in_dim: d,
+                            out_dim: eh,
+                            clamp_scale: self.cfg.clamped_relu2_scale,
+                        },
+                        self.scratch.normed.view(),
+                        moe_w.shared_w1.view(),
+                        self.scratch.ffn_hidden.view(),
+                    )?;
+                    self.mtp_linear(
+                        LinearArgs {
+                            rows,
+                            in_dim: eh,
+                            out_dim: d,
+                        },
+                        self.scratch.ffn_hidden.view(),
+                        moe_w.shared_w2.view(),
+                        self.scratch.ffn_out.view(),
+                    )?;
+                    self.backend.join()?;
+                    ops::rmsnorm_bf16(
+                        self.backend.as_ref(),
+                        NormArgs { rows, dim: ld, eps },
+                        self.scratch.moe_latent_out.view(),
+                        moe_w.routed_expert_norm.view(),
+                        self.scratch.moe_latent_normed.view(),
+                    )?;
+                    self.mtp_linear(
+                        LinearArgs {
+                            rows,
+                            in_dim: ld,
+                            out_dim: d,
+                        },
+                        self.scratch.moe_latent_normed.view(),
+                        moe_w.up_proj.view(),
+                        self.scratch.moe_routed_out.view(),
+                    )?;
+                    ops::add3_f32(
+                        self.backend.as_ref(),
+                        count,
+                        self.scratch.residual.view(),
+                        self.scratch.moe_routed_out.view(),
+                        self.scratch.ffn_out.view(),
+                        self.scratch.residual.view(),
+                    )?;
+                    return Ok(());
+                }
+                if let Some(sc_norm) = &moe_w.shortcut_pre_norm {
+                    ops::rmsnorm_bf16(
+                        self.backend.as_ref(),
+                        NormArgs { rows, dim: d, eps },
+                        self.scratch.shortcut_in.view(),
+                        sc_norm.view(),
+                        self.scratch.routed_in.view(),
+                    )?;
+                } else {
+                    self.backend.copy_d2d(
+                        self.scratch
+                            .routed_in
+                            .view()
+                            .slice(0, u64::from(rows) * row_bytes)?,
+                        self.scratch
+                            .normed
+                            .view()
+                            .slice(0, u64::from(rows) * row_bytes)?,
+                    )?;
+                }
+                self.mtp_linear(
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim: eh,
+                    },
+                    self.scratch.normed.view(),
+                    moe_w.shared_w1.view(),
+                    self.scratch.ffn_hidden.view(),
+                )?;
+                ops::clamped_relu2_f32(
+                    self.backend.as_ref(),
+                    rows * eh,
+                    self.cfg.clamped_relu2_scale,
+                    self.scratch.ffn_hidden.view(),
+                    self.scratch.ffn_hidden.view(),
+                )?;
+                self.mtp_linear(
+                    LinearArgs {
+                        rows,
+                        in_dim: eh,
+                        out_dim: d,
+                    },
+                    self.scratch.ffn_hidden.view(),
+                    moe_w.shared_w2.view(),
+                    self.scratch.ffn_out.view(),
+                )?;
+                let ne = moe_cfg.num_experts;
+                let top_k = moe_cfg.num_experts_per_tok;
+                if rows <= 4 && self.caps.linear_v8 {
+                    ops::linear_bf16_split2(
+                        self.backend.as_ref(),
+                        LinearSplit2Args {
+                            rows,
+                            in_dim: d,
+                            d0: ne,
+                            d1: ld,
+                        },
+                        self.scratch.routed_in.view(),
+                        moe_w.w_gate_down.view(),
+                        self.scratch.router_logits.view(),
+                        self.scratch.moe_latent_in.view(),
+                    )?;
+                } else {
+                    ops::linear_bf16_direct(
+                        self.backend.as_ref(),
+                        LinearArgs {
+                            rows,
+                            in_dim: d,
+                            out_dim: ne,
+                        },
+                        self.scratch.routed_in.view(),
+                        moe_w.gate_down_slice(0)?,
+                        self.scratch.router_logits.view(),
+                    )?;
+                    self.mtp_linear(
+                        LinearArgs {
+                            rows,
+                            in_dim: d,
+                            out_dim: ld,
+                        },
+                        self.scratch.routed_in.view(),
+                        moe_w.gate_down_slice(1)?,
+                        self.scratch.moe_latent_in.view(),
+                    )?;
+                }
+                ops::moe_route_sigmoid_bias(
+                    self.backend.as_ref(),
+                    MoeRouteArgs {
+                        rows,
+                        n_experts: ne,
+                        top_k,
+                        routed_scale: moe_cfg.routed_scale,
+                    },
+                    self.scratch.router_logits.view(),
+                    moe_w.router_biases.view(),
+                    self.scratch.topk_ids.view(),
+                    self.scratch.topk_weights.view(),
+                )?;
+                let w1_args = MoeW1Args {
+                    rows,
+                    top_k,
+                    in_dim: ld,
+                    out_dim: eh,
+                    clamp_scale: self.cfg.clamped_relu2_scale,
+                };
+                let w2_args = MoeW2Args {
+                    rows,
+                    top_k,
+                    in_dim: eh,
+                    out_dim: ld,
+                };
+                if let Some(compacted) = moe_w.bank.compacted()
+                    && self.caps.moe_compact_sparse
+                {
+                    let total_pairs = rows * top_k;
+                    let max_items = total_pairs.min(ne + total_pairs / 8).max(1);
+                    let mask_words = eh.div_ceil(32);
+                    ops::moe_plan_groups(
+                        self.backend.as_ref(),
+                        MoePlanArgs {
+                            rows,
+                            top_k,
+                            n_experts: ne,
+                            max_items,
+                        },
+                        self.scratch.topk_ids.view(),
+                        self.scratch.moe_sorted_pairs.view(),
+                        self.scratch.moe_work_items.view(),
+                        self.scratch.moe_num_items.view(),
+                    )?;
+                    ops::moe_mxfp4_w1_compact_grouped(
+                        self.backend.as_ref(),
+                        MoeW1CompactArgs {
+                            rows,
+                            top_k,
+                            in_dim: ld,
+                            max_out_dim: eh,
+                            mask_words,
+                            clamp_scale: self.cfg.clamped_relu2_scale,
+                        },
+                        compacted.max_live,
+                        max_items,
+                        &MoeW1CompactViews {
+                            input: self.scratch.moe_latent_in.view(),
+                            w1_compact: compacted.w1_compact.view(),
+                            s1_compact: compacted.s1_compact.view(),
+                            meta: compacted.meta.view(),
+                            sorted_pairs: self.scratch.moe_sorted_pairs.view(),
+                            items: self.scratch.moe_work_items.view(),
+                            num_items: self.scratch.moe_num_items.view(),
+                            act_out: self.scratch.moe_act.view(),
+                            act_mask: self.scratch.moe_act_mask.view(),
+                        },
+                    )?;
+                    ops::moe_mxfp4_w2_colmajor_sparse(
+                        self.backend.as_ref(),
+                        MoeW2SparseArgs {
+                            rows,
+                            top_k,
+                            max_in_dim: eh,
+                            out_dim: ld,
+                            orig_k_blocks: eh / 32,
+                            mask_words,
+                        },
+                        max_items,
+                        &MoeW2SparseViews {
+                            act: self.scratch.moe_act.view(),
+                            act_mask: self.scratch.moe_act_mask.view(),
+                            w2_col: compacted.w2_col.view(),
+                            s2_blk: compacted.s2_blk.view(),
+                            live_blk_idx: compacted.live_blk_idx.view(),
+                            meta: compacted.meta.view(),
+                            sorted_pairs: self.scratch.moe_sorted_pairs.view(),
+                            items: self.scratch.moe_work_items.view(),
+                            num_items: self.scratch.moe_num_items.view(),
+                            slots_out: self.scratch.moe_w2_slots.view(),
+                        },
+                    )?;
+                } else {
+                    let ([w1, s1, w2, s2], _) = moe_w.bank.prepare(
+                        self.backend.as_ref(),
+                        self.scratch.topk_ids.view(),
+                        rows * top_k,
+                        ne,
+                    )?;
+                    ops::moe_mxfp4_w1(
+                        self.backend.as_ref(),
+                        w1_args,
+                        self.scratch.moe_latent_in.view(),
+                        w1,
+                        s1,
+                        self.scratch.topk_ids.view(),
+                        self.scratch.moe_act.view(),
+                    )?;
+                    ops::moe_mxfp4_w2(
+                        self.backend.as_ref(),
+                        w2_args,
+                        self.scratch.moe_act.view(),
+                        w2,
+                        s2,
+                        self.scratch.topk_ids.view(),
+                        self.scratch.moe_w2_slots.view(),
+                    )?;
+                }
+                ops::moe_reduce_topk(
+                    self.backend.as_ref(),
+                    w2_args,
+                    self.scratch.moe_w2_slots.view(),
+                    self.scratch.topk_weights.view(),
+                    self.scratch.moe_latent_out.view(),
+                )?;
+                ops::rmsnorm_bf16(
+                    self.backend.as_ref(),
+                    NormArgs { rows, dim: ld, eps },
+                    self.scratch.moe_latent_out.view(),
+                    moe_w.routed_expert_norm.view(),
+                    self.scratch.moe_latent_normed.view(),
+                )?;
+                self.mtp_linear(
+                    LinearArgs {
+                        rows,
+                        in_dim: ld,
+                        out_dim: d,
+                    },
+                    self.scratch.moe_latent_normed.view(),
+                    moe_w.up_proj.view(),
+                    self.scratch.moe_routed_out.view(),
+                )?;
+                ops::add3_f32(
+                    self.backend.as_ref(),
+                    count,
+                    self.scratch.residual.view(),
+                    self.scratch.moe_routed_out.view(),
+                    self.scratch.ffn_out.view(),
+                    self.scratch.residual.view(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run_mtp_sparse_mqa_batched(
+        &mut self,
+        sessions: &[SessionId],
+        row_meta_host: &[BatchRowMeta],
+        layer_idx: usize,
+        need_attn_out: bool,
+    ) -> CoreResult<()> {
+        let rows = u32::try_from(row_meta_host.len()).map_err(|_| CoreError::InvalidValue {
+            key: "rows",
+            value: "row count exceeds u32".to_owned(),
+        })?;
+        let d = self.cfg.dim;
+        let q_dim = self.cfg.n_heads * self.cfg.head_dim;
+        let kv_dim = self.cfg.n_kv_heads * self.cfg.head_dim;
+        let dsa = &self.mtp.dsa;
+        let idx_h = dsa.n_heads;
+        let idx_d = dsa.head_dim;
+        let w = &self.weights.layers[layer_idx].attn;
+
+        let fused_qkv = rows <= 4 && self.caps.linear_v8 && need_attn_out;
+        if fused_qkv {
+            ops::linear_bf16_split4(
+                self.backend.as_ref(),
+                LinearSplit4Args {
+                    rows,
+                    in_dim: d,
+                    d0: q_dim,
+                    d1: kv_dim,
+                    d2: kv_dim,
+                    d3: idx_d,
+                },
+                self.scratch.normed.view(),
+                w.w_in.view(),
+                &Split4Views {
+                    o0: self.scratch.mqa_q.view(),
+                    o1: self.scratch.mqa_k.view(),
+                    o2: self.scratch.mqa_v.view(),
+                    o3: self.scratch.idx_k.view(),
+                },
+            )?;
+        } else {
+            self.mtp_linear(
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: kv_dim,
+                },
+                self.scratch.normed.view(),
+                w.in_slice(1)?,
+                self.scratch.mqa_k.view(),
+            )?;
+            self.mtp_linear(
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: kv_dim,
+                },
+                self.scratch.normed.view(),
+                w.in_slice(2)?,
+                self.scratch.mqa_v.view(),
+            )?;
+            self.mtp_linear(
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: idx_d,
+                },
+                self.scratch.normed.view(),
+                w.in_slice(3)?,
+                self.scratch.idx_k.view(),
+            )?;
+        }
+
+        let ptr_stride = (sessions.len() as u64) * shiso_core::DEVICE_POINTER_BYTES;
+        let ptrs_buf = self
+            .scratch
+            .batch_ptrs
+            .as_ref()
+            .expect("allocated by ensure_batch_cap");
+        let kv_ptrs = ptrs_buf.slice((layer_idx as u64) * 2 * ptr_stride, ptr_stride)?;
+        let idx_k_ptrs = ptrs_buf.slice(((layer_idx as u64) * 2 + 1) * ptr_stride, ptr_stride)?;
+        let row_meta = self
+            .scratch
+            .batch_row_meta
+            .as_ref()
+            .expect("allocated by ensure_batch_cap")
+            .view();
+
+        let kv_args = KvWriteBatchArgs {
+            rows,
+            head_dim: self.cfg.head_dim,
+            eps: 0.0,
+            amax_floor: 0.0,
+        };
+        if dsa.fp8_kv_cache {
+            ops::mqa_fp8_kv_write_batch(
+                self.backend.as_ref(),
+                kv_args,
+                row_meta,
+                self.scratch.mqa_k.view(),
+                self.scratch.mqa_v.view(),
+                kv_ptrs,
+            )?;
+        } else {
+            ops::mqa_bf16_kv_write_batch(
+                self.backend.as_ref(),
+                kv_args,
+                row_meta,
+                self.scratch.mqa_k.view(),
+                self.scratch.mqa_v.view(),
+                kv_ptrs,
+            )?;
+        }
+        ops::idx_k_cache_write_batch(
+            self.backend.as_ref(),
+            KvWriteBatchArgs {
+                rows,
+                head_dim: idx_d,
+                eps: dsa.norm_eps,
+                amax_floor: DSA_IDX_AMAX_FLOOR,
+            },
+            row_meta,
+            self.scratch.idx_k.view(),
+            w.indexer.k_norm_w.view(),
+            w.indexer.k_norm_b.view(),
+            idx_k_ptrs,
+        )?;
+
+        if !need_attn_out {
+            return Ok(());
+        }
+
+        if !fused_qkv {
+            self.mtp_linear(
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: q_dim,
+                },
+                self.scratch.normed.view(),
+                w.in_slice(0)?,
+                self.scratch.mqa_q.view(),
+            )?;
+        }
+
+        let max_seq_len = row_meta_host.iter().map(|rm| rm.pos + 1).max().unwrap_or(0);
+        if max_seq_len > dsa.topk {
+            ops::layernorm_bf16(
+                self.backend.as_ref(),
+                NormArgs {
+                    rows,
+                    dim: d,
+                    eps: dsa.norm_eps,
+                },
+                self.scratch.normed.view(),
+                w.indexer.q_input_norm_w.view(),
+                w.indexer.q_input_norm_b.view(),
+                self.scratch.idx_q_in.view(),
+            )?;
+            self.mtp_linear(
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: idx_h * idx_d,
+                },
+                self.scratch.idx_q_in.view(),
+                w.indexer.wq_b.view(),
+                self.scratch.idx_q.view(),
+            )?;
+            self.mtp_linear(
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: idx_h,
+                },
+                self.scratch.normed.view(),
+                w.indexer.weights_proj.view(),
+                self.scratch.idx_w_raw.view(),
+            )?;
+            let weights_scale = (idx_d as f32).powf(-0.5) * (idx_h as f32).powf(-0.5);
+            ops::idx_q_quant(
+                self.backend.as_ref(),
+                IdxQQuantArgs {
+                    rows,
+                    n_heads: idx_h,
+                    head_dim: idx_d,
+                    weights_scale,
+                    amax_floor: DSA_IDX_AMAX_FLOOR,
+                },
+                self.scratch.idx_q.view(),
+                self.scratch.idx_w_raw.view(),
+                self.scratch.idx_q_fp8.view(),
+                self.scratch.idx_w_scaled.view(),
+            )?;
+
+            let score_stride = max_seq_len;
+            self.scratch
+                .ensure_idx_scores(&self.backend, u64::from(rows) * u64::from(score_stride) * 4)?;
+            if max_seq_len > IDX_TOPK_MULTIBLOCK_MIN_SEQ {
+                self.scratch.ensure_idx_mb(&self.backend, 1)?;
+            }
+            let scores_view = self
+                .scratch
+                .idx_scores
+                .as_ref()
+                .expect("allocated by ensure_idx_scores")
+                .view();
+            let ptrs_buf = self
+                .scratch
+                .batch_ptrs
+                .as_ref()
+                .expect("allocated by ensure_batch_cap");
+            let idx_k_ptrs =
+                ptrs_buf.slice(((layer_idx as u64) * 2 + 1) * ptr_stride, ptr_stride)?;
+            let row_meta = self
+                .scratch
+                .batch_row_meta
+                .as_ref()
+                .expect("allocated by ensure_batch_cap")
+                .view();
+            ops::idx_scores_batch(
+                self.backend.as_ref(),
+                IdxScoresBatchArgs {
+                    rows,
+                    n_heads: idx_h,
+                    head_dim: idx_d,
+                    topk: dsa.topk,
+                    score_stride,
+                },
+                row_meta,
+                self.scratch.idx_q_fp8.view(),
+                self.scratch.idx_w_scaled.view(),
+                idx_k_ptrs,
+                scores_view,
+            )?;
+            if max_seq_len <= IDX_TOPK_MULTIBLOCK_MIN_SEQ {
+                ops::idx_topk_select_batch(
+                    self.backend.as_ref(),
+                    IdxTopkBatchArgs {
+                        rows,
+                        score_stride,
+                        topk: dsa.topk,
+                    },
+                    row_meta,
+                    scores_view,
+                    self.scratch.idx_topk.view(),
+                )?;
+            } else {
+                let hist_view = self
+                    .scratch
+                    .idx_mb_hist
+                    .as_ref()
+                    .expect("allocated by ensure_idx_mb")
+                    .view();
+                let meta_view = self
+                    .scratch
+                    .idx_mb_meta
+                    .as_ref()
+                    .expect("allocated by ensure_idx_mb")
+                    .view();
+                let score_row_bytes = u64::from(score_stride) * 4;
+                let topk_row_bytes = u64::from(dsa.topk) * 4;
+                for (r, rm) in row_meta_host.iter().enumerate() {
+                    let seq_len = rm.pos + 1;
+                    if seq_len <= dsa.topk {
+                        continue;
+                    }
+                    let s_row = scores_view.slice((r as u64) * score_row_bytes, score_row_bytes)?;
+                    let t_row = self
+                        .scratch
+                        .idx_topk
+                        .view()
+                        .slice((r as u64) * topk_row_bytes, topk_row_bytes)?;
+                    let topk_args = IdxTopkArgs {
+                        rows: 1,
+                        pos0: rm.pos,
+                        score_stride,
+                        topk: dsa.topk,
+                    };
+                    if seq_len > IDX_TOPK_MULTIBLOCK_MIN_SEQ {
+                        ops::idx_topk_multiblock(
+                            self.backend.as_ref(),
+                            topk_args,
+                            &IdxTopkMbViews {
+                                scores: s_row,
+                                hist: hist_view,
+                                meta: meta_view,
+                                topk_out: t_row,
+                            },
+                        )?;
+                    } else {
+                        ops::idx_topk_select(self.backend.as_ref(), topk_args, s_row, t_row)?;
+                    }
+                }
+            }
+        }
+
+        let scale = (self.cfg.head_dim as f32).powf(-0.5);
+        let ptrs_buf = self
+            .scratch
+            .batch_ptrs
+            .as_ref()
+            .expect("allocated by ensure_batch_cap");
+        let kv_ptrs = ptrs_buf.slice((layer_idx as u64) * 2 * ptr_stride, ptr_stride)?;
+        let row_meta = self
+            .scratch
+            .batch_row_meta
+            .as_ref()
+            .expect("allocated by ensure_batch_cap")
+            .view();
+
+        if self.cfg.head_dim == 256 && self.cfg.n_heads <= 16 {
+            let attn_args = MqaAttnBatchArgs {
+                rows,
+                n_heads: self.cfg.n_heads,
+                head_dim: self.cfg.head_dim,
+                topk: dsa.topk,
+                scale,
+            };
+            if dsa.fp8_kv_cache {
+                ops::mqa_fp8_attn_sharedkv_batch(
+                    self.backend.as_ref(),
+                    attn_args,
+                    row_meta,
+                    self.scratch.mqa_q.view(),
+                    kv_ptrs,
+                    self.scratch.idx_topk.view(),
+                    self.scratch.mqa_attn_out.view(),
+                )?;
+            } else {
+                ops::mqa_bf16_attn_sharedkv_batch(
+                    self.backend.as_ref(),
+                    attn_args,
+                    row_meta,
+                    self.scratch.mqa_q.view(),
+                    kv_ptrs,
+                    self.scratch.idx_topk.view(),
+                    self.scratch.mqa_attn_out.view(),
+                )?;
+            }
+        } else {
+            let q_row_bytes = u64::from(q_dim) * 4;
+            let topk_row_bytes = u64::from(dsa.topk) * 4;
+            for (r, rm) in row_meta_host.iter().enumerate() {
+                let sid = sessions[rm.sess_idx as usize];
+                let kv_view = self
+                    .sessions
+                    .get(&sid)
+                    .ok_or(CoreError::UnknownSession(sid))?
+                    .layers[layer_idx]
+                    .kv_cache
+                    .view();
+                let attn_args = MqaAttnArgs {
+                    rows: 1,
+                    n_heads: self.cfg.n_heads,
+                    head_dim: self.cfg.head_dim,
+                    pos0: rm.pos,
+                    topk: dsa.topk,
+                    scale,
+                };
+                let q_r = self
+                    .scratch
+                    .mqa_q
+                    .slice((r as u64) * q_row_bytes, q_row_bytes)?;
+                let t_r = self
+                    .scratch
+                    .idx_topk
+                    .slice((r as u64) * topk_row_bytes, topk_row_bytes)?;
+                let o_r = self
+                    .scratch
+                    .mqa_attn_out
+                    .slice((r as u64) * q_row_bytes, q_row_bytes)?;
+                if dsa.fp8_kv_cache {
+                    ops::mqa_fp8_attn(self.backend.as_ref(), attn_args, q_r, kv_view, t_r, o_r)?;
+                } else {
+                    ops::mqa_bf16_attn(self.backend.as_ref(), attn_args, q_r, kv_view, t_r, o_r)?;
+                }
+            }
+        }
+
+        self.mtp_linear(
+            LinearArgs {
+                rows,
+                in_dim: q_dim,
+                out_dim: d,
+            },
+            self.scratch.mqa_attn_out.view(),
+            w.wo.view(),
+            self.scratch.mqa_proj_out.view(),
+        )
     }
 
     fn enqueue_q2_draft_chain(
