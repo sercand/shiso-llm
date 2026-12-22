@@ -45,6 +45,9 @@ pub struct FastCaps {
     /// Fused mega-kernels (single-launch W1+ReLU²+W2 MoE, fused layer-boundary BF16
     /// linear+ReLU²/wide-write/RMSNorm-up-wide-write).
     pub fused_mega: bool,
+    /// Cross-session batched stateful kernels (GDP, Sparse MQA, DSA indexer, and
+    /// batched Q4/Q1 LM head screening).
+    pub batched_sessions: bool,
 }
 
 impl FastCaps {
@@ -86,6 +89,26 @@ impl FastCaps {
                 && has("kernel_nemochonk_linear_bf16_v8_wide_write")
                 && has("kernel_nemochonk_moe_mxfp4_w1w2_fused")
                 && has("kernel_nemochonk_moe_reduce_topk_split"),
+            batched_sessions: backend.as_pointers().is_some()
+                && has("kernel_nemochonk_gdp_conv1d_silu_qkv_batch")
+                && has("kernel_nemochonk_gdp_recurrence_batch")
+                && has("kernel_nemochonk_mqa_fp8_kv_write_batch")
+                && has("kernel_nemochonk_mqa_bf16_kv_write_batch")
+                && has("kernel_nemochonk_idx_k_cache_write_batch")
+                && has("kernel_nemochonk_idx_scores_batch")
+                && has("kernel_nemochonk_idx_topk_select_batch")
+                && has("kernel_nemochonk_mqa_fp8_attn_sharedkv_batch")
+                && has("kernel_nemochonk_mqa_bf16_attn_sharedkv_batch")
+                && has("kernel_nemochonk_lm_head_q4_screen_batch")
+                && has("kernel_nemochonk_lm_head_q1_screen_batch")
+                && has("kernel_nemochonk_lm_head_q2_refine_p1_batch")
+                && has("kernel_nemochonk_lm_head_q2_refine_p2_batch")
+                && has("kernel_nemochonk_linear_bf16_v8_b16")
+                && has("kernel_nemochonk_linear_bf16_split6_b16")
+                && has("kernel_nemochonk_linear_bf16_split4_b16")
+                && has("kernel_nemochonk_linear_bf16_split2_b16")
+                && has("kernel_nemochonk_linear_bf16_v8_relu2_b16")
+                && has("kernel_nemochonk_linear_bf16_v8_wide_write_b16"),
         }
     }
 }
@@ -106,7 +129,10 @@ pub const MOE_W1W2_K_SPLITS_MAX: u32 = 8;
 pub const LM_XPACK_STRIDE_U32: u32 = 1280;
 
 /// Maximum per-row survivor capacity for exact Q4 Cauchy-Schwarz LM head refinement.
-pub const TARGET_Q4_SURVIVOR_CAP: u32 = 8192;
+pub const TARGET_Q4_SURVIVOR_CAP: u32 = 32_768;
+
+/// Maximum rows handled by the 16-row batched 8-warp streaming BF16 linear kernels.
+pub const V8_BATCH_MAX_ROWS: u32 = 16;
 
 /// Threshold above which BF16 linear projections dispatch to device BLAS when available.
 pub const BLAS_MIN_ROWS: u32 = 5;
@@ -2455,7 +2481,7 @@ pub struct LmHeadQ2DraftViews<'a> {
     pub step_tokens: DeviceView<'a>,
 }
 
-/// 8-warp streaming BF16 linear projection (`rows <= 4`).
+/// 8-warp streaming BF16 linear projection (`rows <= 16`).
 ///
 /// # Errors
 ///
@@ -2467,10 +2493,15 @@ pub fn linear_bf16_v8(
     w: DeviceView<'_>,
     out: DeviceView<'_>,
 ) -> CoreResult<()> {
+    let (kernel, tile_rows) = if args.rows <= 4 {
+        ("kernel_nemochonk_linear_bf16_v8", 4)
+    } else {
+        ("kernel_nemochonk_linear_bf16_v8_b16", 16)
+    };
     backend.run(
-        KernelRef::new(MODULE, "kernel_nemochonk_linear_bf16_v8"),
+        KernelRef::new(MODULE, kernel),
         &LaunchArgs::new(
-            Extent3::new(args.out_dim.div_ceil(8), args.rows.div_ceil(4), 1),
+            Extent3::new(args.out_dim.div_ceil(8), args.rows.div_ceil(tile_rows), 1),
             Extent3::linear(256),
             &[
                 KernelArg::Bytes(bytes_of(&args)),
@@ -2495,10 +2526,15 @@ pub fn linear_bf16_split6(
     outs: &Split6Views<'_>,
 ) -> CoreResult<()> {
     let total_out = args.d0 + args.d1 + args.d2 + args.d3 + args.d4 + args.d5;
+    let (kernel, tile_rows) = if args.rows <= 4 {
+        ("kernel_nemochonk_linear_bf16_split6", 4)
+    } else {
+        ("kernel_nemochonk_linear_bf16_split6_b16", 16)
+    };
     backend.run(
-        KernelRef::new(MODULE, "kernel_nemochonk_linear_bf16_split6"),
+        KernelRef::new(MODULE, kernel),
         &LaunchArgs::new(
-            Extent3::new(total_out.div_ceil(8), args.rows.div_ceil(4), 1),
+            Extent3::new(total_out.div_ceil(8), args.rows.div_ceil(tile_rows), 1),
             Extent3::linear(256),
             &[
                 KernelArg::Bytes(bytes_of(&args)),
@@ -2528,10 +2564,15 @@ pub fn linear_bf16_split4(
     outs: &Split4Views<'_>,
 ) -> CoreResult<()> {
     let total_out = args.d0 + args.d1 + args.d2 + args.d3;
+    let (kernel, tile_rows) = if args.rows <= 4 {
+        ("kernel_nemochonk_linear_bf16_split4", 4)
+    } else {
+        ("kernel_nemochonk_linear_bf16_split4_b16", 16)
+    };
     backend.run(
-        KernelRef::new(MODULE, "kernel_nemochonk_linear_bf16_split4"),
+        KernelRef::new(MODULE, kernel),
         &LaunchArgs::new(
-            Extent3::new(total_out.div_ceil(8), args.rows.div_ceil(4), 1),
+            Extent3::new(total_out.div_ceil(8), args.rows.div_ceil(tile_rows), 1),
             Extent3::linear(256),
             &[
                 KernelArg::Bytes(bytes_of(&args)),
@@ -2560,10 +2601,15 @@ pub fn linear_bf16_split2(
     o1: DeviceView<'_>,
 ) -> CoreResult<()> {
     let total_out = args.d0 + args.d1;
+    let (kernel, tile_rows) = if args.rows <= 4 {
+        ("kernel_nemochonk_linear_bf16_split2", 4)
+    } else {
+        ("kernel_nemochonk_linear_bf16_split2_b16", 16)
+    };
     backend.run(
-        KernelRef::new(MODULE, "kernel_nemochonk_linear_bf16_split2"),
+        KernelRef::new(MODULE, kernel),
         &LaunchArgs::new(
-            Extent3::new(total_out.div_ceil(8), args.rows.div_ceil(4), 1),
+            Extent3::new(total_out.div_ceil(8), args.rows.div_ceil(tile_rows), 1),
             Extent3::linear(256),
             &[
                 KernelArg::Bytes(bytes_of(&args)),
@@ -2952,6 +2998,22 @@ pub fn lm_head_q4_greedy(
     cap: u32,
     views: &LmHeadQ4GreedyViews<'_>,
 ) -> CoreResult<()> {
+    lm_head_q4_greedy_with_screen(
+        backend,
+        "kernel_nemochonk_lm_head_q4_screen",
+        args,
+        cap,
+        views,
+    )
+}
+
+fn lm_head_q4_greedy_with_screen(
+    backend: &dyn Backend,
+    screen_kernel: &'static str,
+    args: LmScreenArgs,
+    cap: u32,
+    views: &LmHeadQ4GreedyViews<'_>,
+) -> CoreResult<()> {
     backend.run(
         KernelRef::new(MODULE, "kernel_nemochonk_lm_head_prep_rows"),
         &LaunchArgs::new(
@@ -2968,7 +3030,7 @@ pub fn lm_head_q4_greedy(
         ),
     )?;
     backend.run(
-        KernelRef::new(MODULE, "kernel_nemochonk_lm_head_q4_screen"),
+        KernelRef::new(MODULE, screen_kernel),
         &LaunchArgs::new(
             Extent3::linear(args.vocab.div_ceil(8)),
             Extent3::linear(256),
@@ -3243,10 +3305,15 @@ pub fn linear_bf16_v8_relu2(
     w: DeviceView<'_>,
     out: DeviceView<'_>,
 ) -> CoreResult<()> {
+    let (kernel, tile_rows) = if args.rows <= 4 {
+        ("kernel_nemochonk_linear_bf16_v8_relu2", 4)
+    } else {
+        ("kernel_nemochonk_linear_bf16_v8_relu2_b16", 16)
+    };
     backend.run(
-        KernelRef::new(MODULE, "kernel_nemochonk_linear_bf16_v8_relu2"),
+        KernelRef::new(MODULE, kernel),
         &LaunchArgs::new(
-            Extent3::new(args.out_dim.div_ceil(8), args.rows.div_ceil(4), 1),
+            Extent3::new(args.out_dim.div_ceil(8), args.rows.div_ceil(tile_rows), 1),
             Extent3::linear(256),
             &[
                 KernelArg::Bytes(bytes_of(&args)),
@@ -3258,7 +3325,7 @@ pub fn linear_bf16_v8_relu2(
     )
 }
 
-/// 8-warp streaming BF16 linear projection + coalesced in-place wide residual stream write (`rows <= 4`).
+/// 8-warp streaming BF16 linear projection + coalesced in-place wide residual stream write (`rows <= 16`).
 ///
 /// # Errors
 ///
@@ -3270,10 +3337,15 @@ pub fn linear_bf16_v8_wide_write(
 ) -> CoreResult<()> {
     args.has_extra = u32::from(views.extra_update.is_some());
     let extra = views.extra_update.unwrap_or(views.x);
+    let (kernel, tile_rows) = if args.rows <= 4 {
+        ("kernel_nemochonk_linear_bf16_v8_wide_write", 4)
+    } else {
+        ("kernel_nemochonk_linear_bf16_v8_wide_write_b16", 16)
+    };
     backend.run(
-        KernelRef::new(MODULE, "kernel_nemochonk_linear_bf16_v8_wide_write"),
+        KernelRef::new(MODULE, kernel),
         &LaunchArgs::new(
-            Extent3::new(args.out_dim.div_ceil(8), args.rows.div_ceil(4), 1),
+            Extent3::new(args.out_dim.div_ceil(8), args.rows.div_ceil(tile_rows), 1),
             Extent3::linear(256),
             &[
                 KernelArg::Bytes(bytes_of(&args)),
@@ -3344,6 +3416,621 @@ pub fn moe_reduce_topk_split(
                 KernelArg::Buffer(slots_part),
                 KernelArg::Buffer(topk_weights),
                 KernelArg::Buffer(out),
+            ],
+        ),
+    )
+}
+
+// ---- Cross-Session Batched Stateful & Screened LM Head ABI -----------------
+
+/// Maximum rows screened per launch by [`lm_head_q4_greedy_batch`].
+pub const Q4_BATCH_MAX_ROWS: u32 = 16;
+
+/// Maximum rows screened per launch by [`lm_head_q1_draft_batch`].
+pub const Q1_BATCH_MAX_ROWS: u32 = 4;
+
+/// Per-session span metadata for cross-session batched kernels.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct BatchSessMeta {
+    /// First row index belonging to this session inside packed `[total_rows, ...]` buffers.
+    pub row_start: u32,
+    /// Number of consecutive rows belonging to this session.
+    pub row_len: u32,
+    /// Starting sequence position of `row_start`.
+    pub pos0: u32,
+    /// Allocated KV/indexer slot capacity for this session.
+    pub kv_cap: u32,
+}
+const _: () = assert!(size_of::<BatchSessMeta>() == 16);
+
+/// Per-row metadata for cross-session batched MQA and DSA indexer kernels.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct BatchRowMeta {
+    /// Session ordinal (`0..n_sessions`).
+    pub sess_idx: u32,
+    /// Absolute sequence position of this row (`pos0 + row_in_sess`).
+    pub pos: u32,
+    /// Allocated KV/indexer slot capacity for this row's session.
+    pub kv_cap: u32,
+    /// Row index within its session (`0..row_len`).
+    pub row_in_sess: u32,
+}
+const _: () = assert!(size_of::<BatchRowMeta>() == 16);
+
+/// Arguments for `kernel_nemochonk_gdp_conv1d_silu_qkv_batch`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct GdpConvQkvBatchArgs {
+    /// Number of active sessions in the batch.
+    pub n_sessions: u32,
+    /// Q channel count.
+    pub q_channels: u32,
+    /// K channel count.
+    pub k_channels: u32,
+    /// V channel count.
+    pub v_channels: u32,
+    /// Causal convolution width (`4`).
+    pub kernel_size: u32,
+    /// Non-zero to write post-row `0..row_len-2` lag snapshots per session.
+    pub save_snaps: u32,
+    /// Snapshot slot stride per session (`max_depth`).
+    pub snap_depth: u32,
+}
+const _: () = assert!(size_of::<GdpConvQkvBatchArgs>() == 28);
+
+/// Arguments for `kernel_nemochonk_gdp_recurrence_batch`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct GdpRecBatchArgs {
+    /// Number of active sessions in the batch.
+    pub n_sessions: u32,
+    /// Value head count.
+    pub n_heads: u32,
+    /// Q/K head width (`128`).
+    pub qk_dim: u32,
+    /// V head width (`64`).
+    pub v_dim: u32,
+    /// Householder updates per token (`3`).
+    pub num_householder: u32,
+    /// Non-zero to write post-row `0..row_len-2` state snapshots per session.
+    pub save_snaps: u32,
+    /// Snapshot slot stride per session (`max_depth`).
+    pub snap_depth: u32,
+    /// L2 norm epsilon (`1e-6`).
+    pub eps: f32,
+    /// Query scale (`qk_dim^-0.5`).
+    pub q_scale: f32,
+}
+const _: () = assert!(size_of::<GdpRecBatchArgs>() == 36);
+
+/// Arguments for batched KV and indexer K cache writes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct KvWriteBatchArgs {
+    /// Total packed rows across all sessions.
+    pub rows: u32,
+    /// Head width (`256` for MQA, `128` for indexer).
+    pub head_dim: u32,
+    /// LayerNorm epsilon (indexer K write only).
+    pub eps: f32,
+    /// FP8 amax floor.
+    pub amax_floor: f32,
+}
+const _: () = assert!(size_of::<KvWriteBatchArgs>() == 16);
+
+/// Arguments for `kernel_nemochonk_idx_scores_batch`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct IdxScoresBatchArgs {
+    /// Total packed rows across all sessions.
+    pub rows: u32,
+    /// Indexer head count.
+    pub n_heads: u32,
+    /// Indexer head dim (`128`).
+    pub head_dim: u32,
+    /// Sparse top-k threshold (`2048`); rows with `seq_len <= topk` are skipped.
+    pub topk: u32,
+    /// Row stride of `scores` (`max_seq_len` across the batch).
+    pub score_stride: u32,
+}
+const _: () = assert!(size_of::<IdxScoresBatchArgs>() == 20);
+
+/// Arguments for `kernel_nemochonk_idx_topk_select_batch`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct IdxTopkBatchArgs {
+    /// Total packed rows across all sessions.
+    pub rows: u32,
+    /// Row stride of `scores`.
+    pub score_stride: u32,
+    /// Number of selected keys (`2048`).
+    pub topk: u32,
+}
+const _: () = assert!(size_of::<IdxTopkBatchArgs>() == 12);
+
+/// Arguments for `kernel_nemochonk_mqa_{fp8,bf16}_attn_sharedkv_batch`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct MqaAttnBatchArgs {
+    /// Total packed rows across all sessions.
+    pub rows: u32,
+    /// Query head count (`<= 16`).
+    pub n_heads: u32,
+    /// Head dim (`256`).
+    pub head_dim: u32,
+    /// Sparse top-k key limit (`2048`).
+    pub topk: u32,
+    /// Attention scale (`head_dim^-0.5`).
+    pub scale: f32,
+}
+const _: () = assert!(size_of::<MqaAttnBatchArgs>() == 20);
+
+/// Arguments for `kernel_nemochonk_lm_head_q2_refine_p{1,2}_batch`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct LmQ1RefineBatchArgs {
+    /// Number of rows in this batch.
+    pub rows: u32,
+    /// Vocabulary width.
+    pub vocab: u32,
+    /// Hidden width.
+    pub in_dim: u32,
+    /// Candidate count per row (`DRAFT_Q2_SCREEN_BLOCKS`).
+    pub n_cand: u32,
+    /// Starting element offset written in `step_tokens` (`step_tokens[out_row_offset + row]`).
+    pub out_row_offset: u32,
+}
+const _: () = assert!(size_of::<LmQ1RefineBatchArgs>() == 20);
+
+/// Buffer views for [`gdp_conv1d_silu_qkv_batch`].
+#[derive(Debug)]
+pub struct GdpConvQkvBatchViews<'a> {
+    /// Per-session span metadata (`BatchSessMeta [n_sessions]`).
+    pub sess_meta: DeviceView<'a>,
+    /// Raw Q input (`F32 [total_rows, q_channels]`).
+    pub q_src: DeviceView<'a>,
+    /// Raw K input (`F32 [total_rows, k_channels]`).
+    pub k_src: DeviceView<'a>,
+    /// Raw V input (`F32 [total_rows, v_channels]`).
+    pub v_src: DeviceView<'a>,
+    /// Q conv1d weights.
+    pub q_w: DeviceView<'a>,
+    /// K conv1d weights.
+    pub k_w: DeviceView<'a>,
+    /// V conv1d weights.
+    pub v_w: DeviceView<'a>,
+    /// Pointer table of per-session Q lag states (`U64 [n_sessions]`).
+    pub q_state_ptrs: DeviceView<'a>,
+    /// Pointer table of per-session K lag states (`U64 [n_sessions]`).
+    pub k_state_ptrs: DeviceView<'a>,
+    /// Pointer table of per-session V lag states (`U64 [n_sessions]`).
+    pub v_state_ptrs: DeviceView<'a>,
+    /// Convolved Q output (`F32 [total_rows, q_channels]`).
+    pub q_dst: DeviceView<'a>,
+    /// Convolved K output (`F32 [total_rows, k_channels]`).
+    pub k_dst: DeviceView<'a>,
+    /// Convolved V output (`F32 [total_rows, v_channels]`).
+    pub v_dst: DeviceView<'a>,
+    /// Contiguous Q lag snapshot array (`[n_sessions * snap_depth, lags, q_ch]`).
+    pub q_snaps: DeviceView<'a>,
+    /// Contiguous K lag snapshot array (`[n_sessions * snap_depth, lags, k_ch]`).
+    pub k_snaps: DeviceView<'a>,
+    /// Contiguous V lag snapshot array (`[n_sessions * snap_depth, lags, v_ch]`).
+    pub v_snaps: DeviceView<'a>,
+}
+
+/// Buffer views for [`gdp_recurrence_batch`].
+#[derive(Debug)]
+pub struct GdpRecBatchViews<'a> {
+    /// Per-session span metadata (`BatchSessMeta [n_sessions]`).
+    pub sess_meta: DeviceView<'a>,
+    /// Convolved queries (`F32 [total_rows, n_heads, qk_dim]`).
+    pub q: DeviceView<'a>,
+    /// Convolved keys (`F32 [total_rows, n_heads, num_householder, qk_dim]`).
+    pub k: DeviceView<'a>,
+    /// Convolved values (`F32 [total_rows, n_heads, num_householder, v_dim]`).
+    pub v: DeviceView<'a>,
+    /// Decay logits (`F32 [total_rows, n_heads]`).
+    pub decay_in: DeviceView<'a>,
+    /// Beta logits (`F32 [total_rows, n_heads, num_householder]`).
+    pub beta_in: DeviceView<'a>,
+    /// Log decay base (`BF16 [n_heads]`).
+    pub a_log: DeviceView<'a>,
+    /// Decay bias (`BF16 [n_heads]`).
+    pub dt_bias: DeviceView<'a>,
+    /// Pointer table of per-session recurrent states (`U64 [n_sessions]`).
+    pub state_ptrs: DeviceView<'a>,
+    /// Contiguous state snapshot array (`[n_sessions * snap_depth, n_heads, v_dim, qk_dim]`).
+    pub state_snaps: DeviceView<'a>,
+    /// Output (`F32 [total_rows, n_heads, v_dim]`).
+    pub out: DeviceView<'a>,
+}
+
+/// Buffer views for [`lm_head_q1_draft_batch`].
+#[derive(Debug)]
+pub struct LmHeadQ1DraftBatchViews<'a> {
+    /// Input hidden rows (`F32 [rows, in_dim]`).
+    pub x: DeviceView<'a>,
+    /// Exact BF16 LM head (`BF16 [vocab, in_dim]`).
+    pub w_bf16: DeviceView<'a>,
+    /// 1-bit shadow weights (`U8 [vocab, in_dim / 8]`, stored in `shadows.q2`).
+    pub q1: DeviceView<'a>,
+    /// 1-bit per-row FP16 mean-abs scales (`U16 [vocab]`, stored in `shadows.s2`).
+    pub s1_row: DeviceView<'a>,
+    /// Optional suppressed-token bitmask (`U32 [vocab.div_ceil(32)]`).
+    pub suppressed_mask: DeviceView<'a>,
+    /// Scratch candidate buffer (`U32 [rows, DRAFT_Q2_SCREEN_BLOCKS]`).
+    pub cand_ids: DeviceView<'a>,
+    /// Scratch stage-2a block winner logits (`F32 [rows, 32]`).
+    pub part_val: DeviceView<'a>,
+    /// Scratch stage-2a block winner token IDs (`I32 [rows, 32]`).
+    pub part_idx: DeviceView<'a>,
+    /// Output token buffer; writes `step_tokens[out_row_offset..out_row_offset + rows]`.
+    pub step_tokens: DeviceView<'a>,
+}
+
+/// Cross-session batched 3-in-1 Q/K/V GDP conv1d + SiLU with optional per-session snapshots.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn gdp_conv1d_silu_qkv_batch(
+    backend: &dyn Backend,
+    args: GdpConvQkvBatchArgs,
+    views: &GdpConvQkvBatchViews<'_>,
+) -> CoreResult<()> {
+    let total = args.q_channels + args.k_channels + args.v_channels;
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_gdp_conv1d_silu_qkv_batch"),
+        &LaunchArgs::new(
+            Extent3::new(total.div_ceil(256), args.n_sessions, 1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.sess_meta),
+                KernelArg::Buffer(views.q_src),
+                KernelArg::Buffer(views.k_src),
+                KernelArg::Buffer(views.v_src),
+                KernelArg::Buffer(views.q_w),
+                KernelArg::Buffer(views.k_w),
+                KernelArg::Buffer(views.v_w),
+                KernelArg::Buffer(views.q_state_ptrs),
+                KernelArg::Buffer(views.k_state_ptrs),
+                KernelArg::Buffer(views.v_state_ptrs),
+                KernelArg::Buffer(views.q_dst),
+                KernelArg::Buffer(views.k_dst),
+                KernelArg::Buffer(views.v_dst),
+                KernelArg::Buffer(views.q_snaps),
+                KernelArg::Buffer(views.k_snaps),
+                KernelArg::Buffer(views.v_snaps),
+            ],
+        ),
+    )
+}
+
+/// Cross-session batched multi-Householder GDP recurrence with optional per-session snapshots.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn gdp_recurrence_batch(
+    backend: &dyn Backend,
+    args: GdpRecBatchArgs,
+    views: &GdpRecBatchViews<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_gdp_recurrence_batch"),
+        &LaunchArgs::new(
+            Extent3::new(args.v_dim.div_ceil(4), args.n_heads, args.n_sessions),
+            Extent3::linear(128),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.sess_meta),
+                KernelArg::Buffer(views.q),
+                KernelArg::Buffer(views.k),
+                KernelArg::Buffer(views.v),
+                KernelArg::Buffer(views.decay_in),
+                KernelArg::Buffer(views.beta_in),
+                KernelArg::Buffer(views.a_log),
+                KernelArg::Buffer(views.dt_bias),
+                KernelArg::Buffer(views.state_ptrs),
+                KernelArg::Buffer(views.state_snaps),
+                KernelArg::Buffer(views.out),
+            ],
+        ),
+    )
+}
+
+/// Cross-session batched 528-byte FP8 MQA KV cache write.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn mqa_fp8_kv_write_batch(
+    backend: &dyn Backend,
+    args: KvWriteBatchArgs,
+    row_meta: DeviceView<'_>,
+    k: DeviceView<'_>,
+    v: DeviceView<'_>,
+    kv_ptrs: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_fp8_kv_write_batch"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows),
+            Extent3::linear(128),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(row_meta),
+                KernelArg::Buffer(k),
+                KernelArg::Buffer(v),
+                KernelArg::Buffer(kv_ptrs),
+            ],
+        ),
+    )
+}
+
+/// Cross-session batched BF16 MQA KV cache write.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn mqa_bf16_kv_write_batch(
+    backend: &dyn Backend,
+    args: KvWriteBatchArgs,
+    row_meta: DeviceView<'_>,
+    k: DeviceView<'_>,
+    v: DeviceView<'_>,
+    kv_ptrs: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_bf16_kv_write_batch"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(row_meta),
+                KernelArg::Buffer(k),
+                KernelArg::Buffer(v),
+                KernelArg::Buffer(kv_ptrs),
+            ],
+        ),
+    )
+}
+
+/// Cross-session batched FP8 DSA indexer K cache write.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn idx_k_cache_write_batch(
+    backend: &dyn Backend,
+    args: KvWriteBatchArgs,
+    row_meta: DeviceView<'_>,
+    k: DeviceView<'_>,
+    norm_w: DeviceView<'_>,
+    norm_b: DeviceView<'_>,
+    idx_k_ptrs: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_idx_k_cache_write_batch"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows),
+            Extent3::linear(128),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(row_meta),
+                KernelArg::Buffer(k),
+                KernelArg::Buffer(norm_w),
+                KernelArg::Buffer(norm_b),
+                KernelArg::Buffer(idx_k_ptrs),
+            ],
+        ),
+    )
+}
+
+/// Cross-session batched causal FP8 indexer ReLU scoring.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn idx_scores_batch(
+    backend: &dyn Backend,
+    args: IdxScoresBatchArgs,
+    row_meta: DeviceView<'_>,
+    q_fp8: DeviceView<'_>,
+    weights: DeviceView<'_>,
+    idx_k_ptrs: DeviceView<'_>,
+    scores: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_idx_scores_batch"),
+        &LaunchArgs::new(
+            Extent3::new(args.score_stride.div_ceil(16), args.rows, 1),
+            Extent3::linear(128),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(row_meta),
+                KernelArg::Buffer(q_fp8),
+                KernelArg::Buffer(weights),
+                KernelArg::Buffer(idx_k_ptrs),
+                KernelArg::Buffer(scores),
+            ],
+        ),
+    )
+}
+
+/// Cross-session batched deterministic 4-pass radix top-k selection.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn idx_topk_select_batch(
+    backend: &dyn Backend,
+    args: IdxTopkBatchArgs,
+    row_meta: DeviceView<'_>,
+    scores: DeviceView<'_>,
+    topk_out: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_idx_topk_select_batch"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(row_meta),
+                KernelArg::Buffer(scores),
+                KernelArg::Buffer(topk_out),
+            ],
+        ),
+    )
+}
+
+/// Cross-session batched cooperative shared-KV FP8 Sparse MQA attention.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn mqa_fp8_attn_sharedkv_batch(
+    backend: &dyn Backend,
+    args: MqaAttnBatchArgs,
+    row_meta: DeviceView<'_>,
+    q: DeviceView<'_>,
+    kv_ptrs: DeviceView<'_>,
+    topk_indices: DeviceView<'_>,
+    out: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_fp8_attn_sharedkv_batch"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows),
+            Extent3::linear(512),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(row_meta),
+                KernelArg::Buffer(q),
+                KernelArg::Buffer(kv_ptrs),
+                KernelArg::Buffer(topk_indices),
+                KernelArg::Buffer(out),
+            ],
+        ),
+    )
+}
+
+/// Cross-session batched cooperative shared-KV BF16 Sparse MQA attention.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn mqa_bf16_attn_sharedkv_batch(
+    backend: &dyn Backend,
+    args: MqaAttnBatchArgs,
+    row_meta: DeviceView<'_>,
+    q: DeviceView<'_>,
+    kv_ptrs: DeviceView<'_>,
+    topk_indices: DeviceView<'_>,
+    out: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_bf16_attn_sharedkv_batch"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows),
+            Extent3::linear(512),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(row_meta),
+                KernelArg::Buffer(q),
+                KernelArg::Buffer(kv_ptrs),
+                KernelArg::Buffer(topk_indices),
+                KernelArg::Buffer(out),
+            ],
+        ),
+    )
+}
+
+/// Exact 2-stage Cauchy-Schwarz Q4 target LM head + exact BF16 survivor refinement for
+/// `1..=Q4_BATCH_MAX_ROWS` (16) rows in one single pass over `q4`.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn lm_head_q4_greedy_batch(
+    backend: &dyn Backend,
+    args: LmScreenArgs,
+    cap: u32,
+    views: &LmHeadQ4GreedyViews<'_>,
+) -> CoreResult<()> {
+    let screen = if args.rows <= 4 {
+        "kernel_nemochonk_lm_head_q4_screen"
+    } else {
+        "kernel_nemochonk_lm_head_q4_screen_batch"
+    };
+    lm_head_q4_greedy_with_screen(backend, screen, args, cap, views)
+}
+
+/// Cross-session batched 1-bit MTP draft LM head screening + exact BF16 candidate
+/// refinement for `1..=Q1_BATCH_MAX_ROWS` (4) rows in one pass over `q1`.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn lm_head_q1_draft_batch(
+    backend: &dyn Backend,
+    args: LmScreenArgs,
+    out_row_offset: u32,
+    views: &LmHeadQ1DraftBatchViews<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_lm_head_q1_screen_batch"),
+        &LaunchArgs::new(
+            Extent3::linear(DRAFT_Q2_SCREEN_BLOCKS),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.x),
+                KernelArg::Buffer(views.q1),
+                KernelArg::Buffer(views.s1_row),
+                KernelArg::Buffer(views.suppressed_mask),
+                KernelArg::Buffer(views.cand_ids),
+            ],
+        ),
+    )?;
+    let r_args = LmQ1RefineBatchArgs {
+        rows: args.rows,
+        vocab: args.vocab,
+        in_dim: args.in_dim,
+        n_cand: DRAFT_Q2_SCREEN_BLOCKS,
+        out_row_offset,
+    };
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_lm_head_q2_refine_p1_batch"),
+        &LaunchArgs::new(
+            Extent3::new(32, args.rows, 1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&r_args)),
+                KernelArg::Buffer(views.x),
+                KernelArg::Buffer(views.w_bf16),
+                KernelArg::Buffer(views.cand_ids),
+                KernelArg::Buffer(views.part_val),
+                KernelArg::Buffer(views.part_idx),
+            ],
+        ),
+    )?;
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_lm_head_q2_refine_p2_batch"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows),
+            Extent3::linear(32),
+            &[
+                KernelArg::Bytes(bytes_of(&r_args)),
+                KernelArg::Buffer(views.part_val),
+                KernelArg::Buffer(views.part_idx),
+                KernelArg::Buffer(views.step_tokens),
             ],
         ),
     )

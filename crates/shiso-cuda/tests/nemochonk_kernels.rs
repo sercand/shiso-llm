@@ -2251,3 +2251,1814 @@ fn fused_megakernels_match_unfused_baseline() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn batched_gdp_conv_and_recurrence_match_single_session() {
+    use shiso_models::nemochonk::ops::{
+        self, BatchSessMeta, FastCaps, GdpConvQkvBatchArgs, GdpConvQkvBatchViews,
+        GdpConvQkvSnapArgs, GdpConvQkvSnapViews, GdpRecBatchArgs, GdpRecBatchViews, GdpRecSnapArgs,
+        GdpRecurrenceViews,
+    };
+
+    let Some(gpu) = open_gpu() else { return };
+    let backend = Arc::clone(gpu.device());
+    let caps = FastCaps::probe(backend.as_ref());
+    assert!(
+        caps.batched_sessions,
+        "CUDA backend must expose batched_sessions"
+    );
+    let pack = backend
+        .as_pointers()
+        .expect("CUDA backend must expose PointerPack");
+
+    let n_sess = 4usize;
+    let row_lens = [1u32, 4, 2, 3];
+    let total_rows: u32 = row_lens.iter().sum();
+    let snap_depth = 3u32;
+    let n_heads = 4u32;
+    let qk_dim = 64u32;
+    let v_dim = 32u32;
+    let num_hh = 3u32;
+    let conv_k = 4u32;
+    let lags = conv_k - 1;
+    let q_ch = n_heads * qk_dim;
+    let k_ch = q_ch * num_hh;
+    let v_ch = n_heads * v_dim * num_hh;
+    let v_out = n_heads * v_dim;
+    let state_elems = (n_heads * v_dim * qk_dim) as usize;
+
+    let qw_d = upload_u16(
+        &backend,
+        &deterministic_vec((q_ch * conv_k) as usize, 101, 0.3)
+            .into_iter()
+            .map(bf16_from_f32)
+            .collect::<Vec<_>>(),
+    );
+    let kw_d = upload_u16(
+        &backend,
+        &deterministic_vec((k_ch * conv_k) as usize, 102, 0.3)
+            .into_iter()
+            .map(bf16_from_f32)
+            .collect::<Vec<_>>(),
+    );
+    let vw_d = upload_u16(
+        &backend,
+        &deterministic_vec((v_ch * conv_k) as usize, 103, 0.3)
+            .into_iter()
+            .map(bf16_from_f32)
+            .collect::<Vec<_>>(),
+    );
+    let a_log_d = upload_u16(
+        &backend,
+        &deterministic_vec(n_heads as usize, 104, 0.5)
+            .into_iter()
+            .map(bf16_from_f32)
+            .collect::<Vec<_>>(),
+    );
+    let dt_bias_d = upload_u16(
+        &backend,
+        &deterministic_vec(n_heads as usize, 105, 0.5)
+            .into_iter()
+            .map(bf16_from_f32)
+            .collect::<Vec<_>>(),
+    );
+
+    let q_src_all = deterministic_vec((total_rows * q_ch) as usize, 201, 0.4);
+    let k_src_all = deterministic_vec((total_rows * k_ch) as usize, 202, 0.4);
+    let v_src_all = deterministic_vec((total_rows * v_ch) as usize, 203, 0.4);
+    let dec_all = deterministic_vec((total_rows * n_heads) as usize, 204, 0.5);
+    let beta_all = deterministic_vec((total_rows * n_heads * num_hh) as usize, 205, 0.5);
+
+    let q_src_d = upload_f32(&backend, &q_src_all);
+    let k_src_d = upload_f32(&backend, &k_src_all);
+    let v_src_d = upload_f32(&backend, &v_src_all);
+    let dec_d = upload_f32(&backend, &dec_all);
+    let beta_d = upload_f32(&backend, &beta_all);
+
+    let mut q_st_b = Vec::new();
+    let mut k_st_b = Vec::new();
+    let mut v_st_b = Vec::new();
+    let mut r_st_b = Vec::new();
+    let mut q_st_ref = Vec::new();
+    let mut k_st_ref = Vec::new();
+    let mut v_st_ref = Vec::new();
+    let mut r_st_ref = Vec::new();
+    for s in 0..n_sess {
+        let q0 = deterministic_vec((lags * q_ch) as usize, 300 + s as u64, 0.25);
+        let k0 = deterministic_vec((lags * k_ch) as usize, 400 + s as u64, 0.25);
+        let v0 = deterministic_vec((lags * v_ch) as usize, 500 + s as u64, 0.25);
+        let r0 = deterministic_vec(state_elems, 600 + s as u64, 0.1);
+        q_st_b.push(upload_f32(&backend, &q0));
+        k_st_b.push(upload_f32(&backend, &k0));
+        v_st_b.push(upload_f32(&backend, &v0));
+        r_st_b.push(upload_f32(&backend, &r0));
+        q_st_ref.push(upload_f32(&backend, &q0));
+        k_st_ref.push(upload_f32(&backend, &k0));
+        v_st_ref.push(upload_f32(&backend, &v0));
+        r_st_ref.push(upload_f32(&backend, &r0));
+    }
+
+    let mut sess_meta = Vec::new();
+    let mut row_start = 0u32;
+    for &len in &row_lens {
+        sess_meta.push(BatchSessMeta {
+            row_start,
+            row_len: len,
+            pos0: 0,
+            kv_cap: 64,
+        });
+        row_start += len;
+    }
+    let sess_meta_bytes: Vec<u8> = sess_meta
+        .iter()
+        .flat_map(|m| {
+            [
+                m.row_start.to_le_bytes(),
+                m.row_len.to_le_bytes(),
+                m.pos0.to_le_bytes(),
+                m.kv_cap.to_le_bytes(),
+            ]
+            .concat()
+        })
+        .collect();
+    let sess_meta_d = upload_u8(&backend, &sess_meta_bytes);
+    let q_ptrs_d = shiso_core::alloc(&backend, (n_sess * 8) as u64).expect("q_ptrs");
+    let k_ptrs_d = shiso_core::alloc(&backend, (n_sess * 8) as u64).expect("k_ptrs");
+    let v_ptrs_d = shiso_core::alloc(&backend, (n_sess * 8) as u64).expect("v_ptrs");
+    let r_ptrs_d = shiso_core::alloc(&backend, (n_sess * 8) as u64).expect("r_ptrs");
+    pack.pack_pointers(
+        q_ptrs_d.view(),
+        &q_st_b.iter().map(|b| b.view()).collect::<Vec<_>>(),
+    )
+    .expect("pack q");
+    pack.pack_pointers(
+        k_ptrs_d.view(),
+        &k_st_b.iter().map(|b| b.view()).collect::<Vec<_>>(),
+    )
+    .expect("pack k");
+    pack.pack_pointers(
+        v_ptrs_d.view(),
+        &v_st_b.iter().map(|b| b.view()).collect::<Vec<_>>(),
+    )
+    .expect("pack v");
+    pack.pack_pointers(
+        r_ptrs_d.view(),
+        &r_st_b.iter().map(|b| b.view()).collect::<Vec<_>>(),
+    )
+    .expect("pack r");
+
+    let q_dst_b = shiso_core::alloc(&backend, u64::from(total_rows * q_ch) * 4).expect("qd");
+    let k_dst_b = shiso_core::alloc(&backend, u64::from(total_rows * k_ch) * 4).expect("kd");
+    let v_dst_b = shiso_core::alloc(&backend, u64::from(total_rows * v_ch) * 4).expect("vd");
+    let out_b = shiso_core::alloc(&backend, u64::from(total_rows * v_out) * 4).expect("ob");
+    let total_snaps = (n_sess as u64) * u64::from(snap_depth);
+    let q_snaps_b =
+        shiso_core::alloc(&backend, total_snaps * u64::from(lags * q_ch) * 4).expect("qs");
+    let k_snaps_b =
+        shiso_core::alloc(&backend, total_snaps * u64::from(lags * k_ch) * 4).expect("ks");
+    let v_snaps_b =
+        shiso_core::alloc(&backend, total_snaps * u64::from(lags * v_ch) * 4).expect("vs");
+    let r_snaps_b =
+        shiso_core::alloc(&backend, total_snaps * (state_elems as u64) * 4).expect("rs");
+
+    ops::gdp_conv1d_silu_qkv_batch(
+        backend.as_ref(),
+        GdpConvQkvBatchArgs {
+            n_sessions: n_sess as u32,
+            q_channels: q_ch,
+            k_channels: k_ch,
+            v_channels: v_ch,
+            kernel_size: conv_k,
+            save_snaps: 1,
+            snap_depth,
+        },
+        &GdpConvQkvBatchViews {
+            sess_meta: sess_meta_d.view(),
+            q_src: q_src_d.view(),
+            k_src: k_src_d.view(),
+            v_src: v_src_d.view(),
+            q_w: qw_d.view(),
+            k_w: kw_d.view(),
+            v_w: vw_d.view(),
+            q_state_ptrs: q_ptrs_d.view(),
+            k_state_ptrs: k_ptrs_d.view(),
+            v_state_ptrs: v_ptrs_d.view(),
+            q_dst: q_dst_b.view(),
+            k_dst: k_dst_b.view(),
+            v_dst: v_dst_b.view(),
+            q_snaps: q_snaps_b.view(),
+            k_snaps: k_snaps_b.view(),
+            v_snaps: v_snaps_b.view(),
+        },
+    )
+    .expect("gdp_conv1d_silu_qkv_batch");
+    ops::gdp_recurrence_batch(
+        backend.as_ref(),
+        GdpRecBatchArgs {
+            n_sessions: n_sess as u32,
+            n_heads,
+            qk_dim,
+            v_dim,
+            num_householder: num_hh,
+            save_snaps: 1,
+            snap_depth,
+            eps: 1e-6,
+            q_scale: (qk_dim as f32).powf(-0.5),
+        },
+        &GdpRecBatchViews {
+            sess_meta: sess_meta_d.view(),
+            q: q_dst_b.view(),
+            k: k_dst_b.view(),
+            v: v_dst_b.view(),
+            decay_in: dec_d.view(),
+            beta_in: beta_d.view(),
+            a_log: a_log_d.view(),
+            dt_bias: dt_bias_d.view(),
+            state_ptrs: r_ptrs_d.view(),
+            state_snaps: r_snaps_b.view(),
+            out: out_b.view(),
+        },
+    )
+    .expect("gdp_recurrence_batch");
+
+    let got_out = read_f32(&backend, &out_b, (total_rows * v_out) as usize);
+    let got_rsnaps = read_f32(&backend, &r_snaps_b, (total_snaps as usize) * state_elems);
+    let got_qsnaps = read_f32(
+        &backend,
+        &q_snaps_b,
+        (total_snaps as usize) * (lags * q_ch) as usize,
+    );
+
+    // Run independent single-session reference per session and verify exact equality.
+    for (s, sm) in sess_meta.iter().enumerate() {
+        let r0 = u64::from(sm.row_start);
+        let len = sm.row_len;
+        let qd = shiso_core::alloc(&backend, u64::from(len * q_ch) * 4).expect("rqd");
+        let kd = shiso_core::alloc(&backend, u64::from(len * k_ch) * 4).expect("rkd");
+        let vd = shiso_core::alloc(&backend, u64::from(len * v_ch) * 4).expect("rvd");
+        let ob = shiso_core::alloc(&backend, u64::from(len * v_out) * 4).expect("rob");
+        let qsn =
+            shiso_core::alloc(&backend, u64::from(snap_depth * lags * q_ch) * 4).expect("rqs");
+        let ksn =
+            shiso_core::alloc(&backend, u64::from(snap_depth * lags * k_ch) * 4).expect("rks");
+        let vsn =
+            shiso_core::alloc(&backend, u64::from(snap_depth * lags * v_ch) * 4).expect("rvs");
+        let rsn = shiso_core::alloc(&backend, u64::from(snap_depth) * (state_elems as u64) * 4)
+            .expect("rrs");
+
+        ops::gdp_conv1d_silu_qkv_snap(
+            backend.as_ref(),
+            GdpConvQkvSnapArgs {
+                rows: len,
+                q_channels: q_ch,
+                k_channels: k_ch,
+                v_channels: v_ch,
+                kernel_size: conv_k,
+                save_snaps: u32::from(len > 1),
+            },
+            &GdpConvQkvSnapViews {
+                q_src: q_src_d
+                    .slice(r0 * u64::from(q_ch) * 4, u64::from(len * q_ch) * 4)
+                    .expect("qs"),
+                k_src: k_src_d
+                    .slice(r0 * u64::from(k_ch) * 4, u64::from(len * k_ch) * 4)
+                    .expect("ks"),
+                v_src: v_src_d
+                    .slice(r0 * u64::from(v_ch) * 4, u64::from(len * v_ch) * 4)
+                    .expect("vs"),
+                q_w: qw_d.view(),
+                k_w: kw_d.view(),
+                v_w: vw_d.view(),
+                q_state: q_st_ref[s].view(),
+                k_state: k_st_ref[s].view(),
+                v_state: v_st_ref[s].view(),
+                q_dst: qd.view(),
+                k_dst: kd.view(),
+                v_dst: vd.view(),
+                q_snaps: qsn.view(),
+                k_snaps: ksn.view(),
+                v_snaps: vsn.view(),
+            },
+        )
+        .expect("ref conv");
+        ops::gdp_recurrence_snap(
+            backend.as_ref(),
+            GdpRecSnapArgs {
+                rows: len,
+                n_heads,
+                qk_dim,
+                v_dim,
+                num_householder: num_hh,
+                save_snaps: u32::from(len > 1),
+                eps: 1e-6,
+                q_scale: (qk_dim as f32).powf(-0.5),
+            },
+            &GdpRecurrenceViews {
+                q: qd.view(),
+                k: kd.view(),
+                v: vd.view(),
+                decay_in: dec_d
+                    .slice(r0 * u64::from(n_heads) * 4, u64::from(len * n_heads) * 4)
+                    .expect("ds"),
+                beta_in: beta_d
+                    .slice(
+                        r0 * u64::from(n_heads * num_hh) * 4,
+                        u64::from(len * n_heads * num_hh) * 4,
+                    )
+                    .expect("bs"),
+                a_log: a_log_d.view(),
+                dt_bias: dt_bias_d.view(),
+                state: r_st_ref[s].view(),
+                out: ob.view(),
+            },
+            rsn.view(),
+        )
+        .expect("ref rec");
+
+        let want_out = read_f32(&backend, &ob, (len * v_out) as usize);
+        let got_slice =
+            &got_out[(sm.row_start * v_out) as usize..((sm.row_start + len) * v_out) as usize];
+        assert_eq!(
+            max_abs_diff(got_slice, &want_out),
+            0.0,
+            "batched GDP out diverged for session {s}"
+        );
+        let got_r = read_f32(&backend, &r_st_b[s], state_elems);
+        let want_r = read_f32(&backend, &r_st_ref[s], state_elems);
+        assert_eq!(
+            max_abs_diff(&got_r, &want_r),
+            0.0,
+            "batched GDP live state diverged for session {s}"
+        );
+        for t in 0..len.saturating_sub(1) {
+            let slot = s * (snap_depth as usize) + (t as usize);
+            let want_rs = read_f32(&backend, &rsn, (snap_depth as usize) * state_elems);
+            let g_rs = &got_rsnaps[slot * state_elems..(slot + 1) * state_elems];
+            let w_rs = &want_rs[(t as usize) * state_elems..((t as usize) + 1) * state_elems];
+            assert_eq!(
+                max_abs_diff(g_rs, w_rs),
+                0.0,
+                "batched GDP state snapshot diverged for sess {s} step {t}"
+            );
+            let q_sz = (lags * q_ch) as usize;
+            let want_qs = read_f32(&backend, &qsn, (snap_depth as usize) * q_sz);
+            let g_qs = &got_qsnaps[slot * q_sz..(slot + 1) * q_sz];
+            let w_qs = &want_qs[(t as usize) * q_sz..((t as usize) + 1) * q_sz];
+            assert_eq!(
+                max_abs_diff(g_qs, w_qs),
+                0.0,
+                "batched GDP conv snapshot diverged for sess {s} step {t}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn batched_sparse_mqa_and_indexer_match_single_session() {
+    use shiso_models::nemochonk::ops::{
+        self, BF16_MQA_KV_ROW_BYTES, BatchRowMeta, FP8_MQA_KV_ROW_BYTES, FastCaps, IdxKCacheArgs,
+        IdxScoresArgs, IdxScoresBatchArgs, IdxTopkArgs, IdxTopkBatchArgs, KvWriteBatchArgs,
+        MqaAttnBatchArgs, MqaKvWriteArgs, MqaSharedKvArgs,
+    };
+
+    let Some(gpu) = open_gpu() else { return };
+    let backend = Arc::clone(gpu.device());
+    let caps = FastCaps::probe(backend.as_ref());
+    assert!(caps.batched_sessions);
+    let pack = backend.as_pointers().expect("PointerPack");
+
+    let n_sess = 4usize;
+    let kv_cap = 64u32;
+    let n_heads = 16u32;
+    let head_dim = 256u32;
+    let idx_h = 4u32;
+    let idx_d = 128u32;
+    let topk = 12u32;
+    let scale = (head_dim as f32).powf(-0.5);
+    let idx_row_bytes = u64::from(idx_d) + 4;
+
+    // Mixed dense (seq_len <= 12) and sparse (seq_len > 12) sessions with heterogeneous lengths.
+    let prefill_lens = [3u32, 18, 7, 25];
+    let step_lens = [1u32, 4, 2, 3];
+    let total_rows: u32 = step_lens.iter().sum();
+
+    let norm_w = upload_u16(
+        &backend,
+        &deterministic_vec(idx_d as usize, 701, 0.5)
+            .into_iter()
+            .map(|v| bf16_from_f32(v.abs() + 0.5))
+            .collect::<Vec<_>>(),
+    );
+    let norm_b = upload_u16(
+        &backend,
+        &deterministic_vec(idx_d as usize, 702, 0.1)
+            .into_iter()
+            .map(bf16_from_f32)
+            .collect::<Vec<_>>(),
+    );
+
+    let mut fp8_kv_b = Vec::new();
+    let mut fp8_kv_ref = Vec::new();
+    let mut bf16_kv_b = Vec::new();
+    let mut bf16_kv_ref = Vec::new();
+    let mut idx_k_b = Vec::new();
+    let mut idx_k_ref = Vec::new();
+    for (s, &plen) in prefill_lens.iter().enumerate() {
+        let kp = upload_f32(
+            &backend,
+            &deterministic_vec((plen * head_dim) as usize, 800 + s as u64, 0.4),
+        );
+        let vp = upload_f32(
+            &backend,
+            &deterministic_vec((plen * head_dim) as usize, 900 + s as u64, 0.4),
+        );
+        let ikp = upload_f32(
+            &backend,
+            &deterministic_vec((plen * idx_d) as usize, 1000 + s as u64, 0.4),
+        );
+        for (fp8_vec, bf16_vec, idx_vec) in [
+            (&mut fp8_kv_b, &mut bf16_kv_b, &mut idx_k_b),
+            (&mut fp8_kv_ref, &mut bf16_kv_ref, &mut idx_k_ref),
+        ] {
+            let fkv =
+                shiso_core::alloc(&backend, u64::from(kv_cap) * FP8_MQA_KV_ROW_BYTES).expect("fkv");
+            let bkv = shiso_core::alloc(&backend, u64::from(kv_cap) * BF16_MQA_KV_ROW_BYTES)
+                .expect("bkv");
+            let ik = shiso_core::alloc(&backend, u64::from(kv_cap) * idx_row_bytes).expect("ik");
+            ops::mqa_fp8_kv_write(
+                backend.as_ref(),
+                MqaKvWriteArgs {
+                    rows: plen,
+                    head_dim,
+                    pos0: 0,
+                    kv_cap,
+                    amax_floor: 0.0,
+                },
+                kp.view(),
+                vp.view(),
+                fkv.view(),
+            )
+            .expect("prefill fp8 kv");
+            ops::mqa_bf16_kv_write(
+                backend.as_ref(),
+                MqaKvWriteArgs {
+                    rows: plen,
+                    head_dim,
+                    pos0: 0,
+                    kv_cap,
+                    amax_floor: 0.0,
+                },
+                kp.view(),
+                vp.view(),
+                bkv.view(),
+            )
+            .expect("prefill bf16 kv");
+            ops::idx_k_cache_write(
+                backend.as_ref(),
+                IdxKCacheArgs {
+                    rows: plen,
+                    head_dim: idx_d,
+                    pos0: 0,
+                    kv_cap,
+                    eps: 1e-6,
+                    amax_floor: 1e-10,
+                },
+                ikp.view(),
+                norm_w.view(),
+                norm_b.view(),
+                ik.view(),
+            )
+            .expect("prefill idx k");
+            fp8_vec.push(fkv);
+            bf16_vec.push(bkv);
+            idx_vec.push(ik);
+        }
+    }
+
+    let q_all_d = upload_f32(
+        &backend,
+        &deterministic_vec((total_rows * n_heads * head_dim) as usize, 1101, 0.3),
+    );
+    let k_all_d = upload_f32(
+        &backend,
+        &deterministic_vec((total_rows * head_dim) as usize, 1102, 0.3),
+    );
+    let v_all_d = upload_f32(
+        &backend,
+        &deterministic_vec((total_rows * head_dim) as usize, 1103, 0.3),
+    );
+    let ik_all_d = upload_f32(
+        &backend,
+        &deterministic_vec((total_rows * idx_d) as usize, 1104, 0.3),
+    );
+    let q_fp8_bytes: Vec<u8> = (0..(total_rows * idx_h * idx_d) as usize)
+        .map(|i| ((i * 37 + 13) % 120) as u8)
+        .collect();
+    let q_fp8_d = upload_u8(&backend, &q_fp8_bytes);
+    let w_scaled_d = upload_f32(
+        &backend,
+        &deterministic_vec((total_rows * idx_h) as usize, 1105, 0.5)
+            .into_iter()
+            .map(|v| v.abs() + 0.05)
+            .collect::<Vec<_>>(),
+    );
+
+    let mut row_meta = Vec::new();
+    let mut max_seq = 0u32;
+    for s in 0..n_sess {
+        for r in 0..step_lens[s] {
+            let pos = prefill_lens[s] + r;
+            max_seq = max_seq.max(pos + 1);
+            row_meta.push(BatchRowMeta {
+                sess_idx: s as u32,
+                pos,
+                kv_cap,
+                row_in_sess: r,
+            });
+        }
+    }
+    let row_meta_bytes: Vec<u8> = row_meta
+        .iter()
+        .flat_map(|m| {
+            [
+                m.sess_idx.to_le_bytes(),
+                m.pos.to_le_bytes(),
+                m.kv_cap.to_le_bytes(),
+                m.row_in_sess.to_le_bytes(),
+            ]
+            .concat()
+        })
+        .collect();
+    let row_meta_d = upload_u8(&backend, &row_meta_bytes);
+    let fp8_ptrs_d = shiso_core::alloc(&backend, (n_sess * 8) as u64).expect("fp");
+    let bf16_ptrs_d = shiso_core::alloc(&backend, (n_sess * 8) as u64).expect("bp");
+    let idx_ptrs_d = shiso_core::alloc(&backend, (n_sess * 8) as u64).expect("ip");
+    pack.pack_pointers(
+        fp8_ptrs_d.view(),
+        &fp8_kv_b.iter().map(|b| b.view()).collect::<Vec<_>>(),
+    )
+    .expect("pack fp8");
+    pack.pack_pointers(
+        bf16_ptrs_d.view(),
+        &bf16_kv_b.iter().map(|b| b.view()).collect::<Vec<_>>(),
+    )
+    .expect("pack bf16");
+    pack.pack_pointers(
+        idx_ptrs_d.view(),
+        &idx_k_b.iter().map(|b| b.view()).collect::<Vec<_>>(),
+    )
+    .expect("pack idx");
+
+    ops::mqa_fp8_kv_write_batch(
+        backend.as_ref(),
+        KvWriteBatchArgs {
+            rows: total_rows,
+            head_dim,
+            eps: 0.0,
+            amax_floor: 0.0,
+        },
+        row_meta_d.view(),
+        k_all_d.view(),
+        v_all_d.view(),
+        fp8_ptrs_d.view(),
+    )
+    .expect("batch fp8 kv write");
+    ops::mqa_bf16_kv_write_batch(
+        backend.as_ref(),
+        KvWriteBatchArgs {
+            rows: total_rows,
+            head_dim,
+            eps: 0.0,
+            amax_floor: 0.0,
+        },
+        row_meta_d.view(),
+        k_all_d.view(),
+        v_all_d.view(),
+        bf16_ptrs_d.view(),
+    )
+    .expect("batch bf16 kv write");
+    ops::idx_k_cache_write_batch(
+        backend.as_ref(),
+        KvWriteBatchArgs {
+            rows: total_rows,
+            head_dim: idx_d,
+            eps: 1e-6,
+            amax_floor: 1e-10,
+        },
+        row_meta_d.view(),
+        ik_all_d.view(),
+        norm_w.view(),
+        norm_b.view(),
+        idx_ptrs_d.view(),
+    )
+    .expect("batch idx k write");
+
+    let scores_b =
+        shiso_core::alloc(&backend, u64::from(total_rows * max_seq) * 4).expect("scores_b");
+    let topk_b = shiso_core::alloc(&backend, u64::from(total_rows * topk) * 4).expect("topk_b");
+    ops::idx_scores_batch(
+        backend.as_ref(),
+        IdxScoresBatchArgs {
+            rows: total_rows,
+            n_heads: idx_h,
+            head_dim: idx_d,
+            topk,
+            score_stride: max_seq,
+        },
+        row_meta_d.view(),
+        q_fp8_d.view(),
+        w_scaled_d.view(),
+        idx_ptrs_d.view(),
+        scores_b.view(),
+    )
+    .expect("idx_scores_batch");
+    ops::idx_topk_select_batch(
+        backend.as_ref(),
+        IdxTopkBatchArgs {
+            rows: total_rows,
+            score_stride: max_seq,
+            topk,
+        },
+        row_meta_d.view(),
+        scores_b.view(),
+        topk_b.view(),
+    )
+    .expect("idx_topk_select_batch");
+
+    let out_fp8_b =
+        shiso_core::alloc(&backend, u64::from(total_rows * n_heads * head_dim) * 4).expect("ofb");
+    let out_bf16_b =
+        shiso_core::alloc(&backend, u64::from(total_rows * n_heads * head_dim) * 4).expect("obb");
+    ops::mqa_fp8_attn_sharedkv_batch(
+        backend.as_ref(),
+        MqaAttnBatchArgs {
+            rows: total_rows,
+            n_heads,
+            head_dim,
+            topk,
+            scale,
+        },
+        row_meta_d.view(),
+        q_all_d.view(),
+        fp8_ptrs_d.view(),
+        topk_b.view(),
+        out_fp8_b.view(),
+    )
+    .expect("batch fp8 attn");
+    ops::mqa_bf16_attn_sharedkv_batch(
+        backend.as_ref(),
+        MqaAttnBatchArgs {
+            rows: total_rows,
+            n_heads,
+            head_dim,
+            topk,
+            scale,
+        },
+        row_meta_d.view(),
+        q_all_d.view(),
+        bf16_ptrs_d.view(),
+        topk_b.view(),
+        out_bf16_b.view(),
+    )
+    .expect("batch bf16 attn");
+
+    let got_fp8 = read_f32(
+        &backend,
+        &out_fp8_b,
+        (total_rows * n_heads * head_dim) as usize,
+    );
+    let got_bf16 = read_f32(
+        &backend,
+        &out_bf16_b,
+        (total_rows * n_heads * head_dim) as usize,
+    );
+    let dummy_pos = upload_u32(&backend, &[0]);
+
+    let mut row_off = 0u32;
+    for s in 0..n_sess {
+        let len = step_lens[s];
+        let pos0 = prefill_lens[s];
+        let r0 = u64::from(row_off);
+        ops::mqa_fp8_kv_write(
+            backend.as_ref(),
+            MqaKvWriteArgs {
+                rows: len,
+                head_dim,
+                pos0,
+                kv_cap,
+                amax_floor: 0.0,
+            },
+            k_all_d
+                .slice(r0 * u64::from(head_dim) * 4, u64::from(len * head_dim) * 4)
+                .expect("ks"),
+            v_all_d
+                .slice(r0 * u64::from(head_dim) * 4, u64::from(len * head_dim) * 4)
+                .expect("vs"),
+            fp8_kv_ref[s].view(),
+        )
+        .expect("ref fp8 kv");
+        ops::mqa_bf16_kv_write(
+            backend.as_ref(),
+            MqaKvWriteArgs {
+                rows: len,
+                head_dim,
+                pos0,
+                kv_cap,
+                amax_floor: 0.0,
+            },
+            k_all_d
+                .slice(r0 * u64::from(head_dim) * 4, u64::from(len * head_dim) * 4)
+                .expect("ks"),
+            v_all_d
+                .slice(r0 * u64::from(head_dim) * 4, u64::from(len * head_dim) * 4)
+                .expect("vs"),
+            bf16_kv_ref[s].view(),
+        )
+        .expect("ref bf16 kv");
+        ops::idx_k_cache_write(
+            backend.as_ref(),
+            IdxKCacheArgs {
+                rows: len,
+                head_dim: idx_d,
+                pos0,
+                kv_cap,
+                eps: 1e-6,
+                amax_floor: 1e-10,
+            },
+            ik_all_d
+                .slice(r0 * u64::from(idx_d) * 4, u64::from(len * idx_d) * 4)
+                .expect("iks"),
+            norm_w.view(),
+            norm_b.view(),
+            idx_k_ref[s].view(),
+        )
+        .expect("ref idx k");
+
+        let s_stride = pos0 + len;
+        let sc_ref = shiso_core::alloc(&backend, u64::from(len * s_stride) * 4).expect("scr");
+        let tk_ref = shiso_core::alloc(&backend, u64::from(len * topk) * 4).expect("tkr");
+        if s_stride > topk {
+            ops::idx_scores(
+                backend.as_ref(),
+                IdxScoresArgs {
+                    rows: len,
+                    n_heads: idx_h,
+                    head_dim: idx_d,
+                    pos0,
+                    score_stride: s_stride,
+                },
+                q_fp8_d
+                    .slice(
+                        r0 * u64::from(idx_h * idx_d),
+                        u64::from(len * idx_h * idx_d),
+                    )
+                    .expect("qfs"),
+                w_scaled_d
+                    .slice(r0 * u64::from(idx_h) * 4, u64::from(len * idx_h) * 4)
+                    .expect("ws"),
+                idx_k_ref[s].view(),
+                sc_ref.view(),
+            )
+            .expect("ref idx scores");
+            ops::idx_topk_select(
+                backend.as_ref(),
+                IdxTopkArgs {
+                    rows: len,
+                    pos0,
+                    score_stride: s_stride,
+                    topk,
+                },
+                sc_ref.view(),
+                tk_ref.view(),
+            )
+            .expect("ref topk");
+        }
+
+        let of_ref =
+            shiso_core::alloc(&backend, u64::from(len * n_heads * head_dim) * 4).expect("ofr");
+        let ob_ref =
+            shiso_core::alloc(&backend, u64::from(len * n_heads * head_dim) * 4).expect("obr");
+        let q_slice = q_all_d
+            .slice(
+                r0 * u64::from(n_heads * head_dim) * 4,
+                u64::from(len * n_heads * head_dim) * 4,
+            )
+            .expect("qs");
+        let shared_args = MqaSharedKvArgs {
+            rows: len,
+            n_heads,
+            head_dim,
+            pos0,
+            topk,
+            use_pos_dev: 0,
+            pos_offset: 0,
+            scale,
+        };
+        ops::mqa_fp8_attn_sharedkv(
+            backend.as_ref(),
+            shared_args,
+            q_slice,
+            fp8_kv_ref[s].view(),
+            tk_ref.view(),
+            dummy_pos.view(),
+            of_ref.view(),
+        )
+        .expect("ref fp8 attn");
+        ops::mqa_bf16_attn_sharedkv(
+            backend.as_ref(),
+            shared_args,
+            q_slice,
+            bf16_kv_ref[s].view(),
+            tk_ref.view(),
+            dummy_pos.view(),
+            ob_ref.view(),
+        )
+        .expect("ref bf16 attn");
+
+        let span = (len * n_heads * head_dim) as usize;
+        let off = (row_off * n_heads * head_dim) as usize;
+        assert_eq!(
+            max_abs_diff(
+                &got_fp8[off..off + span],
+                &read_f32(&backend, &of_ref, span)
+            ),
+            0.0,
+            "batched FP8 MQA diverged for session {s}"
+        );
+        assert_eq!(
+            max_abs_diff(
+                &got_bf16[off..off + span],
+                &read_f32(&backend, &ob_ref, span)
+            ),
+            0.0,
+            "batched BF16 MQA diverged for session {s}"
+        );
+        row_off += len;
+    }
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn batched_lm_head_q4_and_q1_match_oracle() {
+    use shiso_models::nemochonk::ops::{
+        self, ARGMAX_STAGE1_BLOCKS, ArgmaxArgs, DRAFT_Q2_SCREEN_BLOCKS, FastCaps,
+        LM_XPACK_STRIDE_U32, LinearArgs, LmHeadPackViews, LmHeadQ1DraftBatchViews,
+        LmHeadQ2DraftViews, LmHeadQ4GreedyViews, LmPackArgs, LmScreenArgs, SuppressArgs,
+        TARGET_Q4_SURVIVOR_CAP,
+    };
+
+    let Some(gpu) = open_gpu() else { return };
+    let backend = Arc::clone(gpu.device());
+    let caps = FastCaps::probe(backend.as_ref());
+    assert!(caps.lm_head_screen && caps.batched_sessions);
+
+    let vocab = 2048u32;
+    let dim = 256u32;
+    let w_host: Vec<u16> = deterministic_vec((vocab * dim) as usize, 1501, 0.35)
+        .into_iter()
+        .map(bf16_from_f32)
+        .collect();
+    let w_d = upload_u16(&backend, &w_host);
+
+    let q4 = shiso_core::alloc(&backend, u64::from(vocab * (dim / 2))).expect("q4");
+    let s4 = shiso_core::alloc(&backend, u64::from(vocab * (dim / 64) * 2)).expect("s4");
+    let err_norm = shiso_core::alloc(&backend, u64::from(vocab * 8)).expect("err");
+    let q1 = shiso_core::alloc(&backend, u64::from(vocab * (dim / 8))).expect("q1");
+    let s1 = shiso_core::alloc(&backend, u64::from(vocab * 2)).expect("s1");
+    ops::lm_head_pack_shadows(
+        backend.as_ref(),
+        LmPackArgs { vocab, in_dim: dim },
+        &LmHeadPackViews {
+            w_bf16: w_d.view(),
+            q4_out: q4.view(),
+            s4_out: s4.view(),
+            err_norm_out: err_norm.view(),
+            q2_out: q1.view(),
+            s2_out: s1.view(),
+        },
+    )
+    .expect("pack shadows");
+
+    let sup_ids = vec![3u32, 17, 129, 511, 1023];
+    let sup_d = upload_u32(&backend, &sup_ids);
+    let mut mask_host = vec![0u32; vocab.div_ceil(32) as usize];
+    for &id in &sup_ids {
+        mask_host[(id >> 5) as usize] |= 1u32 << (id & 31);
+    }
+    let mask_d = upload_u32(&backend, &mask_host);
+
+    // 1. Verify `lm_head_q4_greedy_batch` for rows = 8 and rows = 16 against exact BF16 argmax.
+    for rows in [8u32, 16] {
+        let x_d = upload_f32(
+            &backend,
+            &deterministic_vec((rows * dim) as usize, 1600 + u64::from(rows), 0.8),
+        );
+        let logits_ref = shiso_core::alloc(&backend, u64::from(rows * vocab) * 4).expect("lref");
+        let picks_ref = shiso_core::alloc(&backend, u64::from(rows) * 4).expect("pref");
+        ops::linear_bf16_direct(
+            backend.as_ref(),
+            LinearArgs {
+                rows,
+                in_dim: dim,
+                out_dim: vocab,
+            },
+            x_d.view(),
+            w_d.view(),
+            logits_ref.view(),
+        )
+        .expect("ref linear");
+        ops::suppress_logits_f32(
+            backend.as_ref(),
+            SuppressArgs {
+                rows,
+                vocab,
+                n_suppressed: sup_ids.len() as u32,
+            },
+            sup_d.view(),
+            logits_ref.view(),
+        )
+        .expect("ref suppress");
+        ops::argmax_f32(
+            backend.as_ref(),
+            ArgmaxArgs { rows, vocab },
+            logits_ref.view(),
+            picks_ref.view(),
+        )
+        .expect("ref argmax");
+
+        let norm_x =
+            shiso_core::alloc(&backend, u64::from(rows * LM_XPACK_STRIDE_U32) * 4).expect("nx");
+        let best_lb = shiso_core::alloc(&backend, u64::from(rows) * 4).expect("lb");
+        let best_ap = shiso_core::alloc(&backend, u64::from(rows) * 8).expect("ap");
+        let ub = shiso_core::alloc(&backend, u64::from(rows * vocab) * 4).expect("ub");
+        let surv =
+            shiso_core::alloc(&backend, u64::from(rows * TARGET_Q4_SURVIVOR_CAP) * 4).expect("sv");
+        let scnt = shiso_core::alloc(&backend, u64::from(rows) * 4).expect("sc");
+        let pval =
+            shiso_core::alloc(&backend, u64::from(rows * ARGMAX_STAGE1_BLOCKS) * 4).expect("pv");
+        let pidx =
+            shiso_core::alloc(&backend, u64::from(rows * ARGMAX_STAGE1_BLOCKS) * 4).expect("pi");
+        let picks_got = shiso_core::alloc(&backend, u64::from(rows) * 4).expect("pg");
+
+        ops::lm_head_q4_greedy_batch(
+            backend.as_ref(),
+            LmScreenArgs {
+                rows,
+                vocab,
+                in_dim: dim,
+                has_suppressed: 1,
+            },
+            TARGET_Q4_SURVIVOR_CAP,
+            &LmHeadQ4GreedyViews {
+                x: x_d.view(),
+                w_bf16: w_d.view(),
+                q4: q4.view(),
+                s4: s4.view(),
+                err_norm: err_norm.view(),
+                suppressed_mask: mask_d.view(),
+                norm_x: norm_x.view(),
+                best_lb_ord: best_lb.view(),
+                best_approx_pair: best_ap.view(),
+                ub: ub.view(),
+                survivors: surv.view(),
+                surv_count: scnt.view(),
+                part_val: pval.view(),
+                part_idx: pidx.view(),
+                picks: picks_got.view(),
+            },
+        )
+        .expect("q4_greedy_batch");
+
+        let want = read_i32(&backend, &picks_ref, rows as usize);
+        let got = read_i32(&backend, &picks_got, rows as usize);
+        assert_eq!(
+            got, want,
+            "lm_head_q4_greedy_batch diverged from exact BF16 oracle at rows={rows}"
+        );
+    }
+
+    // 2. Verify `lm_head_q1_draft_batch` for rows = 2 and rows = 4 matches single-row `lm_head_q2_draft`.
+    for rows in [2u32, 4] {
+        let x_d = upload_f32(
+            &backend,
+            &deterministic_vec((rows * dim) as usize, 1700 + u64::from(rows), 0.8),
+        );
+        let cands_b =
+            shiso_core::alloc(&backend, u64::from(rows * DRAFT_Q2_SCREEN_BLOCKS) * 4).expect("cb");
+        let pval_b =
+            shiso_core::alloc(&backend, u64::from(rows * ARGMAX_STAGE1_BLOCKS) * 4).expect("pvb");
+        let pidx_b =
+            shiso_core::alloc(&backend, u64::from(rows * ARGMAX_STAGE1_BLOCKS) * 4).expect("pib");
+        let toks_b = shiso_core::alloc(&backend, u64::from(rows * 2) * 4).expect("tb");
+        ops::lm_head_q1_draft_batch(
+            backend.as_ref(),
+            LmScreenArgs {
+                rows,
+                vocab,
+                in_dim: dim,
+                has_suppressed: 1,
+            },
+            rows,
+            &LmHeadQ1DraftBatchViews {
+                x: x_d.view(),
+                w_bf16: w_d.view(),
+                q1: q1.view(),
+                s1_row: s1.view(),
+                suppressed_mask: mask_d.view(),
+                cand_ids: cands_b.view(),
+                part_val: pval_b.view(),
+                part_idx: pidx_b.view(),
+                step_tokens: toks_b.view(),
+            },
+        )
+        .expect("q1_draft_batch");
+
+        let mut got_bytes = vec![0u8; (rows as usize) * 4];
+        backend.sync().expect("sync");
+        backend
+            .copy_d2h(
+                toks_b
+                    .slice(u64::from(rows) * 4, u64::from(rows) * 4)
+                    .expect("sl"),
+                &mut got_bytes,
+            )
+            .expect("d2h");
+        let got_ids: Vec<u32> = got_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().expect("4b")))
+            .collect();
+
+        let cands_1 =
+            shiso_core::alloc(&backend, u64::from(DRAFT_Q2_SCREEN_BLOCKS) * 4).expect("c1");
+        let pval_1 = shiso_core::alloc(&backend, u64::from(ARGMAX_STAGE1_BLOCKS) * 4).expect("pv1");
+        let pidx_1 = shiso_core::alloc(&backend, u64::from(ARGMAX_STAGE1_BLOCKS) * 4).expect("pi1");
+        let toks_1 = shiso_core::alloc(&backend, 8).expect("t1");
+        for r in 0..rows {
+            ops::lm_head_q2_draft(
+                backend.as_ref(),
+                LmScreenArgs {
+                    rows: 1,
+                    vocab,
+                    in_dim: dim,
+                    has_suppressed: 1,
+                },
+                1,
+                &LmHeadQ2DraftViews {
+                    x: x_d
+                        .slice(u64::from(r * dim) * 4, u64::from(dim) * 4)
+                        .expect("xr"),
+                    w_bf16: w_d.view(),
+                    q2: q1.view(),
+                    s2: s1.view(),
+                    suppressed_mask: mask_d.view(),
+                    cand_ids: cands_1.view(),
+                    part_val: pval_1.view(),
+                    part_idx: pidx_1.view(),
+                    step_tokens: toks_1.view(),
+                },
+            )
+            .expect("single q1 draft");
+            let mut wb = [0u8; 4];
+            backend.sync().expect("sync");
+            backend
+                .copy_d2h(toks_1.slice(4, 4).expect("t1s"), &mut wb)
+                .expect("d2h 1");
+            let want_id = u32::from_le_bytes(wb);
+            assert_eq!(
+                got_ids[r as usize], want_id,
+                "lm_head_q1_draft_batch row {r} diverged from single-row q1 draft (rows={rows})"
+            );
+        }
+    }
+}
+
+/// Builds a self-contained synthetic `NemoChonk` checkpoint directory (`M-M*E`, `dim=128`,
+/// `head_dim=256`, `n_heads=4`, `topk=8`, `vocab=256`, `moe=8 experts/top_k=2`,
+/// embedded `mtp` depth=3) and verifies cross-session `decode_batch`, `speculate_batch`,
+/// and `verify_blocks`/`settle_blocks` (`C=2` and `C=4`) against single-session execution.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn batched_model_decode_and_verify_blocks_match_single_session() {
+    use shiso_core::model::{BlockStep, KeptDrafts, SamplingParams};
+    use shiso_core::{CoreError, DecodeStep, DraftHint, Model, Speculating, TokenId};
+    use shiso_models::nemochonk::NemoChonkModel;
+
+    let Some(gpu) = open_gpu() else { return };
+    let backend = Arc::clone(gpu.device());
+
+    // Write a minimal valid synthetic checkpoint (`params.json` + `consolidated.safetensors`).
+    let dir = std::env::temp_dir().join(format!("shiso_nc_batch_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir temp checkpoint");
+
+    let dim = 128usize;
+    let hidden_dim = 256usize;
+    let head_dim = 256usize;
+    let n_heads = 4usize;
+    let n_kv_heads = 1usize;
+    let vocab = 256usize;
+    let n_streams = 3usize;
+    let gdp_heads = 2usize;
+    let gdp_qk = 32usize;
+    let gdp_v = 16usize;
+    let gdp_hh = 3usize;
+    let conv_k = 4usize;
+    let idx_h = 4usize;
+    let idx_d = 128usize;
+    let ne = 8usize;
+    let top_k = 2usize;
+    let ld = 64usize;
+    let eh = 64usize;
+
+    let params_json = format!(
+        r#"{{
+            "dim": {dim},
+            "n_layers": 5,
+            "head_dim": {head_dim},
+            "hidden_dim": {hidden_dim},
+            "n_heads": {n_heads},
+            "n_kv_heads": {n_kv_heads},
+            "norm_eps": 1e-5,
+            "vocab_size": {vocab},
+            "tied_embeddings": false,
+            "max_position_embeddings": 1024,
+            "nope": "nope",
+            "ffn_type": "squared_relu",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "unemb_logits_in_fp32": true,
+            "hybrid_layer_pattern": "M-M*E",
+            "gdp": {{
+                "n_qk_heads": {gdp_heads},
+                "n_v_heads": {gdp_heads},
+                "qk_head_dim": {gdp_qk},
+                "v_head_dim": {gdp_v},
+                "conv_kernel_size": {conv_k},
+                "output_gate": "mamba2",
+                "decay": {{ "activation": "softplus", "lower_bound": null }},
+                "num_householder": {gdp_hh}
+            }},
+            "dsa": {{
+                "topk": 8,
+                "n_heads": {idx_h},
+                "head_dim": {idx_d},
+                "rope_head_dim": 0,
+                "ssmax_scaling": false,
+                "norm_eps": 1e-6,
+                "sharing": "off,off,off,full,off",
+                "fp8_indexer": true,
+                "fp8_kv_cache": true
+            }},
+            "moe": {{
+                "num_experts": {ne},
+                "num_experts_per_tok": {top_k},
+                "routed_scale": 3.16,
+                "expert_hidden_dim": {eh},
+                "num_shared_experts": 1,
+                "expert_latent_dim": {ld},
+                "expert_latent_rms_norm": true,
+                "shortcut_moe_pos1": true,
+                "experts_fake_quant": "mxfp4",
+                "renorm_strategy": "NORMALIZED_SIGMOID",
+                "use_load_balancing_bias": true,
+                "router_bias_space": "score"
+            }},
+            "residual": {{
+                "residual_discount": null,
+                "wide_residual": {{
+                    "num_residuals": {n_streams},
+                    "wide_embedding": false,
+                    "retention": {{ "max_forget": 0.1 }}
+                }}
+            }},
+            "mtp": {{
+                "n_layers": 1,
+                "depth": 3,
+                "is_moe": true,
+                "shortcut_moe": true,
+                "norm_strategy": "megatron",
+                "target_activation_layers": "-1",
+                "nope": "nope",
+                "dsa": {{
+                    "topk": 8,
+                    "n_heads": {idx_h},
+                    "head_dim": {idx_d},
+                    "rope_head_dim": 0,
+                    "ssmax_scaling": false,
+                    "norm_eps": 1e-6,
+                    "sharing": "full",
+                    "fp8_indexer": true,
+                    "fp8_kv_cache": false
+                }}
+            }}
+        }}"#
+    );
+    std::fs::write(dir.join("params.json"), params_json).expect("write params.json");
+
+    struct TensorBuilder {
+        entries: Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+        seed: u64,
+    }
+    impl TensorBuilder {
+        fn new() -> Self {
+            Self {
+                entries: Vec::new(),
+                seed: 0x1234_5678_9abc_def0,
+            }
+        }
+        fn add_bf16(&mut self, name: impl Into<String>, shape: Vec<usize>, scale: f32) {
+            let n: usize = shape.iter().product();
+            self.seed = self.seed.wrapping_add(1);
+            let vals = deterministic_vec(n, self.seed, scale);
+            let mut bytes = Vec::with_capacity(n * 2);
+            for v in vals {
+                bytes.extend_from_slice(&bf16_from_f32(v).to_le_bytes());
+            }
+            self.entries.push((name.into(), "BF16", shape, bytes));
+        }
+        fn add_bf16_ones(&mut self, name: impl Into<String>, shape: Vec<usize>) {
+            let n: usize = shape.iter().product();
+            let one = bf16_from_f32(1.0).to_le_bytes();
+            let mut bytes = Vec::with_capacity(n * 2);
+            for _ in 0..n {
+                bytes.extend_from_slice(&one);
+            }
+            self.entries.push((name.into(), "BF16", shape, bytes));
+        }
+        fn add_f32(&mut self, name: impl Into<String>, shape: Vec<usize>, scale: f32) {
+            let n: usize = shape.iter().product();
+            self.seed = self.seed.wrapping_add(1);
+            let vals = deterministic_vec(n, self.seed, scale);
+            let mut bytes = Vec::with_capacity(n * 4);
+            for v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            self.entries.push((name.into(), "F32", shape, bytes));
+        }
+        fn add_u8(&mut self, name: impl Into<String>, shape: Vec<usize>, base: u8, span: u8) {
+            let n: usize = shape.iter().product();
+            self.seed = self.seed.wrapping_add(1);
+            let mut s = self.seed;
+            let mut bytes = Vec::with_capacity(n);
+            for _ in 0..n {
+                s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let v = base.wrapping_add(((s >> 56) as u8) % span);
+                bytes.push(v);
+            }
+            self.entries.push((name.into(), "U8", shape, bytes));
+        }
+        fn add_conn(&mut self, prefix: &str, s: usize) {
+            self.add_bf16(format!("{prefix}.reader.read_logit"), vec![s], 0.2);
+            self.add_bf16(format!("{prefix}.writer.write_logit"), vec![s], 0.2);
+            self.add_bf16(
+                format!("{prefix}.writer.discount.retention_logit"),
+                vec![s],
+                0.2,
+            );
+        }
+        fn add_gdp(&mut self, p: &str, cfg: &(usize, usize, usize, usize, usize, usize)) {
+            let &(d, nh, qk, vd, hh, ck) = cfg;
+            let qd = nh * qk;
+            let kd = qd * hh;
+            let vo = nh * vd;
+            let vdim = vo * hh;
+            let nb = nh * hh;
+            self.add_bf16_ones(format!("{p}.attention_norm.weight"), vec![d]);
+            self.add_bf16(format!("{p}.attention.wq.weight"), vec![qd, d], 0.08);
+            self.add_bf16(format!("{p}.attention.wk.weight"), vec![kd, d], 0.08);
+            self.add_bf16(format!("{p}.attention.wv.weight"), vec![vdim, d], 0.08);
+            self.add_bf16(format!("{p}.attention.wo_gate.weight"), vec![vo, d], 0.08);
+            self.add_bf16(format!("{p}.attention.w_decay.weight"), vec![nh, d], 0.08);
+            self.add_bf16(format!("{p}.attention.w_beta.weight"), vec![nb, d], 0.08);
+            self.add_bf16(format!("{p}.attention.q_conv1d.weight"), vec![qd, ck], 0.2);
+            self.add_bf16(format!("{p}.attention.k_conv1d.weight"), vec![kd, ck], 0.2);
+            self.add_bf16(
+                format!("{p}.attention.v_conv1d.weight"),
+                vec![vdim, ck],
+                0.2,
+            );
+            self.add_bf16(format!("{p}.attention.decay.A_log"), vec![nh], 0.3);
+            self.add_bf16(format!("{p}.attention.decay.dt_bias"), vec![nh], 0.3);
+            self.add_bf16_ones(format!("{p}.attention.o_norm.weight"), vec![vo]);
+            self.add_bf16(format!("{p}.attention.wo.weight"), vec![d, vo], 0.08);
+        }
+        fn add_mqa(&mut self, p: &str, cfg: &(usize, usize, usize, usize, usize, usize)) {
+            let &(d, nh, nkv, hd, ih, id) = cfg;
+            let qd = nh * hd;
+            let kvd = nkv * hd;
+            self.add_bf16_ones(format!("{p}.attention_norm.weight"), vec![d]);
+            self.add_bf16(format!("{p}.attention.wq.weight"), vec![qd, d], 0.08);
+            self.add_bf16(format!("{p}.attention.wk.weight"), vec![kvd, d], 0.08);
+            self.add_bf16(format!("{p}.attention.wv.weight"), vec![kvd, d], 0.08);
+            self.add_bf16(format!("{p}.attention.wo.weight"), vec![d, qd], 0.08);
+            self.add_bf16_ones(
+                format!("{p}.attention.indexer.q_input_norm.weight"),
+                vec![d],
+            );
+            self.add_bf16(
+                format!("{p}.attention.indexer.q_input_norm.bias"),
+                vec![d],
+                0.05,
+            );
+            self.add_bf16(
+                format!("{p}.attention.indexer.wq_b.weight"),
+                vec![ih * id, d],
+                0.08,
+            );
+            self.add_bf16(
+                format!("{p}.attention.indexer.wk.weight"),
+                vec![id, d],
+                0.08,
+            );
+            self.add_bf16_ones(format!("{p}.attention.indexer.k_norm.weight"), vec![id]);
+            self.add_bf16(format!("{p}.attention.indexer.k_norm.bias"), vec![id], 0.05);
+            self.add_bf16(
+                format!("{p}.attention.indexer.weights_proj.weight"),
+                vec![ih, d],
+                0.08,
+            );
+        }
+        fn add_moe(&mut self, p: &str, cfg: &(usize, usize, usize, usize, usize), has_conn: bool) {
+            let &(d, ne, ld, eh, s) = cfg;
+            if has_conn {
+                self.add_conn(&format!("{p}.ffn_connection"), s);
+                self.add_bf16(format!("{p}.shortcut_moe_reader.read_logit"), vec![s], 0.2);
+            }
+            self.add_bf16_ones(format!("{p}.ffn_norm.weight"), vec![d]);
+            self.add_bf16_ones(format!("{p}.shortcut_moe_pre_norm.weight"), vec![d]);
+            self.add_bf16(format!("{p}.gate.weight"), vec![ne, d], 0.08);
+            self.add_bf16(
+                format!("{p}.routed_expert_down_proj.weight"),
+                vec![ld, d],
+                0.08,
+            );
+            self.add_f32(format!("{p}.router_biases"), vec![ne], 0.1);
+            self.add_bf16_ones(format!("{p}.routed_expert_norm.weight"), vec![ld]);
+            self.add_bf16(
+                format!("{p}.routed_expert_up_proj.weight"),
+                vec![d, ld],
+                0.08,
+            );
+            self.add_bf16(format!("{p}.shared_experts.w1.weight"), vec![eh, d], 0.08);
+            self.add_bf16(format!("{p}.shared_experts.w2.weight"), vec![d, eh], 0.08);
+            for e in 0..ne {
+                self.add_u8(
+                    format!("{p}.experts.{e}.w1.weight"),
+                    vec![eh, ld / 2],
+                    0,
+                    255,
+                );
+                self.add_u8(
+                    format!("{p}.experts.{e}.w1.weight_scale"),
+                    vec![eh, ld / 32],
+                    122,
+                    5,
+                );
+                self.add_u8(
+                    format!("{p}.experts.{e}.w2.weight"),
+                    vec![ld, eh / 2],
+                    0,
+                    255,
+                );
+                self.add_u8(
+                    format!("{p}.experts.{e}.w2.weight_scale"),
+                    vec![ld, eh / 32],
+                    122,
+                    5,
+                );
+            }
+        }
+        fn write_safetensors(self, path: &std::path::Path) {
+            let mut header = serde_json::Map::new();
+            let mut payload = Vec::new();
+            for (name, dtype, shape, bytes) in self.entries {
+                let start = payload.len();
+                payload.extend_from_slice(&bytes);
+                let end = payload.len();
+                header.insert(
+                    name,
+                    serde_json::json!({
+                        "dtype": dtype,
+                        "shape": shape,
+                        "data_offsets": [start, end],
+                    }),
+                );
+            }
+            let header_bytes = serde_json::to_vec(&header).expect("serialize header");
+            let mut out = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+            out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(&header_bytes);
+            out.extend_from_slice(&payload);
+            std::fs::write(path, out).expect("write consolidated.safetensors");
+        }
+    }
+
+    let mut tb = TensorBuilder::new();
+    tb.add_bf16("tok_embeddings.weight", vec![vocab, dim], 0.3);
+    tb.add_bf16("wide_residual_readout.read_logit", vec![n_streams], 0.2);
+    tb.add_bf16_ones("norm.weight", vec![dim]);
+    tb.add_bf16("output.weight", vec![vocab, dim], 0.25);
+    let gdp_cfg = (dim, gdp_heads, gdp_qk, gdp_v, gdp_hh, conv_k);
+    let mqa_cfg = (dim, n_heads, n_kv_heads, head_dim, idx_h, idx_d);
+    let moe_cfg = (dim, ne, ld, eh, n_streams);
+    // Block 0: M- (layers.0 GDP + layers.1 Dense)
+    tb.add_conn("layers.0.attention_connection", n_streams);
+    tb.add_gdp("layers.0", &gdp_cfg);
+    tb.add_conn("layers.1.ffn_connection", n_streams);
+    tb.add_bf16_ones("layers.1.ffn_norm.weight", vec![dim]);
+    tb.add_bf16("layers.1.ffn.ffn.w1.weight", vec![hidden_dim, dim], 0.08);
+    tb.add_bf16("layers.1.ffn.ffn.w2.weight", vec![dim, hidden_dim], 0.08);
+    // Block 1: M (layers.2 GDP, no FFN)
+    tb.add_conn("layers.2.attention_connection", n_streams);
+    tb.add_gdp("layers.2", &gdp_cfg);
+    // Block 2: *E (layers.3 Sparse MQA + layers.4 ShortcutMoE)
+    tb.add_conn("layers.3.attention_connection", n_streams);
+    tb.add_mqa("layers.3", &mqa_cfg);
+    tb.add_moe("layers.4", &moe_cfg, true);
+    // Embedded MTP drafter (mtp_layers.0)
+    tb.add_bf16_ones("mtp_norm_e.weight", vec![dim]);
+    tb.add_bf16_ones("mtp_norm_h.weight", vec![dim]);
+    tb.add_bf16("mtp_linear.weight", vec![dim, 2 * dim], 0.08);
+    tb.add_bf16_ones("mtp_norm.weight", vec![dim]);
+    tb.add_mqa("mtp_layers.0", &mqa_cfg);
+    tb.add_moe("mtp_layers.0", &moe_cfg, false);
+    tb.write_safetensors(&dir.join("consolidated.safetensors"));
+
+    let prompts: [Vec<TokenId>; 4] = [
+        vec![3, 19, 44].into_iter().map(TokenId::new).collect(),
+        vec![7, 22, 81, 14, 99, 5, 110]
+            .into_iter()
+            .map(TokenId::new)
+            .collect(),
+        vec![12, 33, 54, 75, 96, 117, 138, 159, 180, 201, 222]
+            .into_iter()
+            .map(TokenId::new)
+            .collect(),
+        vec![61, 12, 88, 45, 200]
+            .into_iter()
+            .map(TokenId::new)
+            .collect(),
+    ];
+
+    let read_logits_row =
+        |backend: &Arc<dyn Backend>, logits: &shiso_core::Logits<'_>, row: u32| {
+            let mut bytes = vec![0u8; vocab * 4];
+            backend
+                .copy_d2h(logits.row(row).expect("row"), &mut bytes)
+                .expect("d2h row");
+            bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().expect("4b")))
+                .collect::<Vec<f32>>()
+        };
+    let read_picks = |backend: &Arc<dyn Backend>, logits: &shiso_core::Logits<'_>, n: usize| {
+        let mut bytes = vec![0u8; n * 4];
+        backend
+            .copy_d2h(
+                logits
+                    .picks()
+                    .expect("picks")
+                    .slice(0, (n * 4) as u64)
+                    .expect("ps"),
+                &mut bytes,
+            )
+            .expect("d2h picks");
+        bytes
+            .chunks_exact(4)
+            .map(|c| TokenId::new(i32::from_le_bytes(c.try_into().expect("4b")) as u32))
+            .collect::<Vec<_>>()
+    };
+
+    // 1. Test `decode_batch` (MTP=0) for C=2 and C=4 across dense->sparse transition (topk=8).
+    for c in [2usize, 4] {
+        let mut ref_model = NemoChonkModel::load_with_options(Arc::clone(&backend), &dir, 128, 0)
+            .expect("load ref");
+        let mut bat_model = NemoChonkModel::load_with_options(Arc::clone(&backend), &dir, 128, 0)
+            .expect("load bat");
+
+        let mut ref_s = Vec::new();
+        let mut bat_s = Vec::new();
+        let mut next_ref = Vec::new();
+        let mut next_bat = Vec::new();
+        for p in &prompts[..c] {
+            let rs = ref_model.open_session().expect("open rs");
+            let bs = bat_model.open_session().expect("open bs");
+            let rt = {
+                let l = ref_model.prefill_last(rs, p).expect("ref prefill");
+                read_picks(&backend, &l, 1)[0]
+            };
+            let bt = {
+                let l = bat_model.prefill_last(bs, p).expect("bat prefill");
+                read_picks(&backend, &l, 1)[0]
+            };
+            assert_eq!(bt, rt);
+            ref_s.push(rs);
+            bat_s.push(bs);
+            next_ref.push(rt);
+            next_bat.push(bt);
+        }
+
+        // Run 8 decode steps so shorter sessions cross topk=8 while longer sessions are already sparse.
+        for step in 0..8 {
+            let mut ref_logits = Vec::new();
+            for i in 0..c {
+                let l = ref_model
+                    .decode_batch(&[DecodeStep {
+                        session: ref_s[i],
+                        token: next_ref[i],
+                    }])
+                    .expect("ref decode");
+                ref_logits.push(read_logits_row(&backend, &l, 0));
+                next_ref[i] = read_picks(&backend, &l, 1)[0];
+            }
+            let steps: Vec<DecodeStep> = (0..c)
+                .map(|i| DecodeStep {
+                    session: bat_s[i],
+                    token: next_bat[i],
+                })
+                .collect();
+            let bl = bat_model.decode_batch(&steps).expect("bat decode");
+            let bpicks = read_picks(&backend, &bl, c);
+            for i in 0..c {
+                let got_row = read_logits_row(&backend, &bl, i as u32);
+                let diff = max_abs_diff(&got_row, &ref_logits[i]);
+                assert!(
+                    diff < 1e-4,
+                    "decode_batch C={c} step={step} sess={i} logit diff {diff}"
+                );
+                assert_eq!(
+                    bpicks[i], next_ref[i],
+                    "decode_batch C={c} step={step} sess={i} pick mismatch"
+                );
+            }
+            next_bat = bpicks;
+        }
+        ref_model.teardown().expect("td ref");
+        bat_model.teardown().expect("td bat");
+    }
+
+    // 2. Test `speculate_batch` and `verify_blocks`/`settle_blocks` (MTP=3) for C=2 and C=4.
+    for c in [2usize, 4] {
+        let mut ref_model = NemoChonkModel::load_with_options(Arc::clone(&backend), &dir, 128, 3)
+            .expect("load ref3");
+        let mut bat_model = NemoChonkModel::load_with_options(Arc::clone(&backend), &dir, 128, 3)
+            .expect("load bat3");
+
+        let mut ref_s = Vec::new();
+        let mut bat_s = Vec::new();
+        let mut cur_ref = Vec::new();
+        let mut cur_bat = Vec::new();
+        for p in &prompts[..c] {
+            let rs = ref_model.open_session().expect("open rs");
+            let bs = bat_model.open_session().expect("open bs");
+            let rt = {
+                let l = ref_model.prefill_last(rs, p).expect("ref prefill");
+                read_picks(&backend, &l, 1)[0]
+            };
+            let bt = {
+                let l = bat_model.prefill_last(bs, p).expect("bat prefill");
+                read_picks(&backend, &l, 1)[0]
+            };
+            ref_s.push(rs);
+            bat_s.push(bs);
+            cur_ref.push(rt);
+            cur_bat.push(bt);
+        }
+
+        // 2a. Multi-step `speculate_batch` vs independent `speculate`.
+        for step in 0..4 {
+            let mut want_spec = Vec::new();
+            for i in 0..c {
+                let sp = ref_model.speculate(ref_s[i], cur_ref[i]).expect("ref spec");
+                cur_ref[i] = *sp.produced.last().expect("non-empty");
+                want_spec.push(sp);
+            }
+            let pairs: Vec<(shiso_core::SessionId, TokenId)> =
+                (0..c).map(|i| (bat_s[i], cur_bat[i])).collect();
+            let got_spec = bat_model.speculate_batch(&pairs).expect("bat spec");
+            for i in 0..c {
+                assert_eq!(
+                    got_spec[i].drafted, want_spec[i].drafted,
+                    "speculate_batch C={c} step={step} sess={i} drafted mismatch"
+                );
+                assert_eq!(
+                    got_spec[i].produced, want_spec[i].produced,
+                    "speculate_batch C={c} step={step} sess={i} produced mismatch"
+                );
+                assert_eq!(
+                    got_spec[i].accepted, want_spec[i].accepted,
+                    "speculate_batch C={c} step={step} sess={i} accepted mismatch"
+                );
+                cur_bat[i] = *got_spec[i].produced.last().expect("non-empty");
+            }
+        }
+
+        // 2b. All-greedy `verify_blocks` + `settle_blocks` (exercises batched Q4 `tops` path).
+        let mut greedy_ref_drafts = Vec::with_capacity(c);
+        for i in 0..c {
+            let blk = ref_model
+                .verify_block(ref_s[i], cur_ref[i], DraftHint::greedy(), &[])
+                .expect("ref greedy verify_block")
+                .expect("Some");
+            greedy_ref_drafts.push(blk.drafts.clone());
+            let acc = (i as u32) % 2;
+            ref_model
+                .settle_block(ref_s[i], blk, acc)
+                .expect("ref greedy settle");
+        }
+        let greedy_steps: Vec<BlockStep<'_>> = (0..c)
+            .map(|i| BlockStep {
+                session: bat_s[i],
+                first: cur_bat[i],
+                hint: DraftHint::greedy(),
+                proposal: &[],
+            })
+            .collect();
+        let greedy_bat_blocks = bat_model
+            .verify_blocks(&greedy_steps)
+            .expect("bat greedy verify_blocks")
+            .expect("Some");
+        assert_eq!(greedy_bat_blocks.len(), c);
+        for i in 0..c {
+            assert_eq!(greedy_bat_blocks[i].drafts, greedy_ref_drafts[i]);
+            assert_eq!(
+                greedy_bat_blocks[i].tops.len(),
+                1 + greedy_bat_blocks[i].drafts.len(),
+                "all-greedy verify_blocks must return Q4 tops"
+            );
+            assert!(greedy_bat_blocks[i].logits.is_empty());
+        }
+        let greedy_kept: Vec<KeptDrafts> = (0..c)
+            .map(|i| KeptDrafts {
+                session: bat_s[i],
+                accepted: (i as u32) % 2,
+            })
+            .collect();
+        bat_model
+            .settle_blocks(&greedy_kept)
+            .expect("greedy settle_blocks");
+
+        // 2c. `verify_blocks` + `settle_blocks` with mixed greedy/sampled hints,
+        // custom proposal overrides, and forced heterogeneous partial acceptances (`0, 2, 1, 3`).
+        let forced_kept = [0u32, 2, 1, 3];
+        let custom_prop = [TokenId::new(11), TokenId::new(22)];
+        let sampled_hint = DraftHint {
+            key: 42,
+            sampling: SamplingParams {
+                temperature: 0.7,
+                top_k: std::num::NonZeroU32::new(40),
+                top_p: 0.9,
+                min_p: 0.0,
+            },
+        };
+        let mut ref_blocks = Vec::new();
+        for i in 0..c {
+            let prop: &[TokenId] = if i == 1 { &custom_prop } else { &[] };
+            let blk = ref_model
+                .verify_block(ref_s[i], cur_ref[i], sampled_hint, prop)
+                .expect("ref verify_block")
+                .expect("Some");
+            let acc = forced_kept[i].min(blk.drafts.len() as u32);
+            ref_blocks.push(blk.clone());
+            ref_model
+                .settle_block(ref_s[i], blk, acc)
+                .expect("ref settle");
+        }
+
+        let block_steps: Vec<BlockStep<'_>> = (0..c)
+            .map(|i| BlockStep {
+                session: bat_s[i],
+                first: cur_bat[i],
+                hint: if i % 2 == 0 {
+                    DraftHint::greedy()
+                } else {
+                    sampled_hint
+                },
+                // Pin verified draft tokens to `ref_blocks[i].drafts` (which already includes
+                // `custom_prop` for session 1) so every row verifies identical tokens even if
+                // 7-bit BF16 cuBLAS rounding from step 2b flips a random synthetic draft tie.
+                proposal: ref_blocks[i].drafts.as_slice(),
+            })
+            .collect();
+        let bat_blocks = bat_model
+            .verify_blocks(&block_steps)
+            .expect("bat verify_blocks")
+            .expect("Some");
+        assert_eq!(bat_blocks.len(), c);
+        for i in 0..c {
+            assert_eq!(
+                bat_blocks[i].drafts, ref_blocks[i].drafts,
+                "verify_blocks C={c} sess={i} drafts mismatch"
+            );
+            // Mixed batch returns full logits for every row; verify tight cosine & max_abs
+            // against single-session reference (batched rows >= 5 uses cuBLAS BF16 activations).
+            assert_eq!(
+                bat_blocks[i].logits.len(),
+                (1 + bat_blocks[i].drafts.len()) * vocab
+            );
+            for row in 0..=bat_blocks[i].drafts.len() {
+                let got_row = bat_blocks[i].row(row);
+                let want_row = ref_blocks[i].row(row);
+                let diff = max_abs_diff(got_row, want_row);
+                let (mut dot, mut ng, mut nw) = (0.0_f64, 0.0_f64, 0.0_f64);
+                for (&g, &w) in got_row.iter().zip(want_row) {
+                    assert!(g.is_finite());
+                    dot += f64::from(g) * f64::from(w);
+                    ng += f64::from(g) * f64::from(g);
+                    nw += f64::from(w) * f64::from(w);
+                }
+                let cos = dot / (ng.sqrt() * nw.sqrt());
+                assert!(
+                    cos > 0.999 && diff < 0.05,
+                    "verify_blocks C={c} sess={i} row={row} diverged: cos={cos:.6}, diff={diff:.6}"
+                );
+            }
+        }
+
+        let kept: Vec<KeptDrafts> = (0..c)
+            .map(|i| KeptDrafts {
+                session: bat_s[i],
+                accepted: forced_kept[i].min(bat_blocks[i].drafts.len() as u32),
+            })
+            .collect();
+        bat_model.settle_blocks(&kept).expect("settle_blocks");
+
+        // Follow up with a batched `decode_batch` step to prove GDP rollback + MTP KV caches
+        // remained 100% aligned with single-session reference after heterogeneous partial settles!
+        let probe_tok = TokenId::new(77);
+        let mut ref_after = Vec::new();
+        for &sess in ref_s.iter().take(c) {
+            let l = ref_model
+                .decode_batch(&[DecodeStep {
+                    session: sess,
+                    token: probe_tok,
+                }])
+                .expect("ref post-settle decode");
+            ref_after.push(read_logits_row(&backend, &l, 0));
+        }
+        let bat_steps: Vec<DecodeStep> = (0..c)
+            .map(|i| DecodeStep {
+                session: bat_s[i],
+                token: probe_tok,
+            })
+            .collect();
+        let bat_after = bat_model
+            .decode_batch(&bat_steps)
+            .expect("bat post-settle decode");
+        for (i, ref_row) in ref_after.iter().enumerate().take(c) {
+            let got_row = read_logits_row(&backend, &bat_after, i as u32);
+            let diff = max_abs_diff(&got_row, ref_row);
+            assert!(
+                diff < 0.05,
+                "post-settle decode_batch C={c} sess={i} diverged (diff={diff})"
+            );
+        }
+
+        // Verify error contracts: `settle_blocks` without preceding `verify_blocks` returns
+        // Unsupported; wrong session order returns Unsupported; `accepted > drafted` returns ShapeMismatch.
+        assert!(matches!(
+            bat_model.settle_blocks(&kept),
+            Err(CoreError::Unsupported { .. })
+        ));
+        let _ = bat_model
+            .verify_blocks(&greedy_steps)
+            .expect("verify before order test")
+            .expect("Some");
+        let mut wrong_order = vec![
+            KeptDrafts {
+                session: bat_s[1],
+                accepted: 0,
+            },
+            KeptDrafts {
+                session: bat_s[0],
+                accepted: 0,
+            },
+        ];
+        for &sid in &bat_s[2..c] {
+            wrong_order.push(KeptDrafts {
+                session: sid,
+                accepted: 0,
+            });
+        }
+        assert!(matches!(
+            bat_model.settle_blocks(&wrong_order),
+            Err(CoreError::Unsupported { .. })
+        ));
+        let _ = bat_model
+            .verify_blocks(&greedy_steps)
+            .expect("verify before overflow test")
+            .expect("Some");
+        let mut over_kept = greedy_kept.clone();
+        over_kept[0].accepted = 99;
+        assert!(matches!(
+            bat_model.settle_blocks(&over_kept),
+            Err(CoreError::ShapeMismatch { .. })
+        ));
+
+        ref_model.teardown().expect("td ref3");
+        bat_model.teardown().expect("td bat3");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
