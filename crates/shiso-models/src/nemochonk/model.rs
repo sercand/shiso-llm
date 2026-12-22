@@ -31,11 +31,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytemuck::cast_slice;
-use shiso_core::model::{BlockStep, KeptDrafts};
+use shiso_core::model::{BlockStep, KeptDrafts, PromptRun};
 use shiso_core::{
     Backend, CoreError, CoreResult, DecodeStep, DeviceBuffer, DeviceView, DraftHint, GraphKey,
-    Logits, MediaModel, MemTag, Model, ModelInfo, SessionId, Speculated, Speculating, TokenId,
-    VerifiedBlock, VisionPrefill, alloc, alloc_tagged,
+    Logits, MediaModel, MemTag, Model, ModelInfo, NO_BATCHED_PROMPT_PASS, SessionId, Speculated,
+    Speculating, TokenId, VerifiedBlock, VisionPrefill, alloc, alloc_tagged,
 };
 
 use super::config::{BlockSpec, NemoChonkConfig};
@@ -43,18 +43,21 @@ use super::mtp::{DraftBlockDesc, DraftBlocksBatchDesc, MtpSettleEntry, NemoChonk
 use super::ops::{
     self, ARGMAX_STAGE1_BLOCKS, ArgmaxArgs, BatchRowMeta, BatchSessMeta, EmbedF32Args,
     EmbedWideArgs, FP8_MQA_KV_ROW_BYTES, FastCaps, GatedNormArgs, GdpConvArgs, GdpConvQkvBatchArgs,
-    GdpConvQkvBatchViews, GdpConvQkvSnapArgs, GdpConvQkvSnapViews, GdpRecBatchArgs,
-    GdpRecBatchViews, GdpRecSnapArgs, GdpRecurrenceArgs, GdpRecurrenceViews,
-    IDX_TOPK_MULTIBLOCK_MIN_SEQ, IdxKCacheArgs, IdxQQuantArgs, IdxScoresArgs, IdxScoresBatchArgs,
-    IdxTopkArgs, IdxTopkBatchArgs, IdxTopkMbViews, KvWriteBatchArgs, KvWriteDposArgs,
-    LM_XPACK_STRIDE_U32, LinearArgs, LinearRelu2Args, LinearSplit2Args, LinearSplit4Args,
-    LinearSplit6Args, LinearWideWriteArgs, LinearWideWriteViews, LmHeadQ4GreedyViews, LmScreenArgs,
-    MOE_W1W2_K_SPLITS_MAX, MQA_SPLITK_SPLITS, MoeGroupedViews, MoePlanArgs, MoeReduceSplitArgs,
-    MoeRouteArgs, MoeW1Args, MoeW1CompactArgs, MoeW1CompactViews, MoeW1W2FusedArgs,
-    MoeW1W2FusedViews, MoeW2Args, MoeW2SparseArgs, MoeW2SparseViews, MqaAttnArgs, MqaAttnBatchArgs,
-    MqaAttnSplitkArgs, MqaKvWriteArgs, MqaSharedKvArgs, MqaSplitkViews, NormArgs,
-    Q4_BATCH_MAX_ROWS, Split4Views, Split6Views, SuppressArgs, TARGET_Q4_SURVIVOR_CAP,
-    V8_BATCH_MAX_ROWS, WideReadArgs, WideWriteViews,
+    GdpConvQkvBatchViews, GdpConvQkvPrefillViews, GdpConvQkvSnapArgs, GdpConvQkvSnapViews,
+    GdpPrefillPrepArgs, GdpPrefillPrepViews, GdpPrefillScanArgs, GdpPrefillScanBatchArgs,
+    GdpPrefillScanBatchViews, GdpPrefillScanViews, GdpRecBatchArgs, GdpRecBatchViews,
+    GdpRecSnapArgs, GdpRecurrenceArgs, GdpRecurrenceViews, IDX_TOPK_MULTIBLOCK_MIN_SEQ,
+    IdxKCacheArgs, IdxQQuantArgs, IdxScoresArgs, IdxScoresBatchArgs, IdxTopkArgs, IdxTopkBatchArgs,
+    IdxTopkMbViews, KvWriteBatchArgs, KvWriteDposArgs, LM_XPACK_STRIDE_U32, LinearArgs,
+    LinearRelu2Args, LinearSplit2Args, LinearSplit4Args, LinearSplit6Args, LinearWideWriteArgs,
+    LinearWideWriteViews, LmHeadQ4GreedyViews, LmScreenArgs, MOE_PREFILL_GROUP_ROWS,
+    MOE_W1W2_K_SPLITS_MAX, MQA_SPLITK_SPLITS, MoeGroupedViews, MoePlanArgs, MoePlanPrefillArgs,
+    MoeReduceSplitArgs, MoeRouteArgs, MoeW1Args, MoeW1CompactArgs, MoeW1CompactViews, MoeW1TcArgs,
+    MoeW1TcViews, MoeW1W2FusedArgs, MoeW1W2FusedViews, MoeW2Args, MoeW2SparseArgs,
+    MoeW2SparseViews, MoeW2TcArgs, MoeW2TcViews, MqaAttnArgs, MqaAttnBatchArgs, MqaAttnSplitkArgs,
+    MqaKvWriteArgs, MqaSharedKvArgs, MqaSplitkViews, NormArgs, Q4_BATCH_MAX_ROWS, Split4Views,
+    Split6Views, SuppressArgs, TARGET_Q4_SURVIVOR_CAP, V8_BATCH_MAX_ROWS, WideReadArgs,
+    WideWriteViews,
 };
 use super::weights::{
     BlockWeights, ConsolidatedDir, FfnWeights, GdpWeights, MixerWeights, MoeFfnWeights,
@@ -84,13 +87,22 @@ enum ForwardMode {
 }
 
 /// Maximum token rows processed in one forward pass chunk.
-const MAX_PASS_ROWS: u32 = 512;
+const MAX_PASS_ROWS: u32 = 2048;
 
 /// Initial per-session KV/indexer capacity before growing on demand up to `ctx`.
 const INITIAL_KV_CAP: u32 = 8192;
 
-/// Sub-chunk size for DSA indexer scoring so scratch stays <= 128 MiB at 1M context.
+/// Sub-chunk size for DSA indexer scoring at long contexts (>32K) so scratch stays <= 128 MiB at 1M context.
 const IDX_SCORE_CHUNK_ROWS: u32 = 32;
+
+/// Indexer score sub-chunk rows bounded by sequence length (`256` up to 32K, `32` beyond).
+const fn idx_score_chunk_rows(seq_len_max: u32) -> u32 {
+    if seq_len_max <= 32_768 {
+        256
+    } else {
+        IDX_SCORE_CHUNK_ROWS
+    }
+}
 
 /// Minimum pass rows that trigger expert-grouped MXFP4 kernels instead of direct launches.
 const MOE_GROUP_MIN_ROWS: u32 = 32;
@@ -255,12 +267,16 @@ impl GdpBlockSnaps {
 /// Output mode for [`NemoChonkModel::forward_blocks_batched`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BatchedForwardMode {
-    /// Cross-session `decode_batch`: writes `[C, vocab]` BF16 logits + picks into `batch_*`.
+    /// Cross-session `decode_batch`: writes `[C, vocab]` logits + picks into `batch_*`.
     DecodeLogits,
     /// Cross-session speculative verification using exact Q4 Cauchy-Schwarz greedy screening.
     VerifyGreedyQ4,
-    /// Cross-session speculative verification computing full `[total_rows, vocab]` BF16 logits.
+    /// Cross-session speculative verification computing full `[total_rows, vocab]` logits.
     VerifyLogits { mask_suppressed: bool },
+    /// Cross-session batched prefill chunk; computes `final_hidden_all` when MTP is
+    /// active or when `capture_last_hidden` is true so finishing sessions can gather
+    /// their last hidden row into `batch_final_hidden`.
+    Prefill { capture_last_hidden: bool },
 }
 
 /// Per-pass batch metadata forwarded through [`run_block_batched`].
@@ -377,6 +393,7 @@ struct Scratch {
     gdp_gate: DeviceBuffer,
     gdp_decay: DeviceBuffer,
     gdp_beta: DeviceBuffer,
+    gdp_gram: DeviceBuffer,
     gdp_rec_out: DeviceBuffer,
     gdp_norm_out: DeviceBuffer,
     // Sparse MQA + DSA indexer scratch
@@ -437,8 +454,9 @@ struct Scratch {
     verify_cap: u32,
     verify_logits: Option<DeviceBuffer>,
     verify_picks: Option<DeviceBuffer>,
-    /// Multi-session `decode_batch` staging (`cap_batch_rows` rows).
+    /// Multi-session `decode_batch` / `prefill_last_many` staging (`batch_cap` rows).
     batch_cap: u32,
+    batch_final_hidden: DeviceBuffer,
     batch_logits: DeviceBuffer,
     batch_picks: DeviceBuffer,
     /// Lazily grown cross-session pointer & metadata tables.
@@ -519,6 +537,7 @@ impl Scratch {
             gdp_gate: alloc_tagged(backend, act, r * gdp_v_out * f32b)?,
             gdp_decay: alloc_tagged(backend, act, r * gdp_nh * f32b)?,
             gdp_beta: alloc_tagged(backend, act, r * gdp_nb * f32b)?,
+            gdp_gram: alloc_tagged(backend, act, r * gdp_nh * 16 * f32b)?,
             gdp_rec_out: alloc_tagged(backend, act, r * gdp_v_out * f32b)?,
             gdp_norm_out: alloc_tagged(backend, act, r * gdp_v_out * f32b)?,
             mqa_q: alloc_tagged(backend, act, r * mqa_q_dim * f32b)?,
@@ -584,6 +603,7 @@ impl Scratch {
             verify_logits: None,
             verify_picks: None,
             batch_cap: 1,
+            batch_final_hidden: alloc_tagged(backend, act, d * f32b)?,
             batch_logits: alloc_tagged(backend, act, vocab * f32b)?,
             batch_picks: alloc_tagged(backend, act, 4)?,
             batch_sess_cap: 0,
@@ -755,11 +775,17 @@ impl Scratch {
     fn ensure_batch_cap(
         &mut self,
         backend: &Arc<dyn Backend>,
+        dim: u32,
         vocab: u32,
         n: u32,
     ) -> CoreResult<()> {
         if n > self.batch_cap {
             let new_cap = n.next_power_of_two();
+            self.batch_final_hidden = alloc_tagged(
+                backend,
+                MemTag::Activations,
+                u64::from(new_cap) * u64::from(dim) * 4,
+            )?;
             self.batch_logits = alloc_tagged(
                 backend,
                 MemTag::Activations,
@@ -942,6 +968,7 @@ impl NemoChonkModel {
             compact_moe = caps.moe_compact_sparse,
             lm_head_screen = caps.lm_head_screen,
             gdp_fused_snap = caps.gdp_fused_snap,
+            prefill_fast = caps.prefill_fast,
             seconds = t0.elapsed().as_secs_f64(),
             "nemochonk checkpoint loaded"
         );
@@ -986,8 +1013,17 @@ impl NemoChonkModel {
     fn ensure_scratch(&mut self, rows: u32) -> CoreResult<()> {
         if rows > self.scratch.cap_rows {
             self.invalidate_graphs();
+            let old_batch_cap = self.scratch.batch_cap;
             let new_cap = rows.next_power_of_two().min(MAX_PASS_ROWS);
             self.scratch = Scratch::alloc_for(&self.backend, &self.config, new_cap)?;
+            if old_batch_cap > 1 {
+                self.scratch.ensure_batch_cap(
+                    &self.backend,
+                    self.config.dim,
+                    self.info.vocab,
+                    old_batch_cap,
+                )?;
+            }
         }
         Ok(())
     }
@@ -1434,7 +1470,7 @@ impl NemoChonkModel {
         if let Some(dsa) = &self.config.dsa
             && required > dsa.topk
         {
-            let chunk_cap = rows.min(IDX_SCORE_CHUNK_ROWS);
+            let chunk_cap = rows.min(idx_score_chunk_rows(required));
             let score_stride = u64::from(required);
             self.scratch
                 .ensure_idx_scores(&self.backend, u64::from(chunk_cap) * score_stride * 4)?;
@@ -1914,7 +1950,8 @@ impl NemoChonkModel {
         if let Some(dsa) = &self.config.dsa
             && max_seq_len > dsa.topk
         {
-            let score_bytes = u64::from(total_rows) * u64::from(max_seq_len) * 4;
+            let chunk_cap = total_rows.min(idx_score_chunk_rows(max_seq_len));
+            let score_bytes = u64::from(chunk_cap) * u64::from(max_seq_len) * 4;
             self.scratch.ensure_idx_scores(&self.backend, score_bytes)?;
             if max_seq_len > IDX_TOPK_MULTIBLOCK_MIN_SEQ {
                 self.scratch.ensure_idx_mb(&self.backend, 1)?;
@@ -1922,12 +1959,17 @@ impl NemoChonkModel {
         }
         match mode {
             BatchedForwardMode::DecodeLogits => {
-                self.scratch
-                    .ensure_batch_cap(&self.backend, self.config.vocab_size, total_rows)?;
+                self.scratch.ensure_batch_cap(
+                    &self.backend,
+                    self.config.dim,
+                    self.config.vocab_size,
+                    total_rows,
+                )?;
                 if self.scratch.ensure_argmax_cap(&self.backend, total_rows)? {
                     self.invalidate_graphs();
                 }
             }
+            BatchedForwardMode::Prefill { .. } => {}
             BatchedForwardMode::VerifyGreedyQ4 => {
                 if total_rows > self.scratch.verify_cap {
                     self.invalidate_graphs();
@@ -1960,7 +2002,10 @@ impl NemoChonkModel {
             }
         }
 
-        let save_snaps = !matches!(mode, BatchedForwardMode::DecodeLogits);
+        let save_snaps = matches!(
+            mode,
+            BatchedForwardMode::VerifyGreedyQ4 | BatchedForwardMode::VerifyLogits { .. }
+        );
         let snap_depth = if save_snaps {
             let (grew, depth) = {
                 let snaps = self.gdp_snaps.as_mut().ok_or(CoreError::Unsupported {
@@ -2010,7 +2055,11 @@ impl NemoChonkModel {
         let d = self.config.dim;
         let num_streams = self.config.wide_residual.num_residuals;
         let eps = self.config.norm_eps;
-        if matches!(mode, BatchedForwardMode::DecodeLogits) && self.mtp.is_some() {
+        if matches!(
+            mode,
+            BatchedForwardMode::DecodeLogits | BatchedForwardMode::Prefill { .. }
+        ) && self.mtp.is_some()
+        {
             ops::embed_f32(
                 self.backend.as_ref(),
                 EmbedF32Args {
@@ -2082,21 +2131,44 @@ impl NemoChonkModel {
         }
 
         // 8. Final readout + optional MTP absorb + LM head.
-        ops::wide_read_rmsnorm_bf16(
-            self.backend.as_ref(),
-            WideReadArgs {
-                rows: total_rows,
-                hidden: d,
-                num_streams,
-                eps,
-            },
-            self.scratch.streams.view(),
-            self.weights.final_read_logit.view(),
-            self.weights.final_norm.view(),
-            self.scratch.final_hidden_all.view(),
-        )?;
+        let need_final_hidden = match mode {
+            BatchedForwardMode::Prefill {
+                capture_last_hidden,
+            } => capture_last_hidden || self.mtp.is_some(),
+            _ => true,
+        };
+        if need_final_hidden {
+            ops::wide_read_rmsnorm_bf16(
+                self.backend.as_ref(),
+                WideReadArgs {
+                    rows: total_rows,
+                    hidden: d,
+                    num_streams,
+                    eps,
+                },
+                self.scratch.streams.view(),
+                self.weights.final_read_logit.view(),
+                self.weights.final_norm.view(),
+                self.scratch.final_hidden_all.view(),
+            )?;
+        }
 
         match mode {
+            BatchedForwardMode::Prefill { .. } => {
+                if let Some(mtp) = &mut self.mtp {
+                    let row_bytes = u64::from(d) * 4;
+                    for (sm, &(sid, _)) in sess_meta_host.iter().zip(spans.iter()) {
+                        let off = u64::from(sm.row_start) * row_bytes;
+                        let len = u64::from(sm.row_len) * row_bytes;
+                        mtp.absorb_after_target_pass(
+                            sid,
+                            self.scratch.embeds_f32.slice(off, len)?,
+                            self.scratch.final_hidden_all.slice(off, len)?,
+                            sm.row_len,
+                        )?;
+                    }
+                }
+            }
             BatchedForwardMode::DecodeLogits => {
                 if let Some(mtp) = &mut self.mtp {
                     mtp.absorb_decode_batch(
@@ -2801,80 +2873,322 @@ fn run_gdp(
             },
         )?;
     } else {
-        ops::linear_bf16(
-            backend,
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: q_dim,
-            },
-            scratch.normed.view(),
-            scratch.x_bf16.view(),
-            w.in_slice(0)?,
-            scratch.gdp_q_raw.view(),
-        )?;
-        ops::linear_bf16(
-            backend,
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: k_dim,
-            },
-            scratch.normed.view(),
-            scratch.x_bf16.view(),
-            w.in_slice(1)?,
-            scratch.gdp_k_raw.view(),
-        )?;
-        ops::linear_bf16(
-            backend,
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: v_dim,
-            },
-            scratch.normed.view(),
-            scratch.x_bf16.view(),
-            w.in_slice(2)?,
-            scratch.gdp_v_raw.view(),
-        )?;
-        ops::linear_bf16(
-            backend,
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: v_out,
-            },
-            scratch.normed.view(),
-            scratch.x_bf16.view(),
-            w.in_slice(3)?,
-            scratch.gdp_gate.view(),
-        )?;
-        ops::linear_bf16_direct(
-            backend,
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: nh,
-            },
-            scratch.normed.view(),
-            w.in_slice(4)?,
-            scratch.gdp_decay.view(),
-        )?;
-        ops::linear_bf16_direct(
-            backend,
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: nb,
-            },
-            scratch.normed.view(),
-            w.in_slice(5)?,
-            scratch.gdp_beta.view(),
-        )?;
+        let can_precast = rows >= ops::BLAS_MIN_ROWS && backend.as_blas().is_some();
+        let mut precast_ok = false;
+        if can_precast {
+            let elems = rows * d;
+            ops::f32_to_bf16(backend, elems, scratch.normed.view(), scratch.x_bf16.view())?;
+            precast_ok = ops::linear_bf16_precast(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: q_dim,
+                },
+                scratch.x_bf16.view(),
+                w.in_slice(0)?,
+                scratch.gdp_q_raw.view(),
+                0.0,
+            )?;
+        }
+        if precast_ok {
+            let ok1 = ops::linear_bf16_precast(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: k_dim,
+                },
+                scratch.x_bf16.view(),
+                w.in_slice(1)?,
+                scratch.gdp_k_raw.view(),
+                0.0,
+            )?;
+            let ok2 = ops::linear_bf16_precast(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: v_dim,
+                },
+                scratch.x_bf16.view(),
+                w.in_slice(2)?,
+                scratch.gdp_v_raw.view(),
+                0.0,
+            )?;
+            let ok3 = ops::linear_bf16_precast(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: v_out,
+                },
+                scratch.x_bf16.view(),
+                w.in_slice(3)?,
+                scratch.gdp_gate.view(),
+                0.0,
+            )?;
+            if !ok1 {
+                ops::linear_bf16_direct(
+                    backend,
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim: k_dim,
+                    },
+                    scratch.normed.view(),
+                    w.in_slice(1)?,
+                    scratch.gdp_k_raw.view(),
+                )?;
+            }
+            if !ok2 {
+                ops::linear_bf16_direct(
+                    backend,
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim: v_dim,
+                    },
+                    scratch.normed.view(),
+                    w.in_slice(2)?,
+                    scratch.gdp_v_raw.view(),
+                )?;
+            }
+            if !ok3 {
+                ops::linear_bf16_direct(
+                    backend,
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim: v_out,
+                    },
+                    scratch.normed.view(),
+                    w.in_slice(3)?,
+                    scratch.gdp_gate.view(),
+                )?;
+            }
+            // Exact 2-pass BF16 (hi + lo residual) cuBLAS GEMM for decay & beta gates.
+            if caps.prefill_fast
+                && ops::linear_bf16_precast(
+                    backend,
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim: nh,
+                    },
+                    scratch.x_bf16.view(),
+                    w.in_slice(4)?,
+                    scratch.gdp_decay.view(),
+                    0.0,
+                )?
+                && ops::linear_bf16_precast(
+                    backend,
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim: nb,
+                    },
+                    scratch.x_bf16.view(),
+                    w.in_slice(5)?,
+                    scratch.gdp_beta.view(),
+                    0.0,
+                )?
+            {
+                ops::f32_to_bf16_lo(
+                    backend,
+                    rows * d,
+                    scratch.normed.view(),
+                    scratch.x_bf16.view(),
+                )?;
+                let _ = ops::linear_bf16_precast(
+                    backend,
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim: nh,
+                    },
+                    scratch.x_bf16.view(),
+                    w.in_slice(4)?,
+                    scratch.gdp_decay.view(),
+                    1.0,
+                )?;
+                let _ = ops::linear_bf16_precast(
+                    backend,
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim: nb,
+                    },
+                    scratch.x_bf16.view(),
+                    w.in_slice(5)?,
+                    scratch.gdp_beta.view(),
+                    1.0,
+                )?;
+            } else {
+                ops::linear_bf16_direct(
+                    backend,
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim: nh,
+                    },
+                    scratch.normed.view(),
+                    w.in_slice(4)?,
+                    scratch.gdp_decay.view(),
+                )?;
+                ops::linear_bf16_direct(
+                    backend,
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim: nb,
+                    },
+                    scratch.normed.view(),
+                    w.in_slice(5)?,
+                    scratch.gdp_beta.view(),
+                )?;
+            }
+        } else {
+            ops::linear_bf16(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: q_dim,
+                },
+                scratch.normed.view(),
+                scratch.x_bf16.view(),
+                w.in_slice(0)?,
+                scratch.gdp_q_raw.view(),
+            )?;
+            ops::linear_bf16(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: k_dim,
+                },
+                scratch.normed.view(),
+                scratch.x_bf16.view(),
+                w.in_slice(1)?,
+                scratch.gdp_k_raw.view(),
+            )?;
+            ops::linear_bf16(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: v_dim,
+                },
+                scratch.normed.view(),
+                scratch.x_bf16.view(),
+                w.in_slice(2)?,
+                scratch.gdp_v_raw.view(),
+            )?;
+            ops::linear_bf16(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: v_out,
+                },
+                scratch.normed.view(),
+                scratch.x_bf16.view(),
+                w.in_slice(3)?,
+                scratch.gdp_gate.view(),
+            )?;
+            ops::linear_bf16_direct(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: nh,
+                },
+                scratch.normed.view(),
+                w.in_slice(4)?,
+                scratch.gdp_decay.view(),
+            )?;
+            ops::linear_bf16_direct(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: nb,
+                },
+                scratch.normed.view(),
+                w.in_slice(5)?,
+                scratch.gdp_beta.view(),
+            )?;
+        }
     }
 
-    if caps.gdp_fused_snap {
-        let save_snaps = u32::from(snap_target.is_some() && rows > 1);
+    let save_snaps = u32::from(snap_target.is_some() && rows > 1);
+    if caps.prefill_fast
+        && save_snaps == 0
+        && rows > v8_row_limit(caps)
+        && g.qk_head_dim == 128
+        && g.num_householder == 3
+    {
+        ops::gdp_conv1d_silu_qkv_prefill(
+            backend,
+            GdpConvQkvSnapArgs {
+                rows,
+                q_channels: q_dim,
+                k_channels: k_dim,
+                v_channels: v_dim,
+                kernel_size: g.conv_kernel_size,
+                save_snaps: 0,
+            },
+            &GdpConvQkvPrefillViews {
+                q_src: scratch.gdp_q_raw.view(),
+                k_src: scratch.gdp_k_raw.view(),
+                v_src: scratch.gdp_v_raw.view(),
+                q_w: w.q_conv1d.view(),
+                k_w: w.k_conv1d.view(),
+                v_w: w.v_conv1d.view(),
+                q_state: st.q_conv.view(),
+                k_state: st.k_conv.view(),
+                v_state: st.v_conv.view(),
+                q_dst: scratch.gdp_q.view(),
+                k_dst: scratch.gdp_k.view(),
+                v_dst: scratch.gdp_v.view(),
+            },
+        )?;
+        ops::gdp_prefill_prep(
+            backend,
+            GdpPrefillPrepArgs {
+                rows,
+                n_heads: g.n_v_heads,
+                eps: 1e-6,
+                q_scale: (g.qk_head_dim as f32).powf(-0.5),
+            },
+            &GdpPrefillPrepViews {
+                q: scratch.gdp_q.view(),
+                k: scratch.gdp_k.view(),
+                decay_in: scratch.gdp_decay.view(),
+                beta_in: scratch.gdp_beta.view(),
+                a_log: w.a_log.view(),
+                dt_bias: w.dt_bias.view(),
+                gram_out: scratch.gdp_gram.view(),
+            },
+        )?;
+        ops::gdp_prefill_scan(
+            backend,
+            GdpPrefillScanArgs {
+                rows,
+                n_heads: g.n_v_heads,
+                v_dim: g.v_head_dim,
+            },
+            &GdpPrefillScanViews {
+                q: scratch.gdp_q.view(),
+                k: scratch.gdp_k.view(),
+                v: scratch.gdp_v.view(),
+                gram: scratch.gdp_gram.view(),
+                state: st.state.view(),
+                out: scratch.gdp_rec_out.view(),
+            },
+        )?;
+    } else if caps.gdp_fused_snap {
         let (q_snaps, k_snaps, v_snaps, state_snaps) = match snap_target {
             Some(s) if save_snaps != 0 => (
                 s.q_conv.view(),
@@ -3153,7 +3467,7 @@ fn run_sparse_mqa(
     let q_dim = cfg.n_heads * cfg.head_dim;
     let kv_dim = cfg.n_kv_heads * cfg.head_dim;
 
-    // 1. Project Q, K, V, and indexer K (fused 4-way launch on decode).
+    // 1. Project Q, K, V, and indexer K (fused 4-way launch on decode; shared BF16 cast on prefill).
     if rows <= v8_row_limit(caps) && caps.linear_v8 {
         ops::linear_bf16_split4(
             backend,
@@ -3175,54 +3489,108 @@ fn run_sparse_mqa(
             },
         )?;
     } else {
-        ops::linear_bf16(
-            backend,
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: q_dim,
-            },
-            scratch.normed.view(),
-            scratch.x_bf16.view(),
-            w.in_slice(0)?,
-            scratch.mqa_q.view(),
-        )?;
-        ops::linear_bf16(
-            backend,
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: kv_dim,
-            },
-            scratch.normed.view(),
-            scratch.x_bf16.view(),
-            w.in_slice(1)?,
-            scratch.mqa_k.view(),
-        )?;
-        ops::linear_bf16(
-            backend,
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: kv_dim,
-            },
-            scratch.normed.view(),
-            scratch.x_bf16.view(),
-            w.in_slice(2)?,
-            scratch.mqa_v.view(),
-        )?;
-        ops::linear_bf16(
-            backend,
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: dsa.head_dim,
-            },
-            scratch.normed.view(),
-            scratch.x_bf16.view(),
-            w.in_slice(3)?,
-            scratch.idx_k.view(),
-        )?;
+        let mut precast_ok = false;
+        if rows >= ops::BLAS_MIN_ROWS && backend.as_blas().is_some() {
+            ops::f32_to_bf16(
+                backend,
+                rows * d,
+                scratch.normed.view(),
+                scratch.x_bf16.view(),
+            )?;
+            precast_ok = ops::linear_bf16_precast(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: q_dim,
+                },
+                scratch.x_bf16.view(),
+                w.in_slice(0)?,
+                scratch.mqa_q.view(),
+                0.0,
+            )?;
+        }
+        if precast_ok {
+            for (slice_idx, out_dim, dst) in [
+                (1usize, kv_dim, scratch.mqa_k.view()),
+                (2usize, kv_dim, scratch.mqa_v.view()),
+                (3usize, dsa.head_dim, scratch.idx_k.view()),
+            ] {
+                if !ops::linear_bf16_precast(
+                    backend,
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim,
+                    },
+                    scratch.x_bf16.view(),
+                    w.in_slice(slice_idx)?,
+                    dst,
+                    0.0,
+                )? {
+                    ops::linear_bf16_direct(
+                        backend,
+                        LinearArgs {
+                            rows,
+                            in_dim: d,
+                            out_dim,
+                        },
+                        scratch.normed.view(),
+                        w.in_slice(slice_idx)?,
+                        dst,
+                    )?;
+                }
+            }
+        } else {
+            ops::linear_bf16(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: q_dim,
+                },
+                scratch.normed.view(),
+                scratch.x_bf16.view(),
+                w.in_slice(0)?,
+                scratch.mqa_q.view(),
+            )?;
+            ops::linear_bf16(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: kv_dim,
+                },
+                scratch.normed.view(),
+                scratch.x_bf16.view(),
+                w.in_slice(1)?,
+                scratch.mqa_k.view(),
+            )?;
+            ops::linear_bf16(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: kv_dim,
+                },
+                scratch.normed.view(),
+                scratch.x_bf16.view(),
+                w.in_slice(2)?,
+                scratch.mqa_v.view(),
+            )?;
+            ops::linear_bf16(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: dsa.head_dim,
+                },
+                scratch.normed.view(),
+                scratch.x_bf16.view(),
+                w.in_slice(3)?,
+                scratch.idx_k.view(),
+            )?;
+        }
     }
 
     // 2. Append FP8 KV rows and indexer K rows (device-position variants inside graphs).
@@ -3354,9 +3722,10 @@ fn run_sparse_mqa(
             scratch.idx_w_scaled.view(),
         )?;
 
+        let chunk_rows = idx_score_chunk_rows(seq_len_max);
         let mut done = 0u32;
         while done < rows {
-            let cr = (rows - done).min(IDX_SCORE_CHUNK_ROWS);
+            let cr = (rows - done).min(chunk_rows);
             let q_off = u64::from(done) * u64::from(dsa.n_heads) * u64::from(dsa.head_dim);
             let q_len = u64::from(cr) * u64::from(dsa.n_heads) * u64::from(dsa.head_dim);
             let w_off = u64::from(done) * u64::from(dsa.n_heads) * 4;
@@ -3364,20 +3733,32 @@ fn run_sparse_mqa(
             let topk_off = u64::from(done) * u64::from(dsa.topk) * 4;
             let topk_len = u64::from(cr) * u64::from(dsa.topk) * 4;
             let c_stride = pos0 + done + cr;
-            ops::idx_scores(
-                backend,
-                IdxScoresArgs {
-                    rows: cr,
-                    n_heads: dsa.n_heads,
-                    head_dim: dsa.head_dim,
-                    pos0: pos0 + done,
-                    score_stride: c_stride,
-                },
-                scratch.idx_q_fp8.slice(q_off, q_len)?,
-                scratch.idx_w_scaled.slice(w_off, w_len)?,
-                st.idx_k_cache.view(),
-                scores.view(),
-            )?;
+            let score_args = IdxScoresArgs {
+                rows: cr,
+                n_heads: dsa.n_heads,
+                head_dim: dsa.head_dim,
+                pos0: pos0 + done,
+                score_stride: c_stride,
+            };
+            if caps.prefill_fast && cr >= 16 && dsa.head_dim == 128 && dsa.n_heads <= 16 {
+                ops::idx_scores_tc(
+                    backend,
+                    score_args,
+                    scratch.idx_q_fp8.slice(q_off, q_len)?,
+                    scratch.idx_w_scaled.slice(w_off, w_len)?,
+                    st.idx_k_cache.view(),
+                    scores.view(),
+                )?;
+            } else {
+                ops::idx_scores(
+                    backend,
+                    score_args,
+                    scratch.idx_q_fp8.slice(q_off, q_len)?,
+                    scratch.idx_w_scaled.slice(w_off, w_len)?,
+                    st.idx_k_cache.view(),
+                    scores.view(),
+                )?;
+            }
             let topk_args = IdxTopkArgs {
                 rows: cr,
                 pos0: pos0 + done,
@@ -3417,7 +3798,8 @@ fn run_sparse_mqa(
         }
     }
 
-    // 4. Sparse / dense FP8 MQA attention (shared-KV cooperative decode kernel when supported).
+    // 4. Sparse / dense FP8 MQA attention (shared-KV cooperative decode kernel when supported;
+    //    shared-KV BF16 Tensor-Core prefill kernel for multi-token prefill passes).
     let scale = (cfg.head_dim as f32).powf(-0.5);
     let max_keys = seq_len_max.min(dsa.topk);
     if caps.mqa_sharedkv && rows <= 4 && cfg.n_heads == 16 && cfg.head_dim == 256 {
@@ -3437,6 +3819,22 @@ fn run_sparse_mqa(
             st.kv_cache.view(),
             scratch.idx_topk.view(),
             scratch.pos_dev.view(),
+            scratch.mqa_attn_out.view(),
+        )?;
+    } else if caps.prefill_fast && rows > 4 && cfg.n_heads == 16 && cfg.head_dim == 256 {
+        ops::mqa_fp8_attn_tc_prefill(
+            backend,
+            MqaAttnArgs {
+                rows,
+                n_heads: cfg.n_heads,
+                head_dim: cfg.head_dim,
+                pos0,
+                topk: dsa.topk,
+                scale,
+            },
+            scratch.mqa_q.view(),
+            st.kv_cache.view(),
+            scratch.idx_topk.view(),
             scratch.mqa_attn_out.view(),
         )?;
     } else if rows <= 4 && max_keys >= 256 {
@@ -3667,8 +4065,8 @@ fn run_shortcut_moe(
         scratch.ffn_out.view(),
     )?;
 
-    // 2. Router (exact FP32 compute) + latent down projection on pre-mixer `scratch.shortcut_normed`.
-    if rows <= 4 && caps.linear_v8 {
+    // 2. Router (exact FP32 compute via 2-pass hi+lo BF16 GEMM on prefill) + latent down projection.
+    if rows <= v8_row_limit(caps) && caps.linear_v8 {
         ops::linear_bf16_split2(
             backend,
             LinearSplit2Args {
@@ -3682,6 +4080,82 @@ fn run_shortcut_moe(
             scratch.router_logits.view(),
             scratch.moe_latent_in.view(),
         )?;
+    } else if caps.prefill_fast && rows >= ops::BLAS_MIN_ROWS && backend.as_blas().is_some() {
+        ops::f32_to_bf16(
+            backend,
+            rows * d,
+            scratch.shortcut_normed.view(),
+            scratch.x_bf16.view(),
+        )?;
+        let ok_down = ops::linear_bf16_precast(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: ld,
+            },
+            scratch.x_bf16.view(),
+            w.gate_down_slice(1)?,
+            scratch.moe_latent_in.view(),
+            0.0,
+        )?;
+        let ok_r_hi = ops::linear_bf16_precast(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: moe.num_experts,
+            },
+            scratch.x_bf16.view(),
+            w.gate_down_slice(0)?,
+            scratch.router_logits.view(),
+            0.0,
+        )?;
+        if ok_r_hi {
+            ops::f32_to_bf16_lo(
+                backend,
+                rows * d,
+                scratch.shortcut_normed.view(),
+                scratch.x_bf16.view(),
+            )?;
+            let _ = ops::linear_bf16_precast(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: moe.num_experts,
+                },
+                scratch.x_bf16.view(),
+                w.gate_down_slice(0)?,
+                scratch.router_logits.view(),
+                1.0,
+            )?;
+        } else {
+            ops::linear_bf16_direct(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: moe.num_experts,
+                },
+                scratch.shortcut_normed.view(),
+                w.gate_down_slice(0)?,
+                scratch.router_logits.view(),
+            )?;
+        }
+        if !ok_down {
+            ops::linear_bf16_direct(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: ld,
+                },
+                scratch.shortcut_normed.view(),
+                w.gate_down_slice(1)?,
+                scratch.moe_latent_in.view(),
+            )?;
+        }
     } else {
         ops::linear_bf16_direct(
             backend,
@@ -3721,7 +4195,8 @@ fn run_shortcut_moe(
         scratch.topk_weights.view(),
     )?;
 
-    // 3. Routed MXFP4 experts (bit-exact dead-weight compacted + dynamic ReLU² sparse when supported).
+    // 3. Routed MXFP4 experts (BF16 Tensor-Core grouped on prefill; bit-exact dead-weight
+    //    compacted + dynamic ReLU² sparse fallback otherwise).
     let w1_args = MoeW1Args {
         rows,
         top_k: moe.num_experts_per_tok,
@@ -3736,6 +4211,79 @@ fn run_shortcut_moe(
         out_dim: ld,
     };
     if let Some(compacted) = w.bank.compacted()
+        && caps.prefill_fast
+        && rows > v8_row_limit(caps)
+        && ld.is_multiple_of(32)
+    {
+        let total_pairs = rows * moe.num_experts_per_tok;
+        let max_items = total_pairs
+            .min(moe.num_experts + total_pairs / MOE_PREFILL_GROUP_ROWS)
+            .max(1);
+        ops::f32_to_bf16(
+            backend,
+            rows * ld,
+            scratch.moe_latent_in.view(),
+            scratch.x_bf16.view(),
+        )?;
+        ops::moe_plan_groups_prefill(
+            backend,
+            MoePlanPrefillArgs {
+                rows,
+                top_k: moe.num_experts_per_tok,
+                n_experts: moe.num_experts,
+                max_items,
+                group_rows: MOE_PREFILL_GROUP_ROWS,
+            },
+            scratch.topk_ids.view(),
+            scratch.moe_sorted_pairs.view(),
+            scratch.moe_work_items.view(),
+            scratch.moe_num_items.view(),
+        )?;
+        ops::moe_mxfp4_w1_tc_grouped(
+            backend,
+            MoeW1TcArgs {
+                rows,
+                top_k: moe.num_experts_per_tok,
+                in_dim: ld,
+                max_out_dim: eh,
+                clamp_scale: cfg.clamped_relu2_scale,
+            },
+            compacted.max_live,
+            max_items,
+            &MoeW1TcViews {
+                x_bf16: scratch.x_bf16.view(),
+                w1_compact: compacted.w1_compact.view(),
+                s1_compact: compacted.s1_compact.view(),
+                meta: compacted.meta.view(),
+                sorted_pairs: scratch.moe_sorted_pairs.view(),
+                items: scratch.moe_work_items.view(),
+                num_items: scratch.moe_num_items.view(),
+                act_bf16: scratch.moe_act.view(),
+            },
+        )?;
+        ops::moe_mxfp4_w2_tc_grouped(
+            backend,
+            MoeW2TcArgs {
+                rows,
+                top_k: moe.num_experts_per_tok,
+                max_in_dim: eh,
+                out_dim: ld,
+                orig_k_blocks: eh / 32,
+            },
+            max_items,
+            &MoeW2TcViews {
+                act_bf16: scratch.moe_act.view(),
+                w2_col: compacted.w2_col.view(),
+                s2_blk: compacted.s2_blk.view(),
+                live_blk_idx: compacted.live_blk_idx.view(),
+                meta: compacted.meta.view(),
+                sorted_pairs: scratch.moe_sorted_pairs.view(),
+                items: scratch.moe_work_items.view(),
+                num_items: scratch.moe_num_items.view(),
+                slots_out: scratch.moe_w2_slots.view(),
+            },
+        )?;
+    } else if let Some(compacted) = w.bank.compacted()
         && caps.moe_compact_sparse
     {
         let total_pairs = rows * moe.num_experts_per_tok;
@@ -4452,76 +5000,210 @@ fn run_gdp_batched(
             },
         )?;
     } else {
-        ops::linear_bf16(
-            backend,
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: q_dim,
-            },
-            scratch.normed.view(),
-            scratch.x_bf16.view(),
-            w.in_slice(0)?,
-            scratch.gdp_q_raw.view(),
-        )?;
-        ops::linear_bf16(
-            backend,
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: k_dim,
-            },
-            scratch.normed.view(),
-            scratch.x_bf16.view(),
-            w.in_slice(1)?,
-            scratch.gdp_k_raw.view(),
-        )?;
-        ops::linear_bf16(
-            backend,
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: v_dim,
-            },
-            scratch.normed.view(),
-            scratch.x_bf16.view(),
-            w.in_slice(2)?,
-            scratch.gdp_v_raw.view(),
-        )?;
-        ops::linear_bf16(
-            backend,
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: v_out,
-            },
-            scratch.normed.view(),
-            scratch.x_bf16.view(),
-            w.in_slice(3)?,
-            scratch.gdp_gate.view(),
-        )?;
-        ops::linear_bf16_direct(
-            backend,
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: nh,
-            },
-            scratch.normed.view(),
-            w.in_slice(4)?,
-            scratch.gdp_decay.view(),
-        )?;
-        ops::linear_bf16_direct(
-            backend,
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: nb,
-            },
-            scratch.normed.view(),
-            w.in_slice(5)?,
-            scratch.gdp_beta.view(),
-        )?;
+        let mut precast_ok = false;
+        if rows >= ops::BLAS_MIN_ROWS && backend.as_blas().is_some() {
+            ops::f32_to_bf16(
+                backend,
+                rows * d,
+                scratch.normed.view(),
+                scratch.x_bf16.view(),
+            )?;
+            precast_ok = ops::linear_bf16_precast(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: q_dim,
+                },
+                scratch.x_bf16.view(),
+                w.in_slice(0)?,
+                scratch.gdp_q_raw.view(),
+                0.0,
+            )?;
+        }
+        if precast_ok {
+            for (slice_idx, out_dim, dst) in [
+                (1usize, k_dim, scratch.gdp_k_raw.view()),
+                (2usize, v_dim, scratch.gdp_v_raw.view()),
+                (3usize, v_out, scratch.gdp_gate.view()),
+            ] {
+                if !ops::linear_bf16_precast(
+                    backend,
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim,
+                    },
+                    scratch.x_bf16.view(),
+                    w.in_slice(slice_idx)?,
+                    dst,
+                    0.0,
+                )? {
+                    ops::linear_bf16_direct(
+                        backend,
+                        LinearArgs {
+                            rows,
+                            in_dim: d,
+                            out_dim,
+                        },
+                        scratch.normed.view(),
+                        w.in_slice(slice_idx)?,
+                        dst,
+                    )?;
+                }
+            }
+            if caps.prefill_fast
+                && ops::linear_bf16_precast(
+                    backend,
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim: nh,
+                    },
+                    scratch.x_bf16.view(),
+                    w.in_slice(4)?,
+                    scratch.gdp_decay.view(),
+                    0.0,
+                )?
+                && ops::linear_bf16_precast(
+                    backend,
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim: nb,
+                    },
+                    scratch.x_bf16.view(),
+                    w.in_slice(5)?,
+                    scratch.gdp_beta.view(),
+                    0.0,
+                )?
+            {
+                ops::f32_to_bf16_lo(
+                    backend,
+                    rows * d,
+                    scratch.normed.view(),
+                    scratch.x_bf16.view(),
+                )?;
+                let _ = ops::linear_bf16_precast(
+                    backend,
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim: nh,
+                    },
+                    scratch.x_bf16.view(),
+                    w.in_slice(4)?,
+                    scratch.gdp_decay.view(),
+                    1.0,
+                )?;
+                let _ = ops::linear_bf16_precast(
+                    backend,
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim: nb,
+                    },
+                    scratch.x_bf16.view(),
+                    w.in_slice(5)?,
+                    scratch.gdp_beta.view(),
+                    1.0,
+                )?;
+            } else {
+                ops::linear_bf16_direct(
+                    backend,
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim: nh,
+                    },
+                    scratch.normed.view(),
+                    w.in_slice(4)?,
+                    scratch.gdp_decay.view(),
+                )?;
+                ops::linear_bf16_direct(
+                    backend,
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim: nb,
+                    },
+                    scratch.normed.view(),
+                    w.in_slice(5)?,
+                    scratch.gdp_beta.view(),
+                )?;
+            }
+        } else {
+            ops::linear_bf16(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: q_dim,
+                },
+                scratch.normed.view(),
+                scratch.x_bf16.view(),
+                w.in_slice(0)?,
+                scratch.gdp_q_raw.view(),
+            )?;
+            ops::linear_bf16(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: k_dim,
+                },
+                scratch.normed.view(),
+                scratch.x_bf16.view(),
+                w.in_slice(1)?,
+                scratch.gdp_k_raw.view(),
+            )?;
+            ops::linear_bf16(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: v_dim,
+                },
+                scratch.normed.view(),
+                scratch.x_bf16.view(),
+                w.in_slice(2)?,
+                scratch.gdp_v_raw.view(),
+            )?;
+            ops::linear_bf16(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: v_out,
+                },
+                scratch.normed.view(),
+                scratch.x_bf16.view(),
+                w.in_slice(3)?,
+                scratch.gdp_gate.view(),
+            )?;
+            ops::linear_bf16_direct(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: nh,
+                },
+                scratch.normed.view(),
+                w.in_slice(4)?,
+                scratch.gdp_decay.view(),
+            )?;
+            ops::linear_bf16_direct(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: nb,
+                },
+                scratch.normed.view(),
+                w.in_slice(5)?,
+                scratch.gdp_beta.view(),
+            )?;
+        }
     }
 
     let ptr_stride = u64::from(ctx.n_sessions) * shiso_core::DEVICE_POINTER_BYTES;
@@ -4587,33 +5269,76 @@ fn run_gdp_batched(
         },
     )?;
 
-    ops::gdp_recurrence_batch(
-        backend,
-        GdpRecBatchArgs {
-            n_sessions: ctx.n_sessions,
-            n_heads: g.n_v_heads,
-            qk_dim: g.qk_head_dim,
-            v_dim: g.v_head_dim,
-            num_householder: g.num_householder,
-            save_snaps,
-            snap_depth: ctx.snap_depth,
-            eps: 1e-6,
-            q_scale: (g.qk_head_dim as f32).powf(-0.5),
-        },
-        &GdpRecBatchViews {
-            sess_meta,
-            q: scratch.gdp_q.view(),
-            k: scratch.gdp_k.view(),
-            v: scratch.gdp_v.view(),
-            decay_in: scratch.gdp_decay.view(),
-            beta_in: scratch.gdp_beta.view(),
-            a_log: w.a_log.view(),
-            dt_bias: w.dt_bias.view(),
-            state_ptrs,
-            state_snaps,
-            out: scratch.gdp_rec_out.view(),
-        },
-    )?;
+    if caps.prefill_fast
+        && save_snaps == 0
+        && rows > v8_row_limit(caps)
+        && g.qk_head_dim == 128
+        && g.num_householder == 3
+    {
+        ops::gdp_prefill_prep(
+            backend,
+            GdpPrefillPrepArgs {
+                rows,
+                n_heads: g.n_v_heads,
+                eps: 1e-6,
+                q_scale: (g.qk_head_dim as f32).powf(-0.5),
+            },
+            &GdpPrefillPrepViews {
+                q: scratch.gdp_q.view(),
+                k: scratch.gdp_k.view(),
+                decay_in: scratch.gdp_decay.view(),
+                beta_in: scratch.gdp_beta.view(),
+                a_log: w.a_log.view(),
+                dt_bias: w.dt_bias.view(),
+                gram_out: scratch.gdp_gram.view(),
+            },
+        )?;
+        ops::gdp_prefill_scan_batch(
+            backend,
+            GdpPrefillScanBatchArgs {
+                n_sessions: ctx.n_sessions,
+                n_heads: g.n_v_heads,
+                v_dim: g.v_head_dim,
+            },
+            &GdpPrefillScanBatchViews {
+                sess_meta,
+                q: scratch.gdp_q.view(),
+                k: scratch.gdp_k.view(),
+                v: scratch.gdp_v.view(),
+                gram: scratch.gdp_gram.view(),
+                state_ptrs,
+                out: scratch.gdp_rec_out.view(),
+            },
+        )?;
+    } else {
+        ops::gdp_recurrence_batch(
+            backend,
+            GdpRecBatchArgs {
+                n_sessions: ctx.n_sessions,
+                n_heads: g.n_v_heads,
+                qk_dim: g.qk_head_dim,
+                v_dim: g.v_head_dim,
+                num_householder: g.num_householder,
+                save_snaps,
+                snap_depth: ctx.snap_depth,
+                eps: 1e-6,
+                q_scale: (g.qk_head_dim as f32).powf(-0.5),
+            },
+            &GdpRecBatchViews {
+                sess_meta,
+                q: scratch.gdp_q.view(),
+                k: scratch.gdp_k.view(),
+                v: scratch.gdp_v.view(),
+                decay_in: scratch.gdp_decay.view(),
+                beta_in: scratch.gdp_beta.view(),
+                a_log: w.a_log.view(),
+                dt_bias: w.dt_bias.view(),
+                state_ptrs,
+                state_snaps,
+                out: scratch.gdp_rec_out.view(),
+            },
+        )?;
+    }
 
     ops::gdp_gated_rmsnorm_bf16(
         backend,
@@ -4710,54 +5435,108 @@ fn run_sparse_mqa_batched(
             },
         )?;
     } else {
-        ops::linear_bf16(
-            backend,
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: q_dim,
-            },
-            scratch.normed.view(),
-            scratch.x_bf16.view(),
-            w.in_slice(0)?,
-            scratch.mqa_q.view(),
-        )?;
-        ops::linear_bf16(
-            backend,
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: kv_dim,
-            },
-            scratch.normed.view(),
-            scratch.x_bf16.view(),
-            w.in_slice(1)?,
-            scratch.mqa_k.view(),
-        )?;
-        ops::linear_bf16(
-            backend,
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: kv_dim,
-            },
-            scratch.normed.view(),
-            scratch.x_bf16.view(),
-            w.in_slice(2)?,
-            scratch.mqa_v.view(),
-        )?;
-        ops::linear_bf16(
-            backend,
-            LinearArgs {
-                rows,
-                in_dim: d,
-                out_dim: dsa.head_dim,
-            },
-            scratch.normed.view(),
-            scratch.x_bf16.view(),
-            w.in_slice(3)?,
-            scratch.idx_k.view(),
-        )?;
+        let mut precast_ok = false;
+        if rows >= ops::BLAS_MIN_ROWS && backend.as_blas().is_some() {
+            ops::f32_to_bf16(
+                backend,
+                rows * d,
+                scratch.normed.view(),
+                scratch.x_bf16.view(),
+            )?;
+            precast_ok = ops::linear_bf16_precast(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: q_dim,
+                },
+                scratch.x_bf16.view(),
+                w.in_slice(0)?,
+                scratch.mqa_q.view(),
+                0.0,
+            )?;
+        }
+        if precast_ok {
+            for (slice_idx, out_dim, dst) in [
+                (1usize, kv_dim, scratch.mqa_k.view()),
+                (2usize, kv_dim, scratch.mqa_v.view()),
+                (3usize, dsa.head_dim, scratch.idx_k.view()),
+            ] {
+                if !ops::linear_bf16_precast(
+                    backend,
+                    LinearArgs {
+                        rows,
+                        in_dim: d,
+                        out_dim,
+                    },
+                    scratch.x_bf16.view(),
+                    w.in_slice(slice_idx)?,
+                    dst,
+                    0.0,
+                )? {
+                    ops::linear_bf16_direct(
+                        backend,
+                        LinearArgs {
+                            rows,
+                            in_dim: d,
+                            out_dim,
+                        },
+                        scratch.normed.view(),
+                        w.in_slice(slice_idx)?,
+                        dst,
+                    )?;
+                }
+            }
+        } else {
+            ops::linear_bf16(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: q_dim,
+                },
+                scratch.normed.view(),
+                scratch.x_bf16.view(),
+                w.in_slice(0)?,
+                scratch.mqa_q.view(),
+            )?;
+            ops::linear_bf16(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: kv_dim,
+                },
+                scratch.normed.view(),
+                scratch.x_bf16.view(),
+                w.in_slice(1)?,
+                scratch.mqa_k.view(),
+            )?;
+            ops::linear_bf16(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: kv_dim,
+                },
+                scratch.normed.view(),
+                scratch.x_bf16.view(),
+                w.in_slice(2)?,
+                scratch.mqa_v.view(),
+            )?;
+            ops::linear_bf16(
+                backend,
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: dsa.head_dim,
+                },
+                scratch.normed.view(),
+                scratch.x_bf16.view(),
+                w.in_slice(3)?,
+                scratch.idx_k.view(),
+            )?;
+        }
     }
 
     let ptr_stride = u64::from(ctx.n_sessions) * shiso_core::DEVICE_POINTER_BYTES;
@@ -4864,85 +5643,121 @@ fn run_sparse_mqa_batched(
             scratch.idx_w_scaled.view(),
         )?;
         let score_stride = ctx.max_seq_len;
-        ops::idx_scores_batch(
-            backend,
-            IdxScoresBatchArgs {
-                rows,
-                n_heads: dsa.n_heads,
-                head_dim: dsa.head_dim,
-                topk: dsa.topk,
-                score_stride,
-            },
-            row_meta,
-            scratch.idx_q_fp8.view(),
-            scratch.idx_w_scaled.view(),
-            idx_k_ptrs,
-            scores.view(),
-        )?;
-        if ctx.max_seq_len <= IDX_TOPK_MULTIBLOCK_MIN_SEQ {
-            ops::idx_topk_select_batch(
-                backend,
-                IdxTopkBatchArgs {
-                    rows,
-                    score_stride,
-                    topk: dsa.topk,
-                },
-                row_meta,
-                scores.view(),
-                scratch.idx_topk.view(),
+        let chunk_rows = idx_score_chunk_rows(ctx.max_seq_len);
+        let row_meta_bytes = size_of::<BatchRowMeta>() as u64;
+        let mut done = 0u32;
+        while done < rows {
+            let cr = (rows - done).min(chunk_rows);
+            let rm_slice = row_meta.slice(
+                u64::from(done) * row_meta_bytes,
+                u64::from(cr) * row_meta_bytes,
             )?;
-        } else {
-            let hist = scratch
-                .idx_mb_hist
-                .as_ref()
-                .ok_or_else(|| CoreError::InvalidValue {
-                    key: "idx_mb_hist",
-                    value: "multi-block topk histogram was not allocated".to_owned(),
-                })?;
-            let meta = scratch
-                .idx_mb_meta
-                .as_ref()
-                .ok_or_else(|| CoreError::InvalidValue {
-                    key: "idx_mb_meta",
-                    value: "multi-block topk metadata was not allocated".to_owned(),
-                })?;
-            let score_row_bytes = u64::from(score_stride) * 4;
-            let topk_row_bytes = u64::from(dsa.topk) * 4;
-            for (r, rm) in ctx.row_meta_host.iter().enumerate() {
-                let seq_len = rm.pos + 1;
-                if seq_len <= dsa.topk {
-                    continue;
-                }
-                let s_row = scores.slice((r as u64) * score_row_bytes, score_row_bytes)?;
-                let t_row = scratch
-                    .idx_topk
-                    .slice((r as u64) * topk_row_bytes, topk_row_bytes)?;
-                let topk_args = IdxTopkArgs {
-                    rows: 1,
-                    pos0: rm.pos,
-                    score_stride,
+            let q_off = u64::from(done) * u64::from(dsa.n_heads) * u64::from(dsa.head_dim);
+            let q_len = u64::from(cr) * u64::from(dsa.n_heads) * u64::from(dsa.head_dim);
+            let w_off = u64::from(done) * u64::from(dsa.n_heads) * 4;
+            let w_len = u64::from(cr) * u64::from(dsa.n_heads) * 4;
+            let topk_off = u64::from(done) * u64::from(dsa.topk) * 4;
+            let topk_len = u64::from(cr) * u64::from(dsa.topk) * 4;
+            ops::idx_scores_batch(
+                backend,
+                IdxScoresBatchArgs {
+                    rows: cr,
+                    n_heads: dsa.n_heads,
+                    head_dim: dsa.head_dim,
                     topk: dsa.topk,
-                };
-                if seq_len > IDX_TOPK_MULTIBLOCK_MIN_SEQ {
-                    ops::idx_topk_multiblock(
-                        backend,
-                        topk_args,
-                        &IdxTopkMbViews {
-                            scores: s_row,
-                            hist: hist.view(),
-                            meta: meta.view(),
-                            topk_out: t_row,
-                        },
-                    )?;
-                } else {
-                    ops::idx_topk_select(backend, topk_args, s_row, t_row)?;
+                    score_stride,
+                },
+                rm_slice,
+                scratch.idx_q_fp8.slice(q_off, q_len)?,
+                scratch.idx_w_scaled.slice(w_off, w_len)?,
+                idx_k_ptrs,
+                scores.view(),
+            )?;
+            if ctx.max_seq_len <= IDX_TOPK_MULTIBLOCK_MIN_SEQ {
+                ops::idx_topk_select_batch(
+                    backend,
+                    IdxTopkBatchArgs {
+                        rows: cr,
+                        score_stride,
+                        topk: dsa.topk,
+                    },
+                    rm_slice,
+                    scores.view(),
+                    scratch.idx_topk.slice(topk_off, topk_len)?,
+                )?;
+            } else {
+                let hist = scratch
+                    .idx_mb_hist
+                    .as_ref()
+                    .ok_or_else(|| CoreError::InvalidValue {
+                        key: "idx_mb_hist",
+                        value: "multi-block topk histogram was not allocated".to_owned(),
+                    })?;
+                let meta = scratch
+                    .idx_mb_meta
+                    .as_ref()
+                    .ok_or_else(|| CoreError::InvalidValue {
+                        key: "idx_mb_meta",
+                        value: "multi-block topk metadata was not allocated".to_owned(),
+                    })?;
+                let score_row_bytes = u64::from(score_stride) * 4;
+                let topk_row_bytes = u64::from(dsa.topk) * 4;
+                for local_r in 0..cr {
+                    let global_r = (done + local_r) as usize;
+                    let rm = ctx.row_meta_host[global_r];
+                    let seq_len = rm.pos + 1;
+                    if seq_len <= dsa.topk {
+                        continue;
+                    }
+                    let s_row =
+                        scores.slice(u64::from(local_r) * score_row_bytes, score_row_bytes)?;
+                    let t_row = scratch
+                        .idx_topk
+                        .slice((global_r as u64) * topk_row_bytes, topk_row_bytes)?;
+                    let topk_args = IdxTopkArgs {
+                        rows: 1,
+                        pos0: rm.pos,
+                        score_stride,
+                        topk: dsa.topk,
+                    };
+                    if seq_len > IDX_TOPK_MULTIBLOCK_MIN_SEQ {
+                        ops::idx_topk_multiblock(
+                            backend,
+                            topk_args,
+                            &IdxTopkMbViews {
+                                scores: s_row,
+                                hist: hist.view(),
+                                meta: meta.view(),
+                                topk_out: t_row,
+                            },
+                        )?;
+                    } else {
+                        ops::idx_topk_select(backend, topk_args, s_row, t_row)?;
+                    }
                 }
             }
+            done += cr;
         }
     }
 
     let scale = (cfg.head_dim as f32).powf(-0.5);
-    if cfg.head_dim == 256 && cfg.n_heads <= 16 {
+    if caps.prefill_fast && rows > 4 && cfg.head_dim == 256 && cfg.n_heads == 16 {
+        ops::mqa_fp8_attn_tc_batch(
+            backend,
+            MqaAttnBatchArgs {
+                rows,
+                n_heads: cfg.n_heads,
+                head_dim: cfg.head_dim,
+                topk: dsa.topk,
+                scale,
+            },
+            row_meta,
+            scratch.mqa_q.view(),
+            kv_ptrs,
+            scratch.idx_topk.view(),
+            scratch.mqa_attn_out.view(),
+        )?;
+    } else if cfg.head_dim == 256 && cfg.n_heads <= 16 {
         ops::mqa_fp8_attn_sharedkv_batch(
             backend,
             MqaAttnBatchArgs {
@@ -5049,6 +5864,249 @@ impl NemoChonkModel {
                 session,
                 cap: s.max_kv_cap,
             });
+        }
+        Ok(())
+    }
+
+    /// Runs cross-session batched prefill across `runs` in fair water-filled rounds of
+    /// up to `MAX_PASS_ROWS` packed rows, sharing all trunk, MoE, and LM head weight
+    /// reads across simultaneous sessions.
+    fn prefill_runs_batched(
+        &mut self,
+        runs: &[PromptRun<'_>],
+        produce_logits: bool,
+    ) -> CoreResult<()> {
+        if runs.is_empty() {
+            return Ok(());
+        }
+        let n = u32::try_from(runs.len()).map_err(|_| CoreError::InvalidValue {
+            key: "runs",
+            value: "batch exceeds u32".to_owned(),
+        })?;
+        let mut session_ids = Vec::with_capacity(runs.len());
+        for run in runs {
+            let len = u32::try_from(run.tokens.len()).map_err(|_| CoreError::InvalidValue {
+                key: "tokens",
+                value: "prompt exceeds u32".to_owned(),
+            })?;
+            if len == 0 {
+                return Err(CoreError::InvalidValue {
+                    key: "tokens",
+                    value: "empty token run in batched prefill".to_owned(),
+                });
+            }
+            self.check_context_fit(run.session, len)?;
+            session_ids.push(run.session);
+        }
+
+        if runs.len() == 1 {
+            let run = runs[0];
+            if produce_logits {
+                self.scratch.ensure_batch_cap(
+                    &self.backend,
+                    self.config.dim,
+                    self.info.vocab,
+                    1,
+                )?;
+                let _ = self.prefill_last(run.session, run.tokens)?;
+                let row_bytes = self.info.logits_row_bytes();
+                self.backend.copy_d2d(
+                    self.scratch.batch_logits.slice(0, row_bytes)?,
+                    self.scratch.logits.slice(0, row_bytes)?,
+                )?;
+                self.backend.copy_d2d(
+                    self.scratch.batch_picks.slice(0, 4)?,
+                    self.scratch.picks.slice(0, 4)?,
+                )?;
+            } else {
+                self.prefill_chunk(run.session, run.tokens)?;
+            }
+            return Ok(());
+        }
+
+        if !self.supports_batched_gen_prefill() {
+            return Err(CoreError::Unsupported {
+                what: NO_BATCHED_PROMPT_PASS,
+                backend: "nemochonk",
+            });
+        }
+        if !self.can_batch_sessions(&session_ids) {
+            return Err(CoreError::Unsupported {
+                what: "duplicate session in batched prefill",
+                backend: "nemochonk",
+            });
+        }
+
+        let d = self.config.dim;
+        let num_streams = self.config.wide_residual.num_residuals;
+        let eps = self.config.norm_eps;
+        let hidden_row_bytes = u64::from(d) * 4;
+        let peak_rows = runs
+            .iter()
+            .map(|r| r.tokens.len())
+            .sum::<usize>()
+            .min(MAX_PASS_ROWS as usize) as u32;
+        self.ensure_scratch(peak_rows)?;
+        if produce_logits {
+            self.scratch
+                .ensure_batch_cap(&self.backend, d, self.info.vocab, n)?;
+            if self.scratch.ensure_argmax_cap(&self.backend, n)? {
+                self.invalidate_graphs();
+            }
+        }
+
+        let mut cursors = vec![0usize; runs.len()];
+        loop {
+            let active: Vec<usize> = runs
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, r)| (cursors[idx] < r.tokens.len()).then_some(idx))
+                .collect();
+            if active.is_empty() {
+                break;
+            }
+
+            // Fair water-filling across active sessions up to `MAX_PASS_ROWS` packed rows.
+            let mut takes = vec![0usize; active.len()];
+            let mut rem_budget = MAX_PASS_ROWS as usize;
+            let mut unfilled = active.len();
+            while rem_budget > 0 && unfilled > 0 {
+                let share = (rem_budget / unfilled).max(1);
+                let mut progress = false;
+                let mut next_unfilled = 0usize;
+                for (slot_i, &orig_idx) in active.iter().enumerate() {
+                    let left = (runs[orig_idx].tokens.len() - cursors[orig_idx]) - takes[slot_i];
+                    if left == 0 {
+                        continue;
+                    }
+                    let add = left.min(share).min(rem_budget);
+                    if add > 0 {
+                        takes[slot_i] += add;
+                        rem_budget -= add;
+                        progress = true;
+                    }
+                    if left > add {
+                        next_unfilled += 1;
+                    }
+                    if rem_budget == 0 {
+                        break;
+                    }
+                }
+                if !progress {
+                    break;
+                }
+                unfilled = next_unfilled;
+            }
+
+            let mut spans: Vec<(SessionId, &[TokenId])> = Vec::with_capacity(active.len());
+            let mut finishing: Vec<(usize, u32)> = Vec::new();
+            let mut row_cursor = 0u32;
+            for (&orig_idx, &take) in active.iter().zip(&takes) {
+                if take == 0 {
+                    continue;
+                }
+                let start = cursors[orig_idx];
+                let end = start + take;
+                spans.push((runs[orig_idx].session, &runs[orig_idx].tokens[start..end]));
+                if end == runs[orig_idx].tokens.len() {
+                    finishing.push((orig_idx, row_cursor + (take as u32) - 1));
+                }
+                row_cursor += take as u32;
+            }
+
+            if spans.len() == 1 {
+                let (sid, slice) = spans[0];
+                self.forward_tokens(sid, slice, ForwardMode::PrefillNoLogits)?;
+                if produce_logits && let Some(&(orig_idx, last_row)) = finishing.first() {
+                    let dst = self
+                        .scratch
+                        .batch_final_hidden
+                        .slice((orig_idx as u64) * hidden_row_bytes, hidden_row_bytes)?;
+                    if self.mtp.is_some() {
+                        self.backend.copy_d2d(
+                            dst,
+                            self.scratch
+                                .final_hidden_all
+                                .slice(u64::from(last_row) * hidden_row_bytes, hidden_row_bytes)?,
+                        )?;
+                    } else {
+                        let stream_bytes = u64::from(num_streams) * hidden_row_bytes;
+                        ops::wide_read_rmsnorm_bf16(
+                            self.backend.as_ref(),
+                            WideReadArgs {
+                                rows: 1,
+                                hidden: d,
+                                num_streams,
+                                eps,
+                            },
+                            self.scratch
+                                .streams
+                                .slice(u64::from(last_row) * stream_bytes, stream_bytes)?,
+                            self.weights.final_read_logit.view(),
+                            self.weights.final_norm.view(),
+                            dst,
+                        )?;
+                    }
+                }
+            } else {
+                self.forward_blocks_batched(
+                    &spans,
+                    BatchedForwardMode::Prefill {
+                        capture_last_hidden: produce_logits && !finishing.is_empty(),
+                    },
+                )?;
+                if produce_logits {
+                    for &(orig_idx, last_row) in &finishing {
+                        self.backend.copy_d2d(
+                            self.scratch
+                                .batch_final_hidden
+                                .slice((orig_idx as u64) * hidden_row_bytes, hidden_row_bytes)?,
+                            self.scratch
+                                .final_hidden_all
+                                .slice(u64::from(last_row) * hidden_row_bytes, hidden_row_bytes)?,
+                        )?;
+                    }
+                }
+            }
+
+            for (&orig_idx, &take) in active.iter().zip(&takes) {
+                cursors[orig_idx] += take;
+            }
+        }
+
+        if produce_logits {
+            fast_linear(
+                self.backend.as_ref(),
+                self.caps,
+                LinearArgs {
+                    rows: n,
+                    in_dim: d,
+                    out_dim: self.config.vocab_size,
+                },
+                self.scratch.batch_final_hidden.view(),
+                self.scratch.x_bf16.view(),
+                self.weights.lm_head(),
+                self.scratch.batch_logits.view(),
+            )?;
+            if let Some((sup_buf, n_sup)) = &self.suppressed
+                && *n_sup > 0
+            {
+                ops::suppress_logits_f32(
+                    self.backend.as_ref(),
+                    SuppressArgs {
+                        rows: n,
+                        vocab: self.config.vocab_size,
+                        n_suppressed: *n_sup,
+                    },
+                    sup_buf.view(),
+                    self.scratch.batch_logits.view(),
+                )?;
+            }
+            self.run_argmax(
+                n,
+                self.scratch.batch_logits.view(),
+                self.scratch.batch_picks.view(),
+            )?;
         }
         Ok(())
     }
@@ -5257,7 +6315,7 @@ impl Model for NemoChonkModel {
 
         // Serial fallback for non-batched backends, duplicate sessions, or oversized batches.
         self.scratch
-            .ensure_batch_cap(&self.backend, self.info.vocab, n)?;
+            .ensure_batch_cap(&self.backend, self.config.dim, self.info.vocab, n)?;
         for (i, step) in steps.iter().enumerate() {
             self.forward_tokens(step.session, &[step.token], ForwardMode::PrefillLastLogits)?;
             self.backend.copy_d2d(
@@ -5279,6 +6337,36 @@ impl Model for NemoChonkModel {
             self.info.vocab,
         )?
         .with_picks(self.scratch.batch_picks.slice(0, u64::from(n) * 4)?)
+    }
+
+    fn prefill_chunk_many(&mut self, runs: &[PromptRun<'_>]) -> CoreResult<()> {
+        self.prefill_runs_batched(runs, false)
+    }
+
+    fn prefill_last_many(&mut self, runs: &[PromptRun<'_>]) -> CoreResult<Logits<'_>> {
+        if runs.is_empty() {
+            return Logits::new(self.scratch.batch_logits.slice(0, 0)?, 0, self.info.vocab);
+        }
+        let n = u32::try_from(runs.len()).map_err(|_| CoreError::InvalidValue {
+            key: "runs",
+            value: "batch exceeds u32".to_owned(),
+        })?;
+        self.prefill_runs_batched(runs, true)?;
+        let row_bytes = self.info.logits_row_bytes();
+        Logits::new(
+            self.scratch
+                .batch_logits
+                .slice(0, u64::from(n) * row_bytes)?,
+            n,
+            self.info.vocab,
+        )?
+        .with_picks(self.scratch.batch_picks.slice(0, u64::from(n) * 4)?)
+    }
+
+    fn supports_batched_gen_prefill(&self) -> bool {
+        self.caps.batched_sessions
+            && !self.has_streaming_bank
+            && self.backend.as_pointers().is_some()
     }
 
     fn teardown(&mut self) -> CoreResult<()> {

@@ -275,6 +275,169 @@ pub(crate) fn plan(facts: &[SlotFacts], cfg: &SchedulerConfig) -> TickPlan {
     }
 }
 
+/// Distributes `quantum` across `eligible` slots as non-final grid-aligned
+/// chunks so simultaneous long prompts advance together and finish on the same
+/// tick instead of starving later slots into decode-interleaved quanta.
+fn water_fill_nonfinal_chunks(
+    eligible: &[(usize, SlotFacts)],
+    lead_slot: usize,
+    quantum: usize,
+) -> Vec<PrefillStep> {
+    if quantum < 2 * PREFILL_GRID {
+        return Vec::new();
+    }
+    let mut chunkable: Vec<(usize, usize)> = Vec::with_capacity(eligible.len());
+    for &(slot, fact) in eligible {
+        let max_nonfinal = fact.prompt_remaining.saturating_sub(1);
+        let end = fact.prompt_at.saturating_add(max_nonfinal);
+        let down = end - end % PREFILL_GRID;
+        let cap = down.saturating_sub(fact.prompt_at);
+        if cap >= PREFILL_GRID {
+            chunkable.push((slot, cap));
+        }
+    }
+    if chunkable.len() < 2 || chunkable[0].0 != lead_slot {
+        return Vec::new();
+    }
+    let mut takes = vec![0usize; chunkable.len()];
+    let mut budget = quantum - (quantum % PREFILL_GRID);
+    let mut unfilled = chunkable.len();
+    while budget >= PREFILL_GRID && unfilled > 0 {
+        let share = ((budget / PREFILL_GRID) / unfilled).max(1) * PREFILL_GRID;
+        let mut progress = false;
+        let mut next_unfilled = 0usize;
+        for (i, &(_slot, cap)) in chunkable.iter().enumerate() {
+            let left = cap - takes[i];
+            if left < PREFILL_GRID {
+                continue;
+            }
+            let add = left.min(share).min(budget);
+            let add = add - (add % PREFILL_GRID);
+            if add >= PREFILL_GRID {
+                takes[i] += add;
+                budget -= add;
+                progress = true;
+            }
+            if cap - takes[i] >= PREFILL_GRID {
+                next_unfilled += 1;
+            }
+            if budget < PREFILL_GRID {
+                break;
+            }
+        }
+        if !progress {
+            break;
+        }
+        unfilled = next_unfilled;
+    }
+    let steps: Vec<PrefillStep> = chunkable
+        .iter()
+        .zip(&takes)
+        .filter_map(|(&(slot, _), &tokens)| {
+            (tokens > 0).then_some(PrefillStep {
+                slot,
+                tokens,
+                last: false,
+            })
+        })
+        .collect();
+    if steps.len() >= 2 && steps[0].slot == lead_slot {
+        steps
+    } else {
+        Vec::new()
+    }
+}
+
+/// Plans a simultaneous cross-session prefill batch for eligible generation
+/// sequences when the active model supports batched generation prefill.
+///
+/// Preserves [`plan`]'s fairness and flex rules: bounded by the same tick
+/// quantum (`solo_chunk` when idle, `mixed_quantum` beside decode), always
+/// headed by `plan.prefill`'s lead slot, and excluding score, media/indivisible,
+/// and paused flex slots. Returns an empty vector when fewer than two slots can
+/// share the pass, leaving the caller to run `plan.prefill` solo.
+pub(crate) fn plan_gen_prefill_batch(
+    facts: &[SlotFacts],
+    plan: &TickPlan,
+    cfg: &SchedulerConfig,
+) -> Vec<PrefillStep> {
+    if !plan.prefill_batch.is_empty() {
+        return Vec::new();
+    }
+    let Some(lead) = plan.prefill else {
+        return Vec::new();
+    };
+    let Some(lead_fact) = facts.get(lead.slot) else {
+        return Vec::new();
+    };
+    if lead_fact.score.is_some() || lead_fact.indivisible_prompt || lead_fact.prompt_remaining == 0
+    {
+        return Vec::new();
+    }
+
+    let standard_busy = facts.iter().any(|fact| !fact.flex && fact.has_work());
+    let runs = |fact: &SlotFacts| !(standard_busy && fact.flex);
+    let max_runs = if plan.decode.is_empty() {
+        SCORE_BATCH_RUNS
+    } else {
+        SCORE_BATCH_RUNS_BESIDE_DECODE
+    };
+
+    let eligible: Vec<(usize, SlotFacts)> = facts
+        .iter()
+        .enumerate()
+        .skip(lead.slot)
+        .filter(|(_, fact)| {
+            fact.prompt_remaining > 0
+                && runs(fact)
+                && fact.score.is_none()
+                && !fact.indivisible_prompt
+        })
+        .take(max_runs)
+        .map(|(at, &fact)| (at, fact))
+        .collect();
+    if eligible.len() < 2 || eligible[0].0 != lead.slot {
+        return Vec::new();
+    }
+
+    let q = quantum(!plan.decode.is_empty(), cfg);
+    let total_rem: usize = eligible.iter().map(|(_, f)| f.prompt_remaining).sum();
+    if total_rem <= q {
+        return eligible
+            .iter()
+            .map(|&(slot, fact)| PrefillStep {
+                slot,
+                tokens: fact.prompt_remaining,
+                last: true,
+            })
+            .collect();
+    }
+
+    let nonfinal = water_fill_nonfinal_chunks(&eligible, lead.slot, q);
+    if !nonfinal.is_empty() {
+        return nonfinal;
+    }
+
+    let mut prefix = Vec::new();
+    let mut used = 0usize;
+    for &(slot, fact) in &eligible {
+        if used.saturating_add(fact.prompt_remaining) > q {
+            break;
+        }
+        used += fact.prompt_remaining;
+        prefix.push(PrefillStep {
+            slot,
+            tokens: fact.prompt_remaining,
+            last: true,
+        });
+    }
+    if prefix.len() >= 2 {
+        prefix
+    } else {
+        Vec::new()
+    }
+}
+
 /// Tokens one quantum reads from `at` with `remaining` to go: at most
 /// `quantum`, ending on [`PREFILL_GRID`] unless it ends the prompt.
 ///
@@ -766,5 +929,67 @@ mod tests {
                 last: false
             })
         );
+    }
+
+    #[test]
+    fn gen_prefill_batch_combines_short_simultaneous_generations() {
+        let facts = [
+            prefilling(100),
+            prefilling(120),
+            prefilling(80),
+            prefilling(150),
+        ];
+        let base = plan(&facts, &cfg());
+        let batch = super::plan_gen_prefill_batch(&facts, &base, &cfg());
+        assert_eq!(slots(&batch), vec![0, 1, 2, 3]);
+        assert!(batch.iter().all(|s| s.last));
+        assert_eq!(
+            batch.iter().map(|s| s.tokens).collect::<Vec<_>>(),
+            vec![100, 120, 80, 150]
+        );
+    }
+
+    #[test]
+    fn gen_prefill_batch_water_fills_nonfinal_chunks_for_long_prompts() {
+        let mut big = cfg();
+        big.solo_chunk = 8192;
+        let facts = [
+            prefilling(2485),
+            prefilling(2441),
+            prefilling(2499),
+            prefilling(2442),
+        ];
+        let base = plan(&facts, &big);
+        let batch = super::plan_gen_prefill_batch(&facts, &base, &big);
+        assert_eq!(slots(&batch), vec![0, 1, 2, 3]);
+        assert!(batch.iter().all(|s| !s.last));
+        assert_eq!(
+            batch.iter().map(|s| s.tokens).collect::<Vec<_>>(),
+            vec![2048, 2048, 2048, 2048]
+        );
+    }
+
+    #[test]
+    fn gen_prefill_batch_respects_mixed_quantum_and_exclusions() {
+        let facts = [
+            decoding(),
+            prefilling(50),
+            prefilling_media(50),
+            flex(prefilling(50)),
+            prefilling(60),
+        ];
+        let base = plan(&facts, &cfg());
+        let batch = super::plan_gen_prefill_batch(&facts, &base, &cfg());
+        assert_eq!(slots(&batch), vec![1, 4]);
+        assert!(batch.iter().all(|s| s.last));
+        assert_eq!(batch.iter().map(|s| s.tokens).sum::<usize>(), 110);
+    }
+
+    #[test]
+    fn gen_prefill_batch_returns_empty_for_single_prompt() {
+        let facts = [prefilling(400)];
+        let base = plan(&facts, &cfg());
+        let batch = super::plan_gen_prefill_batch(&facts, &base, &cfg());
+        assert!(batch.is_empty());
     }
 }

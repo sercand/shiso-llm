@@ -395,6 +395,34 @@ pub trait Model: Send + std::fmt::Debug {
         })
     }
 
+    /// Reads several sessions' non-final prompt chunks in one pass, producing
+    /// no logits.
+    ///
+    /// A family that answers must leave every session in the exact state
+    /// sequential [`Model::prefill_chunk`] calls would, with zero cross-session
+    /// state contamination.
+    ///
+    /// # Errors
+    ///
+    /// The default is [`CoreError::Unsupported`] with
+    /// [`NO_BATCHED_PROMPT_PASS`] and reads nothing.
+    fn prefill_chunk_many(&mut self, _runs: &[PromptRun<'_>]) -> CoreResult<()> {
+        Err(CoreError::Unsupported {
+            what: NO_BATCHED_PROMPT_PASS,
+            backend: "model",
+        })
+    }
+
+    /// Whether this model supports cross-session batched prefill for
+    /// simultaneous generation prompts (via [`Model::prefill_chunk_many`] and
+    /// [`Model::prefill_last_many`]).
+    ///
+    /// Defaults to `false` so schedulers preserve single-prompt prefill order
+    /// on models whose batched prompt pass only targets scoring tails.
+    fn supports_batched_gen_prefill(&self) -> bool {
+        false
+    }
+
     /// Advances a session by a non-final prompt chunk and appends per-position
     /// top-`top_k` log-probabilities to `out`.
     ///

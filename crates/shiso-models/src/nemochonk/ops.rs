@@ -48,6 +48,10 @@ pub struct FastCaps {
     /// Cross-session batched stateful kernels (GDP, Sparse MQA, DSA indexer, and
     /// batched Q4/Q1 LM head screening).
     pub batched_sessions: bool,
+    /// High-throughput Tensor-Core prefill kernels (grouped BF16 MMA MXFP4 MoE,
+    /// shared-KV TC FP8 MQA attention, parallel GDP conv1d + Gram-staged scan,
+    /// TC DSA indexer scoring, vectorized wide-write, and 2-pass exact BF16 cast).
+    pub prefill_fast: bool,
 }
 
 impl FastCaps {
@@ -109,6 +113,19 @@ impl FastCaps {
                 && has("kernel_nemochonk_linear_bf16_split2_b16")
                 && has("kernel_nemochonk_linear_bf16_v8_relu2_b16")
                 && has("kernel_nemochonk_linear_bf16_v8_wide_write_b16"),
+            prefill_fast: has("kernel_nemochonk_f32_to_bf16_lo")
+                && has("kernel_nemochonk_wide_write_f32_vec4")
+                && has("kernel_nemochonk_moe_plan_groups_prefill")
+                && has("kernel_nemochonk_moe_mxfp4_w1_tc_grouped")
+                && has("kernel_nemochonk_moe_mxfp4_w2_tc_grouped")
+                && has("kernel_nemochonk_mqa_fp8_attn_tc_prefill")
+                && has("kernel_nemochonk_mqa_fp8_attn_tc_batch")
+                && has("kernel_nemochonk_gdp_conv1d_silu_qkv_prefill")
+                && has("kernel_nemochonk_gdp_conv1d_qkv_state_update")
+                && has("kernel_nemochonk_gdp_prefill_prep")
+                && has("kernel_nemochonk_gdp_prefill_scan")
+                && has("kernel_nemochonk_gdp_prefill_scan_batch")
+                && has("kernel_nemochonk_idx_scores_tc"),
         }
     }
 }
@@ -786,6 +803,30 @@ pub fn wide_write_f32(
         max_forget,
     };
     let extra = views.extra_update.unwrap_or(views.update);
+    if hidden.is_multiple_of(4)
+        && backend
+            .max_block_threads(KernelRef::new(
+                MODULE,
+                "kernel_nemochonk_wide_write_f32_vec4",
+            ))
+            .is_some()
+    {
+        return backend.run(
+            KernelRef::new(MODULE, "kernel_nemochonk_wide_write_f32_vec4"),
+            &LaunchArgs::new(
+                Extent3::new((hidden / 4).div_ceil(256), rows, 1),
+                Extent3::linear(256),
+                &[
+                    KernelArg::Bytes(bytes_of(&args)),
+                    KernelArg::Buffer(views.streams),
+                    KernelArg::Buffer(views.update),
+                    KernelArg::Buffer(extra),
+                    KernelArg::Buffer(views.write_logit),
+                    KernelArg::Buffer(views.retention_logit),
+                ],
+            ),
+        );
+    }
     backend.run(
         KernelRef::new(MODULE, "kernel_nemochonk_wide_write_f32"),
         &LaunchArgs::new(
@@ -4031,6 +4072,657 @@ pub fn lm_head_q1_draft_batch(
                 KernelArg::Buffer(views.part_val),
                 KernelArg::Buffer(views.part_idx),
                 KernelArg::Buffer(views.step_tokens),
+            ],
+        ),
+    )
+}
+
+// ---- High-Throughput Prefill Kernels (Single & Cross-Session Batched) ------
+
+/// Maximum token rows per expert work item in [`moe_plan_groups_prefill`].
+pub const MOE_PREFILL_GROUP_ROWS: u32 = 64;
+
+/// Arguments for `kernel_nemochonk_moe_plan_groups_prefill`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct MoePlanPrefillArgs {
+    /// Token rows.
+    pub rows: u32,
+    /// Active experts per token (`10`).
+    pub top_k: u32,
+    /// Total expert count (`512`).
+    pub n_experts: u32,
+    /// Capacity of work-item buffer.
+    pub max_items: u32,
+    /// Maximum token pairs packed into one expert work item (`<= 64`).
+    pub group_rows: u32,
+}
+const _: () = assert!(size_of::<MoePlanPrefillArgs>() == 20);
+
+/// Arguments for `kernel_nemochonk_moe_mxfp4_w1_tc_grouped`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct MoeW1TcArgs {
+    /// Token rows.
+    pub rows: u32,
+    /// Active experts per token (`10`).
+    pub top_k: u32,
+    /// Latent input width (`768`).
+    pub in_dim: u32,
+    /// Stride between pairs in `act_bf16` (`expert_hidden_dim`, `4096`).
+    pub max_out_dim: u32,
+    /// Clamped squared-ReLU clamp scale (`16.0`).
+    pub clamp_scale: f32,
+}
+const _: () = assert!(size_of::<MoeW1TcArgs>() == 20);
+
+/// Arguments for `kernel_nemochonk_moe_mxfp4_w2_tc_grouped`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct MoeW2TcArgs {
+    /// Token rows.
+    pub rows: u32,
+    /// Active experts per token (`10`).
+    pub top_k: u32,
+    /// Stride between pairs in `act_bf16` (`expert_hidden_dim`, `4096`).
+    pub max_in_dim: u32,
+    /// Latent output width (`768`).
+    pub out_dim: u32,
+    /// Original uncompacted 32-element K-block count (`expert_hidden_dim / 32`).
+    pub orig_k_blocks: u32,
+}
+const _: () = assert!(size_of::<MoeW2TcArgs>() == 20);
+
+/// Arguments for `kernel_nemochonk_gdp_prefill_prep`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct GdpPrefillPrepArgs {
+    /// Token rows.
+    pub rows: u32,
+    /// Head count (`n_v_heads`).
+    pub n_heads: u32,
+    /// L2 normalization epsilon (`1e-6`).
+    pub eps: f32,
+    /// Query scale (`qk_dim^-0.5`).
+    pub q_scale: f32,
+}
+const _: () = assert!(size_of::<GdpPrefillPrepArgs>() == 16);
+
+/// Arguments for `kernel_nemochonk_gdp_prefill_scan`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct GdpPrefillScanArgs {
+    /// Token rows.
+    pub rows: u32,
+    /// Head count (`n_v_heads`).
+    pub n_heads: u32,
+    /// Value head width (`64`).
+    pub v_dim: u32,
+}
+const _: () = assert!(size_of::<GdpPrefillScanArgs>() == 12);
+
+/// Arguments for `kernel_nemochonk_gdp_prefill_scan_batch`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct GdpPrefillScanBatchArgs {
+    /// Active sessions in the batch.
+    pub n_sessions: u32,
+    /// Head count (`n_v_heads`).
+    pub n_heads: u32,
+    /// Value head width (`64`).
+    pub v_dim: u32,
+}
+const _: () = assert!(size_of::<GdpPrefillScanBatchArgs>() == 12);
+
+/// Buffer views for [`moe_mxfp4_w1_tc_grouped`].
+#[derive(Debug)]
+pub struct MoeW1TcViews<'a> {
+    /// Pre-cast BF16 latent inputs (`BF16 [rows, in_dim]`).
+    pub x_bf16: DeviceView<'a>,
+    /// Compacted MXFP4 W1 weights (`U8`).
+    pub w1_compact: DeviceView<'a>,
+    /// Compacted UE8M0 W1 scales (`U8`).
+    pub s1_compact: DeviceView<'a>,
+    /// Per-expert compaction metadata (`ExpertMeta [n_experts]`).
+    pub meta: DeviceView<'a>,
+    /// Sorted pair indices (`U32 [rows * top_k]`).
+    pub sorted_pairs: DeviceView<'a>,
+    /// Work item array (`16 B * max_items`).
+    pub items: DeviceView<'a>,
+    /// Work item count (`U32 [1]`).
+    pub num_items: DeviceView<'a>,
+    /// Output BF16 post-activation buffer (`BF16 [rows * top_k, max_out_dim]`).
+    pub act_bf16: DeviceView<'a>,
+}
+
+/// Buffer views for [`moe_mxfp4_w2_tc_grouped`].
+#[derive(Debug)]
+pub struct MoeW2TcViews<'a> {
+    /// BF16 post-activation inputs from W1 (`BF16 [rows * top_k, max_in_dim]`).
+    pub act_bf16: DeviceView<'a>,
+    /// Compacted column-major MXFP4 W2 weights (`U8`).
+    pub w2_col: DeviceView<'a>,
+    /// Uncompacted block-major UE8M0 W2 scales (`U8`).
+    pub s2_blk: DeviceView<'a>,
+    /// Live column -> original 32-element block index (`U8`).
+    pub live_blk_idx: DeviceView<'a>,
+    /// Per-expert compaction metadata (`ExpertMeta [n_experts]`).
+    pub meta: DeviceView<'a>,
+    /// Sorted pair indices (`U32 [rows * top_k]`).
+    pub sorted_pairs: DeviceView<'a>,
+    /// Work item array (`16 B * max_items`).
+    pub items: DeviceView<'a>,
+    /// Work item count (`U32 [1]`).
+    pub num_items: DeviceView<'a>,
+    /// Output per-slot latent projections (`F32 [rows * top_k, out_dim]`).
+    pub slots_out: DeviceView<'a>,
+}
+
+/// Buffer views for [`gdp_conv1d_silu_qkv_prefill`].
+#[derive(Debug)]
+pub struct GdpConvQkvPrefillViews<'a> {
+    /// Raw Q input (`F32 [rows, q_channels]`).
+    pub q_src: DeviceView<'a>,
+    /// Raw K input (`F32 [rows, k_channels]`).
+    pub k_src: DeviceView<'a>,
+    /// Raw V input (`F32 [rows, v_channels]`).
+    pub v_src: DeviceView<'a>,
+    /// Q conv1d weights (`BF16 [q_channels, kernel_size]`).
+    pub q_w: DeviceView<'a>,
+    /// K conv1d weights (`BF16 [k_channels, kernel_size]`).
+    pub k_w: DeviceView<'a>,
+    /// V conv1d weights (`BF16 [v_channels, kernel_size]`).
+    pub v_w: DeviceView<'a>,
+    /// Q lag state (`F32 [lags, q_channels]`, updated in place).
+    pub q_state: DeviceView<'a>,
+    /// K lag state (`F32 [lags, k_channels]`, updated in place).
+    pub k_state: DeviceView<'a>,
+    /// V lag state (`F32 [lags, v_channels]`, updated in place).
+    pub v_state: DeviceView<'a>,
+    /// Convolved Q output (`F32 [rows, q_channels]`).
+    pub q_dst: DeviceView<'a>,
+    /// Convolved K output (`F32 [rows, k_channels]`).
+    pub k_dst: DeviceView<'a>,
+    /// Convolved V output (`F32 [rows, v_channels]`).
+    pub v_dst: DeviceView<'a>,
+}
+
+/// Buffer views for [`gdp_prefill_prep`].
+#[derive(Debug)]
+pub struct GdpPrefillPrepViews<'a> {
+    /// Convolved queries (`F32 [rows, n_heads, 128]`, normalized & scaled in place).
+    pub q: DeviceView<'a>,
+    /// Convolved keys (`F32 [rows, n_heads, 3, 128]`, normalized in place).
+    pub k: DeviceView<'a>,
+    /// Decay logits (`F32 [rows, n_heads]`).
+    pub decay_in: DeviceView<'a>,
+    /// Beta logits (`F32 [rows, n_heads, 3]`).
+    pub beta_in: DeviceView<'a>,
+    /// Log decay base (`BF16 [n_heads]`).
+    pub a_log: DeviceView<'a>,
+    /// Decay bias (`BF16 [n_heads]`).
+    pub dt_bias: DeviceView<'a>,
+    /// Output Gram & gate table (`F32 [rows, n_heads, 16]`).
+    pub gram_out: DeviceView<'a>,
+}
+
+/// Buffer views for [`gdp_prefill_scan`].
+#[derive(Debug)]
+pub struct GdpPrefillScanViews<'a> {
+    /// Normalized queries (`F32 [rows, n_heads, 128]`).
+    pub q: DeviceView<'a>,
+    /// Normalized keys (`F32 [rows, n_heads, 3, 128]`).
+    pub k: DeviceView<'a>,
+    /// Convolved values (`F32 [rows, n_heads, 3, v_dim]`).
+    pub v: DeviceView<'a>,
+    /// Precomputed Gram & gate table (`F32 [rows, n_heads, 16]`).
+    pub gram: DeviceView<'a>,
+    /// Recurrent state (`F32 [n_heads, v_dim, 128]`, updated in place).
+    pub state: DeviceView<'a>,
+    /// Output (`F32 [rows, n_heads, v_dim]`).
+    pub out: DeviceView<'a>,
+}
+
+/// Buffer views for [`gdp_prefill_scan_batch`].
+#[derive(Debug)]
+pub struct GdpPrefillScanBatchViews<'a> {
+    /// Per-session span metadata (`BatchSessMeta [n_sessions]`).
+    pub sess_meta: DeviceView<'a>,
+    /// Normalized queries (`F32 [total_rows, n_heads, 128]`).
+    pub q: DeviceView<'a>,
+    /// Normalized keys (`F32 [total_rows, n_heads, 3, 128]`).
+    pub k: DeviceView<'a>,
+    /// Convolved values (`F32 [total_rows, n_heads, 3, v_dim]`).
+    pub v: DeviceView<'a>,
+    /// Precomputed Gram & gate table (`F32 [total_rows, n_heads, 16]`).
+    pub gram: DeviceView<'a>,
+    /// Pointer table of per-session recurrent states (`U64 [n_sessions]`).
+    pub state_ptrs: DeviceView<'a>,
+    /// Output (`F32 [total_rows, n_heads, v_dim]`).
+    pub out: DeviceView<'a>,
+}
+
+/// Casts `count` FP32 elements to BF16 in `dst`.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn f32_to_bf16(
+    backend: &dyn Backend,
+    count: u32,
+    src: DeviceView<'_>,
+    dst: DeviceView<'_>,
+) -> CoreResult<()> {
+    let args = CountArgs { count };
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_f32_to_bf16"),
+        &LaunchArgs::new(
+            Extent3::linear(count.div_ceil(256)),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(src),
+                KernelArg::Buffer(dst),
+            ],
+        ),
+    )
+}
+
+/// Casts `count` FP32 residual elements `x - f32(bf16(x))` to BF16 in `dst`.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn f32_to_bf16_lo(
+    backend: &dyn Backend,
+    count: u32,
+    src: DeviceView<'_>,
+    dst: DeviceView<'_>,
+) -> CoreResult<()> {
+    let args = CountArgs { count };
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_f32_to_bf16_lo"),
+        &LaunchArgs::new(
+            Extent3::linear(count.div_ceil(4 * 256)),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(src),
+                KernelArg::Buffer(dst),
+            ],
+        ),
+    )
+}
+
+/// Runs a device BLAS BF16 GEMM (`out = beta * out + x_bf16 * w_bf16^T`) using
+/// activations already cast to BF16 in `x_bf16`.
+///
+/// Returns `Ok(true)` if BLAS executed the GEMM, or `Ok(false)` if the backend
+/// has no BLAS provider or returned `CoreError::Unsupported`.
+///
+/// # Errors
+///
+/// Propagates non-unsupported BLAS or slice errors.
+pub fn linear_bf16_precast(
+    backend: &dyn Backend,
+    args: LinearArgs,
+    x_bf16: DeviceView<'_>,
+    w_bf16: DeviceView<'_>,
+    out_f32: DeviceView<'_>,
+    beta: f32,
+) -> CoreResult<bool> {
+    let x_bytes = u64::from(args.rows) * u64::from(args.in_dim) * 2;
+    let Some(blas) = backend.as_blas() else {
+        return Ok(false);
+    };
+    if x_bf16.len() < x_bytes {
+        return Ok(false);
+    }
+    let out_slice = out_f32.slice(0, u64::from(args.rows) * u64::from(args.out_dim) * 4)?;
+    let desc = GemmDesc {
+        op_a: GemmOp::Transposed,
+        op_b: GemmOp::AsStored,
+        m: args.out_dim,
+        n: args.rows,
+        k: args.in_dim,
+        lda: args.in_dim,
+        ldb: args.in_dim,
+        ldc: args.out_dim,
+        a: w_bf16,
+        b: x_bf16.slice(0, x_bytes)?,
+        c: out_slice,
+        alpha: 1.0,
+        beta,
+        dtype: GemmDType::BF16,
+        reduction: GemmReduction::Fastest,
+    };
+    match blas.gemm(&desc) {
+        Ok(()) => Ok(true),
+        Err(CoreError::Unsupported { .. }) => Ok(false),
+        Err(other) => Err(other),
+    }
+}
+
+/// Parallel 256-thread counting sort & expert work-item planner for large prefill batches.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn moe_plan_groups_prefill(
+    backend: &dyn Backend,
+    args: MoePlanPrefillArgs,
+    topk_ids: DeviceView<'_>,
+    sorted_pairs: DeviceView<'_>,
+    items: DeviceView<'_>,
+    num_items: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_moe_plan_groups_prefill"),
+        &LaunchArgs::new(
+            Extent3::linear(1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(topk_ids),
+                KernelArg::Buffer(sorted_pairs),
+                KernelArg::Buffer(items),
+                KernelArg::Buffer(num_items),
+            ],
+        ),
+    )
+}
+
+/// BF16 Tensor-Core grouped compacted MXFP4 W1 + clamped-ReLU² -> BF16 `act_bf16`.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn moe_mxfp4_w1_tc_grouped(
+    backend: &dyn Backend,
+    args: MoeW1TcArgs,
+    max_live: u32,
+    max_items: u32,
+    views: &MoeW1TcViews<'_>,
+) -> CoreResult<()> {
+    if max_live == 0 || max_items == 0 {
+        return Ok(());
+    }
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_moe_mxfp4_w1_tc_grouped"),
+        &LaunchArgs::new(
+            Extent3::new(max_live.div_ceil(64), max_items, 1),
+            Extent3::linear(128),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.x_bf16),
+                KernelArg::Buffer(views.w1_compact),
+                KernelArg::Buffer(views.s1_compact),
+                KernelArg::Buffer(views.meta),
+                KernelArg::Buffer(views.sorted_pairs),
+                KernelArg::Buffer(views.items),
+                KernelArg::Buffer(views.num_items),
+                KernelArg::Buffer(views.act_bf16),
+            ],
+        ),
+    )
+}
+
+/// BF16 Tensor-Core grouped compacted column-major MXFP4 W2 -> FP32 `slots_out`.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn moe_mxfp4_w2_tc_grouped(
+    backend: &dyn Backend,
+    args: MoeW2TcArgs,
+    max_items: u32,
+    views: &MoeW2TcViews<'_>,
+) -> CoreResult<()> {
+    if args.out_dim == 0 || max_items == 0 {
+        return Ok(());
+    }
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_moe_mxfp4_w2_tc_grouped"),
+        &LaunchArgs::new(
+            Extent3::new(args.out_dim.div_ceil(64), max_items, 1),
+            Extent3::linear(128),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.act_bf16),
+                KernelArg::Buffer(views.w2_col),
+                KernelArg::Buffer(views.s2_blk),
+                KernelArg::Buffer(views.live_blk_idx),
+                KernelArg::Buffer(views.meta),
+                KernelArg::Buffer(views.sorted_pairs),
+                KernelArg::Buffer(views.items),
+                KernelArg::Buffer(views.num_items),
+                KernelArg::Buffer(views.slots_out),
+            ],
+        ),
+    )
+}
+
+/// Shared-KV BF16 Tensor-Core FP8 Sparse MQA prefill attention (`n_heads == 16`, `head_dim == 256`).
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn mqa_fp8_attn_tc_prefill(
+    backend: &dyn Backend,
+    args: MqaAttnArgs,
+    q: DeviceView<'_>,
+    kv_cache: DeviceView<'_>,
+    topk_indices: DeviceView<'_>,
+    out: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_fp8_attn_tc_prefill"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows),
+            Extent3::linear(128),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(q),
+                KernelArg::Buffer(kv_cache),
+                KernelArg::Buffer(topk_indices),
+                KernelArg::Buffer(out),
+            ],
+        ),
+    )
+}
+
+/// Cross-session batched shared-KV BF16 Tensor-Core FP8 Sparse MQA prefill attention.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn mqa_fp8_attn_tc_batch(
+    backend: &dyn Backend,
+    args: MqaAttnBatchArgs,
+    row_meta: DeviceView<'_>,
+    q: DeviceView<'_>,
+    kv_ptrs: DeviceView<'_>,
+    topk_indices: DeviceView<'_>,
+    out: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_fp8_attn_tc_batch"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows),
+            Extent3::linear(128),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(row_meta),
+                KernelArg::Buffer(q),
+                KernelArg::Buffer(kv_ptrs),
+                KernelArg::Buffer(topk_indices),
+                KernelArg::Buffer(out),
+            ],
+        ),
+    )
+}
+
+/// Token-parallel 3-in-1 Q/K/V GDP causal conv1d + SiLU followed by race-free lag state update.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn gdp_conv1d_silu_qkv_prefill(
+    backend: &dyn Backend,
+    args: GdpConvQkvSnapArgs,
+    views: &GdpConvQkvPrefillViews<'_>,
+) -> CoreResult<()> {
+    let total = args.q_channels + args.k_channels + args.v_channels;
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_gdp_conv1d_silu_qkv_prefill"),
+        &LaunchArgs::new(
+            Extent3::new(total.div_ceil(256), args.rows.div_ceil(32), 1),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.q_src),
+                KernelArg::Buffer(views.k_src),
+                KernelArg::Buffer(views.v_src),
+                KernelArg::Buffer(views.q_w),
+                KernelArg::Buffer(views.k_w),
+                KernelArg::Buffer(views.v_w),
+                KernelArg::Buffer(views.q_state),
+                KernelArg::Buffer(views.k_state),
+                KernelArg::Buffer(views.v_state),
+                KernelArg::Buffer(views.q_dst),
+                KernelArg::Buffer(views.k_dst),
+                KernelArg::Buffer(views.v_dst),
+            ],
+        ),
+    )?;
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_gdp_conv1d_qkv_state_update"),
+        &LaunchArgs::new(
+            Extent3::linear(total.div_ceil(256)),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.q_src),
+                KernelArg::Buffer(views.k_src),
+                KernelArg::Buffer(views.v_src),
+                KernelArg::Buffer(views.q_state),
+                KernelArg::Buffer(views.k_state),
+                KernelArg::Buffer(views.v_state),
+            ],
+        ),
+    )
+}
+
+/// Exact FP32 per-`(token, head)` GDP prefill normalization and intra-token Gram precomputation.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn gdp_prefill_prep(
+    backend: &dyn Backend,
+    args: GdpPrefillPrepArgs,
+    views: &GdpPrefillPrepViews<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_gdp_prefill_prep"),
+        &LaunchArgs::new(
+            Extent3::new(args.n_heads, args.rows, 1),
+            Extent3::linear(32),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.q),
+                KernelArg::Buffer(views.k),
+                KernelArg::Buffer(views.decay_in),
+                KernelArg::Buffer(views.beta_in),
+                KernelArg::Buffer(views.a_log),
+                KernelArg::Buffer(views.dt_bias),
+                KernelArg::Buffer(views.gram_out),
+            ],
+        ),
+    )
+}
+
+/// Exact FP32 SMEM-staged multi-`v_row` GDP recurrence scan for single-session prefill.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn gdp_prefill_scan(
+    backend: &dyn Backend,
+    args: GdpPrefillScanArgs,
+    views: &GdpPrefillScanViews<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_gdp_prefill_scan"),
+        &LaunchArgs::new(
+            Extent3::new(args.v_dim.div_ceil(16), args.n_heads, 1),
+            Extent3::linear(128),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.q),
+                KernelArg::Buffer(views.k),
+                KernelArg::Buffer(views.v),
+                KernelArg::Buffer(views.gram),
+                KernelArg::Buffer(views.state),
+                KernelArg::Buffer(views.out),
+            ],
+        ),
+    )
+}
+
+/// Exact FP32 SMEM-staged multi-`v_row` GDP recurrence scan for cross-session batched prefill.
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn gdp_prefill_scan_batch(
+    backend: &dyn Backend,
+    args: GdpPrefillScanBatchArgs,
+    views: &GdpPrefillScanBatchViews<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_gdp_prefill_scan_batch"),
+        &LaunchArgs::new(
+            Extent3::new(args.v_dim.div_ceil(16), args.n_heads, args.n_sessions),
+            Extent3::linear(128),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(views.sess_meta),
+                KernelArg::Buffer(views.q),
+                KernelArg::Buffer(views.k),
+                KernelArg::Buffer(views.v),
+                KernelArg::Buffer(views.gram),
+                KernelArg::Buffer(views.state_ptrs),
+                KernelArg::Buffer(views.out),
+            ],
+        ),
+    )
+}
+
+/// Tensor-Core tiled exact E4M3 DSA indexer scoring (`head_dim == 128`, `n_heads <= 16`).
+///
+/// # Errors
+///
+/// Propagates backend launch errors.
+pub fn idx_scores_tc(
+    backend: &dyn Backend,
+    args: IdxScoresArgs,
+    q_fp8: DeviceView<'_>,
+    weights: DeviceView<'_>,
+    k_cache: DeviceView<'_>,
+    scores: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_idx_scores_tc"),
+        &LaunchArgs::new(
+            Extent3::new(args.score_stride.div_ceil(32), args.rows.div_ceil(16), 1),
+            Extent3::linear(128),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(q_fp8),
+                KernelArg::Buffer(weights),
+                KernelArg::Buffer(k_cache),
+                KernelArg::Buffer(scores),
             ],
         ),
     )
