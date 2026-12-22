@@ -31,13 +31,22 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytemuck::cast_slice;
+use shiso_core::media::MediaKey;
 use shiso_core::model::{BlockStep, KeptDrafts, PromptRun};
 use shiso_core::{
     Backend, CoreError, CoreResult, DecodeStep, DeviceBuffer, DeviceView, DraftHint, GraphKey,
     Logits, MediaModel, MemTag, Model, ModelInfo, NO_BATCHED_PROMPT_PASS, SessionId, Speculated,
     Speculating, TokenId, VerifiedBlock, VisionPrefill, alloc, alloc_tagged,
 };
+use shiso_engine::ckpt::{CommitOpts, Frontier, PageId, ResumeInfo, SaveOutcome, source_of};
+use shiso_engine::{
+    CacheStats, CkptConfig, CkptOptions, KvCache, PersistRefusal, PumpReport, Reason,
+};
 
+use super::ckpt::{
+    self, BlobLayout, CacheIdentityDesc, NemoChonkCacheOpts, PAGE_TOKENS, PageArena, PageLayout,
+    SessionMediaKey, build_cache_tokens, cache_err, open_kv_cache,
+};
 use super::config::{BlockSpec, NemoChonkConfig};
 use super::mtp::{DraftBlockDesc, DraftBlocksBatchDesc, MtpSettleEntry, NemoChonkMtpDrafter};
 use super::ops::{
@@ -59,10 +68,11 @@ use super::ops::{
     Q4_BATCH_MAX_ROWS, Split4Views, Split6Views, SuppressArgs, TARGET_Q4_SURVIVOR_CAP,
     V8_BATCH_MAX_ROWS, WideReadArgs, WideWriteViews,
 };
+use super::stream::LoadScratch;
 use super::weights::{
     AbliterationSidecar, BlockWeights, ConsolidatedDir, FfnWeights, GdpWeights, MixerWeights,
     MoeFfnWeights, NemoChonkWeights, RuntimeAbliteration, SparseMqaWeights, WideConnWeights,
-    load_runtime_abliteration, load_weights,
+    load_runtime_abliteration, load_weights_with_scratch,
 };
 
 /// Per-pass token window metadata passed through block helpers.
@@ -156,6 +166,31 @@ struct MqaSessionState {
     idx_k_cache: DeviceBuffer,
 }
 
+/// Source of the frontier logits row copied during a prompt-end commit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogitsSource {
+    None,
+    SingleScratch,
+    BatchScratch(usize),
+}
+
+/// Kind of prefix-cache boundary reached by a committed token span.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CommitBoundary {
+    /// Ordinary decode step, settled verify step, or intermediate chunk.
+    Step,
+    /// Shared message hint or radix-tree branch point.
+    Shared,
+    /// End of a prompt carrying the frontier logits row.
+    PromptEnd,
+}
+
+impl CommitBoundary {
+    const fn earned(self) -> bool {
+        !matches!(self, Self::Step)
+    }
+}
+
 /// Per-session state across all 32 GDP blocks and 8 Sparse MQA blocks.
 #[derive(Debug)]
 struct SessionState {
@@ -171,6 +206,33 @@ struct SessionState {
     gdp: Vec<GdpSessionState>,
     /// One entry per Sparse MQA block (`0..cfg.num_mqa_blocks`).
     mqa: Vec<MqaSessionState>,
+    /// Raw token history committed into this session (`len == pos`).
+    history: Vec<TokenId>,
+    /// Domain-keyed cache path committed into `KvCache` (`len == pos`).
+    cache_path: Vec<TokenId>,
+    /// Live frontier in `KvCache` pinning this session's pages and node.
+    frontier: Option<Frontier>,
+    /// Token count whose MQA/MTP KV rows are already synced into `frontier`.
+    synced_pos: u32,
+    /// Position this session resumed from (`0` for a cold start).
+    resumed_at: u32,
+    /// Message-boundary hints supplied by the scheduler before prefill.
+    hints: Vec<u32>,
+    /// Scoring-only session (checkpoints only shared boundaries, never disk).
+    scoring: bool,
+    /// Whether this session has read media rows.
+    media: bool,
+    /// Validated content-keyed media path when `kv_set_media_key` was called.
+    media_key: Option<SessionMediaKey>,
+}
+
+impl SessionState {
+    fn keyed_at(&self, q: u32) -> bool {
+        match &self.media_key {
+            None => !self.media,
+            Some(mk) => !mk.splits(q),
+        }
+    }
 }
 
 /// Contiguous per-block GDP rollback snapshot buffers across `0..max_depth`.
@@ -354,6 +416,7 @@ impl GdpVerifySnapshots {
 struct PendingVerify {
     session: SessionId,
     pos0: u32,
+    first: TokenId,
     drafts: Vec<TokenId>,
 }
 
@@ -363,6 +426,7 @@ struct PendingVerifyBatchEntry {
     session: SessionId,
     pos0: u32,
     row_start: u32,
+    first: TokenId,
     drafts: Vec<TokenId>,
 }
 
@@ -847,6 +911,26 @@ pub struct NemoChonkModel {
     suppressed_mask: Option<DeviceBuffer>,
     /// Optional runtime directional-ablation edit loaded via `--abliteration-edit`.
     runtime_abliteration: Option<RuntimeAbliteration>,
+    /// Prefix/checkpoint KV cache (in-memory tree + optional disk tier).
+    cache: Arc<KvCache>,
+    /// Lazily allocated device page pool shared with `cache`'s [`Backing`].
+    page_arena: Arc<PageArena>,
+    /// Deterministic byte offsets inside one cache page.
+    page_layout: PageLayout,
+    /// Deterministic byte offsets inside one checkpoint state blob.
+    blob_layout: BlobLayout,
+    /// Configuration identity words and numerics string for `KvCache` disk keys.
+    cache_identity: CacheIdentityDesc,
+    /// Pool page and checkpoint slot sizing.
+    cache_opts: NemoChonkCacheOpts,
+    /// Active disk checkpoint tier options once `kv_enable` succeeds.
+    ckpt_options: Option<CkptOptions>,
+    /// Monotonic origin for `KvCache` utility decay timestamps.
+    clock_origin: Instant,
+    /// Reusable host staging buffer for GDP + MTP checkpoint blobs.
+    staging_ckpt: Vec<u8>,
+    /// Reusable host staging buffer for prompt-end frontier logits rows.
+    staging_logits: Vec<u8>,
 }
 
 impl NemoChonkModel {
@@ -931,6 +1015,32 @@ impl NemoChonkModel {
         spec_k: u32,
         policy: super::Residency,
     ) -> CoreResult<Self> {
+        Self::load_with_cache_opts(
+            backend,
+            dir,
+            config,
+            ctx,
+            spec_k,
+            policy,
+            NemoChonkCacheOpts::default(),
+        )
+    }
+
+    /// Loads the decoder and optional drafter with explicit routed expert
+    /// residency and prefix-cache sizing.
+    ///
+    /// # Errors
+    /// Returns an error for invalid configuration, shard ranges, cache
+    /// geometry, or device allocations.
+    pub fn load_with_cache_opts(
+        backend: Arc<dyn Backend>,
+        dir: &Path,
+        config: NemoChonkConfig,
+        ctx: u32,
+        spec_k: u32,
+        policy: super::Residency,
+        cache_opts: NemoChonkCacheOpts,
+    ) -> CoreResult<Self> {
         if ctx == 0 {
             return Err(CoreError::InvalidValue {
                 key: "ctx",
@@ -964,15 +1074,24 @@ impl NemoChonkModel {
                 "validated abliteration_edit.safetensors provenance sidecar; edit is already baked into consolidated shards and is not re-applied"
             );
         }
+        let checkpoint_fingerprint = st_dir.checkpoint_fingerprint(&config);
         st_dir.configure(&backend, &config, spec_k > 0, policy)?;
-        let weights = load_weights(&backend, &st_dir, &config)?;
+        let mut load_scratch = LoadScratch::default();
+        let weights = load_weights_with_scratch(&backend, &st_dir, &config, &mut load_scratch)?;
         let (mtp, gdp_snaps) = if spec_k > 0 {
-            let drafter = NemoChonkMtpDrafter::load(Arc::clone(&backend), &st_dir, &config)?;
+            let drafter = NemoChonkMtpDrafter::load_with_scratch(
+                Arc::clone(&backend),
+                &st_dir,
+                &config,
+                &mut load_scratch,
+            )?;
             let snaps = GdpVerifySnapshots::alloc(&backend, &config, spec_k)?;
             (Some(drafter), Some(snaps))
         } else {
             (None, None)
         };
+        drop(load_scratch);
+        backend.finish_imports();
         drop(st_dir);
 
         let caps = FastCaps::probe(backend.as_ref());
@@ -980,6 +1099,10 @@ impl NemoChonkModel {
             .blocks
             .iter()
             .any(|b| matches!(&b.ffn, FfnWeights::Moe { weights: m, .. } if m.bank.is_streaming()));
+        let compact_moe = weights
+            .blocks
+            .iter()
+            .any(|b| matches!(&b.ffn, FfnWeights::Moe { weights: m, .. } if m.bank.compacted().is_some()));
         let context_capacity = ctx.min(config.max_position_embeddings);
         let info = ModelInfo {
             context_capacity,
@@ -991,6 +1114,36 @@ impl NemoChonkModel {
             })?,
             stop_tokens: config.stop_tokens,
         };
+        let (num_mtp, mtp_kv_row, mtp_idx_row, mtp_fp8_kv) =
+            mtp.as_ref().map_or((0usize, 0u64, 0u64, false), |m| {
+                (
+                    m.n_layers(),
+                    m.kv_row_bytes(),
+                    m.idx_row_bytes(),
+                    m.fp8_kv(),
+                )
+            });
+        let page_layout = PageLayout::for_model(&config, num_mtp, mtp_kv_row, mtp_idx_row);
+        let blob_layout = BlobLayout::for_model(&config, mtp.is_some());
+        let cache_identity = CacheIdentityDesc {
+            ctx: context_capacity,
+            max_pass_rows: MAX_PASS_ROWS,
+            spec_k,
+            mtp_fp8_kv,
+            compact_moe,
+            caps,
+            checkpoint_fingerprint,
+            backend_numerics: backend.numerics_id(),
+        };
+        let (cache, page_arena, ckpt_options) = open_kv_cache(
+            &backend,
+            &config,
+            page_layout,
+            blob_layout,
+            &cache_identity,
+            cache_opts,
+            None,
+        )?;
         let scratch = Scratch::alloc_for(&backend, &config, 16)?;
         tracing::info!(
             blocks = config.blocks.len(),
@@ -1024,6 +1177,16 @@ impl NemoChonkModel {
             suppressed: None,
             suppressed_mask: None,
             runtime_abliteration: None,
+            cache,
+            page_arena,
+            page_layout,
+            blob_layout,
+            cache_identity,
+            cache_opts,
+            ckpt_options,
+            clock_origin: Instant::now(),
+            staging_ckpt: Vec::new(),
+            staging_logits: Vec::new(),
         })
     }
 
@@ -1828,6 +1991,7 @@ impl NemoChonkModel {
         &mut self,
         session: SessionId,
         pos0: u32,
+        first: TokenId,
         drafts: &[TokenId],
         accepted: u32,
     ) -> CoreResult<()> {
@@ -1862,6 +2026,11 @@ impl NemoChonkModel {
                 self.weights.tok_embeddings.view(),
             )?;
         }
+        let mut committed = Vec::with_capacity(1 + kept);
+        committed.push(first);
+        committed.extend_from_slice(&drafts[..kept]);
+        self.append_session_tokens(session, &committed)?;
+        self.commit_session_span(session, CommitBoundary::Step, LogitsSource::None)?;
         Ok(())
     }
 
@@ -2585,6 +2754,14 @@ impl NemoChonkModel {
                 self.scratch.final_hidden_all.view(),
                 self.weights.tok_embeddings.view(),
             )?;
+        }
+        for (entry, &accepted) in entries.iter().zip(accepted_counts) {
+            let kept = accepted as usize;
+            let mut committed = Vec::with_capacity(1 + kept);
+            committed.push(entry.first);
+            committed.extend_from_slice(&entry.drafts[..kept]);
+            self.append_session_tokens(entry.session, &committed)?;
+            self.commit_session_span(entry.session, CommitBoundary::Step, LogitsSource::None)?;
         }
         Ok(())
     }
@@ -6295,6 +6472,12 @@ impl NemoChonkModel {
             }
         }
 
+        // Compute interior hint and branch boundaries per session so batched
+        // prefill creates the same shared-prefix checkpoints as solo prefill.
+        let run_boundaries: Vec<Vec<usize>> = runs
+            .iter()
+            .map(|r| self.interior_boundaries(r.session, r.tokens))
+            .collect::<CoreResult<Vec<_>>>()?;
         let mut cursors = vec![0usize; runs.len()];
         loop {
             let active: Vec<usize> = runs
@@ -6306,6 +6489,19 @@ impl NemoChonkModel {
                 break;
             }
 
+            // Cap each session's round limit at its next interior boundary.
+            let round_limits: Vec<usize> = active
+                .iter()
+                .map(|&orig_idx| {
+                    let cur = cursors[orig_idx];
+                    run_boundaries[orig_idx]
+                        .iter()
+                        .copied()
+                        .find(|&b| b > cur)
+                        .unwrap_or(runs[orig_idx].tokens.len())
+                })
+                .collect();
+
             // Fair water-filling across active sessions up to `MAX_PASS_ROWS` packed rows.
             let mut takes = vec![0usize; active.len()];
             let mut rem_budget = MAX_PASS_ROWS as usize;
@@ -6314,8 +6510,9 @@ impl NemoChonkModel {
                 let share = (rem_budget / unfilled).max(1);
                 let mut progress = false;
                 let mut next_unfilled = 0usize;
-                for (slot_i, &orig_idx) in active.iter().enumerate() {
-                    let left = (runs[orig_idx].tokens.len() - cursors[orig_idx]) - takes[slot_i];
+                for (slot_i, &limit) in round_limits.iter().enumerate() {
+                    let orig_idx = active[slot_i];
+                    let left = (limit - cursors[orig_idx]) - takes[slot_i];
                     if left == 0 {
                         continue;
                     }
@@ -6410,7 +6607,18 @@ impl NemoChonkModel {
             }
 
             for (&orig_idx, &take) in active.iter().zip(&takes) {
-                cursors[orig_idx] += take;
+                if take == 0 {
+                    continue;
+                }
+                let start = cursors[orig_idx];
+                let end = start + take;
+                let sid = runs[orig_idx].session;
+                self.append_session_tokens(sid, &runs[orig_idx].tokens[start..end])?;
+                cursors[orig_idx] = end;
+                let hit_shared = run_boundaries[orig_idx].binary_search(&end).is_ok();
+                if hit_shared && !(produce_logits && end == runs[orig_idx].tokens.len()) {
+                    self.commit_session_span(sid, CommitBoundary::Shared, LogitsSource::None)?;
+                }
             }
         }
 
@@ -6447,8 +6655,531 @@ impl NemoChonkModel {
                 self.scratch.batch_logits.view(),
                 self.scratch.batch_picks.view(),
             )?;
+            for (i, run) in runs.iter().enumerate() {
+                self.commit_session_span(
+                    run.session,
+                    CommitBoundary::PromptEnd,
+                    LogitsSource::BatchScratch(i),
+                )?;
+            }
+        } else {
+            for run in runs {
+                let needs_commit = self
+                    .sessions
+                    .get(&run.session)
+                    .is_some_and(|s| s.pos > s.synced_pos);
+                if needs_commit {
+                    self.commit_session_span(
+                        run.session,
+                        CommitBoundary::Step,
+                        LogitsSource::None,
+                    )?;
+                }
+            }
         }
         Ok(())
+    }
+
+    fn now_secs(&self) -> f64 {
+        self.clock_origin.elapsed().as_secs_f64()
+    }
+
+    fn session_ablat_digest(&self, abliteration: bool) -> Option<&[u8; 32]> {
+        if abliteration {
+            self.runtime_abliteration.as_ref().map(|rt| &rt.edit_digest)
+        } else {
+            None
+        }
+    }
+
+    fn append_session_tokens(&mut self, session: SessionId, tokens: &[TokenId]) -> CoreResult<()> {
+        let ablat = self
+            .sessions
+            .get(&session)
+            .ok_or(CoreError::UnknownSession(session))?
+            .abliteration;
+        let digest = self.session_ablat_digest(ablat).copied();
+        let sess = self
+            .sessions
+            .get_mut(&session)
+            .ok_or(CoreError::UnknownSession(session))?;
+        let start_pos = sess.history.len();
+        sess.history.extend_from_slice(tokens);
+        build_cache_tokens(
+            start_pos,
+            tokens,
+            sess.media_key.as_ref(),
+            digest.as_ref(),
+            &mut sess.cache_path,
+        );
+        Ok(())
+    }
+
+    /// Computes strict interior split offsets (relative to `tokens`, in `1..tokens.len()`)
+    /// where prefill should pause and commit a shared checkpoint: message hints and
+    /// the radix tree's branch point for this prompt.
+    fn interior_boundaries(
+        &self,
+        session: SessionId,
+        tokens: &[TokenId],
+    ) -> CoreResult<Vec<usize>> {
+        if tokens.len() <= 1 || self.cache_opts.ckpt_slots == 0 {
+            return Ok(Vec::new());
+        }
+        let sess = self
+            .sessions
+            .get(&session)
+            .ok_or(CoreError::UnknownSession(session))?;
+        let base_pos = sess.history.len();
+        let end_pos = base_pos + tokens.len();
+        let digest = self.session_ablat_digest(sess.abliteration);
+        let mut full_path = Vec::with_capacity(end_pos);
+        full_path.extend_from_slice(&sess.cache_path);
+        build_cache_tokens(
+            base_pos,
+            tokens,
+            sess.media_key.as_ref(),
+            digest,
+            &mut full_path,
+        );
+        let branch = usize::try_from(self.cache.branch_point(&full_path)).unwrap_or(usize::MAX);
+
+        let mut offsets = Vec::new();
+        for &h in &sess.hints {
+            let h_usize = usize::try_from(h).unwrap_or(usize::MAX);
+            if h_usize > base_pos && h_usize < end_pos && sess.keyed_at(h) {
+                offsets.push(h_usize - base_pos);
+            }
+        }
+        if branch > base_pos && branch < end_pos {
+            let branch_u32 = u32::try_from(branch).unwrap_or(u32::MAX);
+            if sess.keyed_at(branch_u32) {
+                offsets.push(branch - base_pos);
+            }
+        }
+        offsets.sort_unstable();
+        offsets.dedup();
+        Ok(offsets)
+    }
+
+    /// Runs `tokens` for `session` split at interior hint/branch boundaries and
+    /// `MAX_PASS_ROWS`, committing spans and checkpoints along the way.
+    fn prefill_with_boundaries(
+        &mut self,
+        session: SessionId,
+        tokens: &[TokenId],
+        need_logits: bool,
+    ) -> CoreResult<()> {
+        let boundaries = self.interior_boundaries(session, tokens)?;
+        let mut done = 0usize;
+        let total = tokens.len();
+        while done < total {
+            let next_b = boundaries.iter().copied().find(|&b| b > done);
+            let limit = next_b.unwrap_or(total);
+            let take = (limit - done).min(MAX_PASS_ROWS as usize);
+            let end = done + take;
+            let at_end = end == total;
+            let mode = if need_logits && at_end {
+                ForwardMode::PrefillLastLogits
+            } else {
+                ForwardMode::PrefillNoLogits
+            };
+            self.forward_tokens(session, &tokens[done..end], mode)?;
+            self.append_session_tokens(session, &tokens[done..end])?;
+            if need_logits && at_end {
+                self.commit_session_span(
+                    session,
+                    CommitBoundary::PromptEnd,
+                    LogitsSource::SingleScratch,
+                )?;
+            } else if next_b == Some(end) {
+                self.commit_session_span(session, CommitBoundary::Shared, LogitsSource::None)?;
+            } else {
+                self.commit_session_span(session, CommitBoundary::Step, LogitsSource::None)?;
+            }
+            done = end;
+        }
+        Ok(())
+    }
+
+    /// Copies newly written MQA + MTP KV/indexer rows `[sess.synced_pos .. sess.pos)`
+    /// from `session`'s contiguous device buffers into its `KvCache` frontier pages.
+    fn sync_session_pages(&mut self, session: SessionId) -> CoreResult<()> {
+        let (pos, synced_pos) = {
+            let sess = self
+                .sessions
+                .get(&session)
+                .ok_or(CoreError::UnknownSession(session))?;
+            (sess.pos, sess.synced_pos)
+        };
+        if pos <= synced_pos {
+            return Ok(());
+        }
+        let now = self.now_secs();
+        let cache = Arc::clone(&self.cache);
+        let needed_pages = pos.div_ceil(PAGE_TOKENS);
+        {
+            let sess = self
+                .sessions
+                .get_mut(&session)
+                .ok_or(CoreError::UnknownSession(session))?;
+            let frontier = sess.frontier.as_mut().ok_or(CoreError::Unsupported {
+                what: "session without active cache frontier",
+                backend: "nemochonk",
+            })?;
+            if !frontier.grow_to(pos).map_err(cache_err)? {
+                let have = u32::try_from(frontier.pages()).unwrap_or(u32::MAX);
+                let need = needed_pages.saturating_sub(have).max(1);
+                let _ = cache.evict_to(need, now);
+                if !frontier.grow_to(pos).map_err(cache_err)? {
+                    // Pool is completely pinned by live sessions; leave pages unsynced
+                    // for this span (prefix caching degrades gracefully without failing generation).
+                    return Ok(());
+                }
+            }
+        }
+
+        let page_ids: Vec<PageId> = {
+            let sess = self
+                .sessions
+                .get(&session)
+                .ok_or(CoreError::UnknownSession(session))?;
+            let frontier = sess.frontier.as_ref().expect("checked above");
+            frontier.table().as_slice().to_vec()
+        };
+        let first_page = usize::try_from(synced_pos / PAGE_TOKENS).unwrap_or(0);
+        let last_page = usize::try_from((pos - 1) / PAGE_TOKENS).unwrap_or(0);
+        let layout = self.page_layout;
+        let sess = self
+            .sessions
+            .get(&session)
+            .ok_or(CoreError::UnknownSession(session))?;
+        for (p, &page_id) in page_ids
+            .iter()
+            .enumerate()
+            .take(last_page + 1)
+            .skip(first_page)
+        {
+            let p_u32 = u32::try_from(p).unwrap_or(u32::MAX);
+            let p_start = p_u32 * PAGE_TOKENS;
+            let from_pos = synced_pos.max(p_start);
+            let to_pos = pos.min(p_start + PAGE_TOKENS);
+            let row_start = from_pos - p_start;
+            let count = to_pos - from_pos;
+            self.page_arena.with_page(page_id, true, |page_view| {
+                for (m, mqa_state) in sess.mqa.iter().enumerate().take(layout.num_mqa) {
+                    let (kv_off, kv_len) = layout.mqa_kv_slice(m, row_start, count);
+                    let (idx_off, idx_len) = layout.mqa_idx_slice(m, row_start, count);
+                    let src_kv_off = u64::from(from_pos) * layout.mqa_kv_row;
+                    let src_idx_off = u64::from(from_pos) * layout.mqa_idx_row;
+                    self.backend.copy_d2d(
+                        page_view.slice(kv_off, kv_len)?,
+                        mqa_state.kv_cache.view().slice(src_kv_off, kv_len)?,
+                    )?;
+                    self.backend.copy_d2d(
+                        page_view.slice(idx_off, idx_len)?,
+                        mqa_state.idx_k_cache.view().slice(src_idx_off, idx_len)?,
+                    )?;
+                }
+                if let Some(mtp) = &self.mtp {
+                    // Shifted-by-1 alignment: token `k >= 1` stores MTP slot `k - 1`
+                    // in page row `k % PAGE_TOKENS` so earlier pages remain immutable.
+                    let mtp_from = from_pos.max(1);
+                    if mtp_from < to_pos {
+                        let mtp_row_start = mtp_from - p_start;
+                        let mtp_count = to_pos - mtp_from;
+                        let mtp_slot_start = mtp_from - 1;
+                        for l in 0..layout.num_mtp {
+                            let (kv_off, kv_len) = layout.mtp_kv_slice(l, mtp_row_start, mtp_count);
+                            let (idx_off, idx_len) =
+                                layout.mtp_idx_slice(l, mtp_row_start, mtp_count);
+                            mtp.copy_kv_range_to(
+                                session,
+                                l,
+                                mtp_slot_start,
+                                mtp_count,
+                                page_view.slice(kv_off, kv_len)?,
+                                page_view.slice(idx_off, idx_len)?,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        if let Some(sess_mut) = self.sessions.get_mut(&session) {
+            sess_mut.synced_pos = pos;
+        }
+        Ok(())
+    }
+
+    /// Restores MQA + MTP KV/indexer rows `[0 .. pos)` from `table` pages into
+    /// `session`'s contiguous device buffers.
+    fn restore_session_pages(
+        &mut self,
+        session: SessionId,
+        table: &[PageId],
+        pos: u32,
+    ) -> CoreResult<()> {
+        if pos == 0 {
+            return Ok(());
+        }
+        let _ = self.ensure_session_kv(session, pos)?;
+        let layout = self.page_layout;
+        let n_pages = usize::try_from(pos.div_ceil(PAGE_TOKENS)).unwrap_or(0);
+        if table.len() < n_pages {
+            return Err(CoreError::ShapeMismatch {
+                field: "restored page table",
+                expected: n_pages as u64,
+                got: table.len() as u64,
+            });
+        }
+        for (p, &page_id) in table.iter().enumerate().take(n_pages) {
+            let p_u32 = u32::try_from(p).unwrap_or(u32::MAX);
+            let p_start = p_u32 * PAGE_TOKENS;
+            let to_pos = pos.min(p_start + PAGE_TOKENS);
+            let count = to_pos - p_start;
+            self.page_arena.with_page(page_id, false, |page_view| {
+                let sess = self
+                    .sessions
+                    .get(&session)
+                    .ok_or(CoreError::UnknownSession(session))?;
+                for (m, mqa_state) in sess.mqa.iter().enumerate().take(layout.num_mqa) {
+                    let (kv_off, kv_len) = layout.mqa_kv_slice(m, 0, count);
+                    let (idx_off, idx_len) = layout.mqa_idx_slice(m, 0, count);
+                    let dst_kv_off = u64::from(p_start) * layout.mqa_kv_row;
+                    let dst_idx_off = u64::from(p_start) * layout.mqa_idx_row;
+                    self.backend.copy_d2d(
+                        mqa_state.kv_cache.view().slice(dst_kv_off, kv_len)?,
+                        page_view.slice(kv_off, kv_len)?,
+                    )?;
+                    self.backend.copy_d2d(
+                        mqa_state.idx_k_cache.view().slice(dst_idx_off, idx_len)?,
+                        page_view.slice(idx_off, idx_len)?,
+                    )?;
+                }
+                if let Some(mtp) = &mut self.mtp {
+                    let mtp_from = p_start.max(1);
+                    if mtp_from < to_pos {
+                        let mtp_row_start = mtp_from - p_start;
+                        let mtp_count = to_pos - mtp_from;
+                        let mtp_slot_start = mtp_from - 1;
+                        for l in 0..layout.num_mtp {
+                            let (kv_off, kv_len) = layout.mtp_kv_slice(l, mtp_row_start, mtp_count);
+                            let (idx_off, idx_len) =
+                                layout.mtp_idx_slice(l, mtp_row_start, mtp_count);
+                            mtp.copy_kv_range_from(
+                                session,
+                                l,
+                                mtp_slot_start,
+                                mtp_count,
+                                page_view.slice(kv_off, kv_len)?,
+                                page_view.slice(idx_off, idx_len)?,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Snapshots `session`'s 32 GDP recurrent blocks (+ MTP `pending_h` when
+    /// active) into `self.staging_ckpt`.
+    fn snapshot_session_blob(&mut self, session: SessionId) -> CoreResult<()> {
+        let blob = self.blob_layout;
+        let total = usize::try_from(blob.ckpt_bytes).unwrap_or(usize::MAX);
+        self.staging_ckpt.resize(total, 0);
+        self.backend.sync()?;
+        let sess = self
+            .sessions
+            .get(&session)
+            .ok_or(CoreError::UnknownSession(session))?;
+        let mut off = 0usize;
+        let q_len = usize::try_from(blob.q_bytes).unwrap_or(0);
+        let k_len = usize::try_from(blob.k_bytes).unwrap_or(0);
+        let v_len = usize::try_from(blob.v_bytes).unwrap_or(0);
+        let s_len = usize::try_from(blob.state_bytes).unwrap_or(0);
+        for g in &sess.gdp {
+            self.backend
+                .copy_d2h(g.q_conv.view(), &mut self.staging_ckpt[off..off + q_len])?;
+            off += q_len;
+            self.backend
+                .copy_d2h(g.k_conv.view(), &mut self.staging_ckpt[off..off + k_len])?;
+            off += k_len;
+            self.backend
+                .copy_d2h(g.v_conv.view(), &mut self.staging_ckpt[off..off + v_len])?;
+            off += v_len;
+            self.backend
+                .copy_d2h(g.state.view(), &mut self.staging_ckpt[off..off + s_len])?;
+            off += s_len;
+        }
+        if let Some(mtp) = &self.mtp {
+            let p_len = usize::try_from(blob.mtp_pending_h_bytes).unwrap_or(0);
+            mtp.snapshot_pending_h(session, &mut self.staging_ckpt[off..off + p_len])?;
+        }
+        Ok(())
+    }
+
+    /// Restores `session`'s 32 GDP recurrent blocks (+ MTP `pending_h` when
+    /// active) from `blob_bytes`.
+    fn restore_session_blob(
+        &mut self,
+        session: SessionId,
+        pos: u32,
+        blob_bytes: &[u8],
+    ) -> CoreResult<()> {
+        let blob = self.blob_layout;
+        let total = usize::try_from(blob.ckpt_bytes).unwrap_or(usize::MAX);
+        if blob_bytes.len() != total {
+            return Err(CoreError::ShapeMismatch {
+                field: "nemochonk checkpoint blob",
+                expected: blob.ckpt_bytes,
+                got: blob_bytes.len() as u64,
+            });
+        }
+        let sess = self
+            .sessions
+            .get(&session)
+            .ok_or(CoreError::UnknownSession(session))?;
+        let mut off = 0usize;
+        let q_len = usize::try_from(blob.q_bytes).unwrap_or(0);
+        let k_len = usize::try_from(blob.k_bytes).unwrap_or(0);
+        let v_len = usize::try_from(blob.v_bytes).unwrap_or(0);
+        let s_len = usize::try_from(blob.state_bytes).unwrap_or(0);
+        for g in &sess.gdp {
+            self.backend
+                .copy_h2d(g.q_conv.view(), &blob_bytes[off..off + q_len])?;
+            off += q_len;
+            self.backend
+                .copy_h2d(g.k_conv.view(), &blob_bytes[off..off + k_len])?;
+            off += k_len;
+            self.backend
+                .copy_h2d(g.v_conv.view(), &blob_bytes[off..off + v_len])?;
+            off += v_len;
+            self.backend
+                .copy_h2d(g.state.view(), &blob_bytes[off..off + s_len])?;
+            off += s_len;
+        }
+        if let Some(mtp) = &mut self.mtp {
+            let p_len = usize::try_from(blob.mtp_pending_h_bytes).unwrap_or(0);
+            mtp.restore_pending_h(session, pos, &blob_bytes[off..off + p_len])?;
+        }
+        Ok(())
+    }
+
+    /// Commits `session`'s newly written span to `KvCache`, snapshotting GDP +
+    /// MTP state (and optional frontier logits) at earned/periodic boundaries.
+    fn commit_session_span(
+        &mut self,
+        session: SessionId,
+        boundary: CommitBoundary,
+        logits_src: LogitsSource,
+    ) -> CoreResult<()> {
+        self.sync_session_pages(session)?;
+        let now = self.now_secs();
+        let (q, synced, scoring, keyed_at, resumed_at, can_admit_periodic) = {
+            let sess = self
+                .sessions
+                .get(&session)
+                .ok_or(CoreError::UnknownSession(session))?;
+            let q = sess.pos;
+            let periodic =
+                boundary == CommitBoundary::Step && q > 0 && q.is_multiple_of(MAX_PASS_ROWS);
+            let periodic_ok = periodic
+                && sess.frontier.as_ref().is_some_and(|fr| {
+                    self.cache
+                        .next_admission(fr, &sess.cache_path, &[], MAX_PASS_ROWS)
+                        == Some(q)
+                });
+            (
+                q,
+                sess.synced_pos,
+                sess.scoring,
+                sess.keyed_at(q),
+                sess.resumed_at,
+                periodic_ok,
+            )
+        };
+        // If the page pool could not grow to cover `q`, skip committing this span.
+        if q == 0 || synced < q {
+            return Ok(());
+        }
+        let earned = boundary.earned();
+        let wanted = !scoring || boundary == CommitBoundary::Shared;
+        let mtp_ready = self
+            .mtp
+            .as_ref()
+            .is_none_or(|m| m.session_has_pending_h(session));
+        let admit = (earned || can_admit_periodic)
+            && wanted
+            && mtp_ready
+            && keyed_at
+            && self.cache_opts.ckpt_slots > 0;
+
+        let mut has_logits = false;
+        if admit {
+            self.snapshot_session_blob(session)?;
+            let row_u64 = self.info.logits_row_bytes();
+            let row_bytes = usize::try_from(row_u64).unwrap_or(0);
+            match logits_src {
+                LogitsSource::None => {}
+                LogitsSource::SingleScratch => {
+                    let lv = self.scratch.logits.slice(0, row_u64)?;
+                    self.staging_logits.resize(row_bytes, 0);
+                    self.backend.copy_d2h(lv, &mut self.staging_logits)?;
+                    has_logits = true;
+                }
+                LogitsSource::BatchScratch(idx) => {
+                    let lv = self
+                        .scratch
+                        .batch_logits
+                        .slice((idx as u64) * row_u64, row_u64)?;
+                    self.staging_logits.resize(row_bytes, 0);
+                    self.backend.copy_d2h(lv, &mut self.staging_logits)?;
+                    has_logits = true;
+                }
+            }
+        }
+        let reason = match boundary {
+            CommitBoundary::Shared => Reason::AgentSystem,
+            _ if resumed_at == 0 => Reason::Cold,
+            _ => Reason::Continued,
+        };
+        let mut opts = CommitOpts::span(&[]);
+        if admit {
+            opts = opts.checkpoint(self.staging_ckpt.as_slice(), earned);
+            if scoring {
+                opts = opts.scoring();
+            }
+            if has_logits {
+                opts = opts.logits_row(self.staging_logits.as_slice());
+            }
+            if earned && !scoring {
+                opts = opts.persist(reason);
+            }
+        }
+        let sess = self
+            .sessions
+            .get_mut(&session)
+            .ok_or(CoreError::UnknownSession(session))?;
+        let Some(frontier) = sess.frontier.as_mut() else {
+            return Ok(());
+        };
+        self.cache
+            .commit(frontier, &sess.cache_path, q, opts, now)
+            .map_err(cache_err)
+    }
+
+    fn has_pending_verify(&self, session: SessionId) -> bool {
+        self.pending_verify
+            .as_ref()
+            .is_some_and(|p| p.session == session)
+            || self
+                .pending_verify_batch
+                .as_ref()
+                .is_some_and(|b| b.entries.iter().any(|e| e.session == session))
     }
 }
 
@@ -6503,6 +7234,7 @@ impl Model for NemoChonkModel {
             .runtime_abliteration
             .as_ref()
             .is_some_and(|rt| rt.always);
+        let frontier = self.cache.cold_frontier();
         self.sessions.insert(
             id,
             SessionState {
@@ -6512,6 +7244,15 @@ impl Model for NemoChonkModel {
                 abliteration: default_ablat,
                 gdp,
                 mqa,
+                history: Vec::new(),
+                cache_path: Vec::new(),
+                frontier: Some(frontier),
+                synced_pos: 0,
+                resumed_at: 0,
+                hints: Vec::new(),
+                scoring: false,
+                media: false,
+                media_key: None,
             },
         );
         Ok(id)
@@ -6527,6 +7268,12 @@ impl Model for NemoChonkModel {
             .get_mut(&session)
             .ok_or(CoreError::UnknownSession(session))?;
         if sess.abliteration != effective {
+            if sess.pos > 0 {
+                return Err(CoreError::Unsupported {
+                    what: "changing session abliteration after tokens have been written",
+                    backend: "nemochonk",
+                });
+            }
             sess.abliteration = effective;
             self.invalidate_graphs();
         }
@@ -6610,10 +7357,7 @@ impl Model for NemoChonkModel {
             value: "prompt exceeds u32".to_owned(),
         })?;
         self.check_context_fit(session, rows)?;
-        for chunk in tokens.chunks(MAX_PASS_ROWS as usize) {
-            self.forward_tokens(session, chunk, ForwardMode::PrefillNoLogits)?;
-        }
-        Ok(())
+        self.prefill_with_boundaries(session, tokens, false)
     }
 
     fn prefill_last(&mut self, session: SessionId, tokens: &[TokenId]) -> CoreResult<Logits<'_>> {
@@ -6622,16 +7366,7 @@ impl Model for NemoChonkModel {
             value: "prompt exceeds u32".to_owned(),
         })?;
         self.check_context_fit(session, rows)?;
-        let max_chunk = MAX_PASS_ROWS as usize;
-        if tokens.len() > max_chunk {
-            let split = tokens.len() - max_chunk;
-            for chunk in tokens[..split].chunks(max_chunk) {
-                self.forward_tokens(session, chunk, ForwardMode::PrefillNoLogits)?;
-            }
-            self.forward_tokens(session, &tokens[split..], ForwardMode::PrefillLastLogits)?;
-        } else {
-            self.forward_tokens(session, tokens, ForwardMode::PrefillLastLogits)?;
-        }
+        self.prefill_with_boundaries(session, tokens, true)?;
         let row_bytes = self.info.logits_row_bytes();
         Logits::new(self.scratch.logits.slice(0, row_bytes)?, 1, self.info.vocab)?
             .with_picks(self.scratch.picks.slice(0, 4)?)
@@ -6648,6 +7383,8 @@ impl Model for NemoChonkModel {
                 &[steps[0].token],
                 ForwardMode::PrefillLastLogits,
             )?;
+            self.append_session_tokens(steps[0].session, &[steps[0].token])?;
+            self.commit_session_span(steps[0].session, CommitBoundary::Step, LogitsSource::None)?;
             return Logits::new(self.scratch.logits.slice(0, row_bytes)?, 1, self.info.vocab)?
                 .with_picks(self.scratch.picks.slice(0, 4)?);
         }
@@ -6664,6 +7401,10 @@ impl Model for NemoChonkModel {
                 .map(|(s, tok)| (s.session, tok.as_slice()))
                 .collect();
             self.forward_blocks_batched(&spans, BatchedForwardMode::DecodeLogits)?;
+            for step in steps {
+                self.append_session_tokens(step.session, &[step.token])?;
+                self.commit_session_span(step.session, CommitBoundary::Step, LogitsSource::None)?;
+            }
             return Logits::new(
                 self.scratch
                     .batch_logits
@@ -6679,6 +7420,8 @@ impl Model for NemoChonkModel {
             .ensure_batch_cap(&self.backend, self.config.dim, self.info.vocab, n)?;
         for (i, step) in steps.iter().enumerate() {
             self.forward_tokens(step.session, &[step.token], ForwardMode::PrefillLastLogits)?;
+            self.append_session_tokens(step.session, &[step.token])?;
+            self.commit_session_span(step.session, CommitBoundary::Step, LogitsSource::None)?;
             self.backend.copy_d2d(
                 self.scratch
                     .batch_logits
@@ -6738,6 +7481,7 @@ impl Model for NemoChonkModel {
             mtp.clear_sessions();
         }
         self.sessions.clear();
+        self.page_arena.clear();
         self.backend.sync()
     }
 }
@@ -6774,6 +7518,9 @@ impl MediaModel for NemoChonkModel {
                 expected: u64::from(media.row_count()),
                 got: pad_positions.len() as u64,
             });
+        }
+        if let Some(sess) = self.sessions.get_mut(&session) {
+            sess.media = true;
         }
 
         let d = self.config.dim;
@@ -6829,7 +7576,13 @@ impl MediaModel for NemoChonkModel {
         }
         // Sync before dropping staging buffers read by queued launches.
         self.backend.sync()?;
+        self.append_session_tokens(session, tokens)?;
         let logits_bytes = self.info.logits_row_bytes();
+        self.commit_session_span(
+            session,
+            CommitBoundary::PromptEnd,
+            LogitsSource::SingleScratch,
+        )?;
         Logits::new(
             self.scratch.logits.slice(0, logits_bytes)?,
             1,
@@ -6972,7 +7725,7 @@ impl Speculating for NemoChonkModel {
             }
         }
 
-        self.commit_verified_prefix(session, pos0, &drafts, accepted)?;
+        self.commit_verified_prefix(session, pos0, first, &drafts, accepted)?;
         Ok(Speculated {
             produced,
             drafted: drafts.len() as u32,
@@ -7120,6 +7873,7 @@ impl Speculating for NemoChonkModel {
             self.pending_verify = Some(PendingVerify {
                 session,
                 pos0,
+                first,
                 drafts: drafts.clone(),
             });
             return Ok(Some(VerifiedBlock {
@@ -7156,6 +7910,7 @@ impl Speculating for NemoChonkModel {
         self.pending_verify = Some(PendingVerify {
             session,
             pos0,
+            first,
             drafts: drafts.clone(),
         });
         Ok(Some(VerifiedBlock {
@@ -7179,7 +7934,13 @@ impl Speculating for NemoChonkModel {
         if pending.session != session {
             return Err(CoreError::UnknownSession(session));
         }
-        self.commit_verified_prefix(session, pending.pos0, &pending.drafts, accepted)
+        self.commit_verified_prefix(
+            session,
+            pending.pos0,
+            pending.first,
+            &pending.drafts,
+            accepted,
+        )
     }
 
     fn speculate_batch(&mut self, steps: &[(SessionId, TokenId)]) -> CoreResult<Vec<Speculated>> {
@@ -7304,6 +8065,7 @@ impl Speculating for NemoChonkModel {
                 session,
                 pos0: pos0s[s_idx],
                 row_start: row_starts[s_idx],
+                first: steps[s_idx].1,
                 drafts,
             });
             accepted_counts.push(accepted);
@@ -7337,6 +8099,7 @@ impl Speculating for NemoChonkModel {
                         session: single.session,
                         pos0: single.pos0,
                         row_start: 0,
+                        first: single.first,
                         drafts: single.drafts,
                     }],
                 });
@@ -7478,6 +8241,7 @@ impl Speculating for NemoChonkModel {
                 session: st.session,
                 pos0: pos0s[s_idx],
                 row_start: row_starts[s_idx],
+                first: st.first,
                 drafts,
             })
             .collect();
@@ -7510,41 +8274,345 @@ impl Speculating for NemoChonkModel {
 }
 
 impl shiso_engine::Checkpointed for NemoChonkModel {
-    fn kv_enable(&mut self, _config: &shiso_engine::CkptConfig) -> CoreResult<()> {
-        Err(CoreError::Unsupported {
-            what: "disk KV checkpointing",
-            backend: "nemochonk",
-        })
+    fn kv_enable(&mut self, config: &CkptConfig) -> CoreResult<()> {
+        if !self.sessions.is_empty() {
+            return Err(CoreError::Unsupported {
+                what: "opening a checkpoint directory while sessions are already running",
+                backend: "nemochonk",
+            });
+        }
+        let (cache, arena, opts) = open_kv_cache(
+            &self.backend,
+            &self.config,
+            self.page_layout,
+            self.blob_layout,
+            &self.cache_identity,
+            self.cache_opts,
+            Some(config),
+        )?;
+        self.page_arena.clear();
+        self.cache = cache;
+        self.page_arena = arena;
+        self.ckpt_options = opts;
+        tracing::info!(
+            dir = %config.dir.display(),
+            model_id = ckpt::NEMOCHONK_MODEL_ID,
+            ctx = self.cache_identity.ctx,
+            spec_k = self.cache_identity.spec_k,
+            pool_pages = self.cache_opts.pool_pages,
+            ckpt_slots = self.cache_opts.ckpt_slots,
+            "nemochonk checkpoint tier enabled"
+        );
+        Ok(())
     }
 
     fn kv_checkpoint_enabled(&self) -> bool {
-        false
+        self.ckpt_options.is_some()
+    }
+
+    fn kv_cache(&self) -> Option<Arc<KvCache>> {
+        Some(Arc::clone(&self.cache))
+    }
+
+    fn kv_cache_stats(&self) -> Option<CacheStats> {
+        Some(self.cache.stats())
+    }
+
+    fn kv_set_hints(&mut self, session: SessionId, hints: &[u32]) -> CoreResult<()> {
+        let sess = self
+            .sessions
+            .get_mut(&session)
+            .ok_or(CoreError::UnknownSession(session))?;
+        sess.hints.clear();
+        sess.hints.extend_from_slice(hints);
+        sess.hints.sort_unstable();
+        sess.hints.dedup();
+        Ok(())
+    }
+
+    fn kv_set_scoring(&mut self, session: SessionId) -> CoreResult<()> {
+        let sess = self
+            .sessions
+            .get_mut(&session)
+            .ok_or(CoreError::UnknownSession(session))?;
+        sess.scoring = true;
+        Ok(())
+    }
+
+    fn kv_set_media_key(
+        &mut self,
+        session: SessionId,
+        prompt: &[TokenId],
+        key: MediaKey<'_>,
+    ) -> CoreResult<()> {
+        let sess = self
+            .sessions
+            .get_mut(&session)
+            .ok_or(CoreError::UnknownSession(session))?;
+        if sess.pos != 0 {
+            return Err(CoreError::Unsupported {
+                what: "a media key on a session that has already written",
+                backend: "nemochonk",
+            });
+        }
+        let checked = SessionMediaKey::for_prompt(prompt, &key)?;
+        sess.media = true;
+        sess.media_key = Some(checked);
+        Ok(())
     }
 
     /// `None` means cold start (no stored prefix matched; not a refusal).
     fn kv_resume(
         &mut self,
         session: SessionId,
-        _prompt: &[TokenId],
-    ) -> CoreResult<Option<shiso_engine::ResumeInfo<'_>>> {
-        if !self.sessions.contains_key(&session) {
-            return Err(CoreError::UnknownSession(session));
+        prompt: &[TokenId],
+    ) -> CoreResult<Option<ResumeInfo<'_>>> {
+        if prompt.is_empty() || self.cache_opts.ckpt_slots == 0 {
+            if !self.sessions.contains_key(&session) {
+                return Err(CoreError::UnknownSession(session));
+            }
+            return Ok(None);
         }
-        Ok(None)
+        let (max_kv_cap, ablat, media_key) = {
+            let sess = self
+                .sessions
+                .get(&session)
+                .ok_or(CoreError::UnknownSession(session))?;
+            if sess.pos != 0 {
+                return Err(CoreError::Unsupported {
+                    what: "resuming a session that has already written tokens",
+                    backend: "nemochonk",
+                });
+            }
+            (sess.max_kv_cap, sess.abliteration, sess.media_key.clone())
+        };
+        if let Some(mk) = media_key.as_ref()
+            && mk.prompt.len() != prompt.len()
+        {
+            return Err(CoreError::InvalidValue {
+                key: "media cache key",
+                value: "a resume of a prompt other than the one the key was set for".to_owned(),
+            });
+        }
+        let digest = self.session_ablat_digest(ablat).copied();
+        let mut lookup_path = Vec::with_capacity(prompt.len());
+        build_cache_tokens(
+            0,
+            prompt,
+            media_key.as_ref(),
+            digest.as_ref(),
+            &mut lookup_path,
+        );
+
+        let now = self.now_secs();
+        let cache = Arc::clone(&self.cache);
+        let Some(resume) = cache.resume(&lookup_path, now).map_err(cache_err)? else {
+            return Ok(None);
+        };
+        let Some(ckpt_ref) = resume.ckpt else {
+            return Ok(None);
+        };
+        let reused = resume.ckpt_pos.min(max_kv_cap);
+        if reused == 0 {
+            return Ok(None);
+        }
+        if let Some(mk) = media_key.as_ref()
+            && mk.splits(reused)
+        {
+            tracing::warn!(
+                reused,
+                "a stored media prefix ends inside a picture; prefilling instead"
+            );
+            return Ok(None);
+        }
+
+        let whole = u32::try_from(prompt.len()).unwrap_or(u32::MAX);
+        let want_blob = usize::try_from(self.blob_layout.ckpt_bytes).unwrap_or(usize::MAX);
+        let want_logits = usize::try_from(self.info.logits_row_bytes()).unwrap_or(usize::MAX);
+        let mut blob = std::mem::take(&mut self.staging_ckpt);
+        blob.resize(want_blob, 0);
+        if let Err(err) = cache.ckpt_state_into(ckpt_ref, &mut blob) {
+            self.staging_ckpt = blob;
+            return Err(cache_err(err));
+        }
+
+        let need_logits = reused == whole;
+        let mut logits_host = if need_logits {
+            let mut row = std::mem::take(&mut self.staging_logits);
+            row.resize(want_logits, 0);
+            if let Err(err) = cache.ckpt_logits_into(ckpt_ref, &mut row) {
+                self.staging_ckpt = blob;
+                self.staging_logits = row;
+                return Err(cache_err(err));
+            }
+            Some(row)
+        } else {
+            None
+        };
+
+        let table_pages: Vec<PageId> = resume.frontier.table().as_slice().to_vec();
+        let page_res = self.restore_session_pages(session, &table_pages, reused);
+        let blob_res = page_res.and_then(|()| self.restore_session_blob(session, reused, &blob));
+        self.staging_ckpt = blob;
+        if let Err(err) = blob_res {
+            if let Some(row) = logits_host {
+                self.staging_logits = row;
+            }
+            return Err(err);
+        }
+
+        let reused_usize = usize::try_from(reused).unwrap_or(prompt.len());
+        let tokens = prompt[..reused_usize].to_vec();
+        {
+            let sess = self
+                .sessions
+                .get_mut(&session)
+                .ok_or(CoreError::UnknownSession(session))?;
+            sess.pos = reused;
+            sess.synced_pos = reused;
+            sess.resumed_at = reused;
+            sess.frontier = Some(resume.frontier);
+            sess.history.clear();
+            sess.history.extend_from_slice(&tokens);
+            sess.cache_path.clear();
+            sess.cache_path
+                .extend_from_slice(&lookup_path[..reused_usize]);
+        }
+        self.invalidate_graphs();
+
+        let frontier_logits = if let Some(row) = logits_host.take() {
+            let row_u64 = self.info.logits_row_bytes();
+            let copied = self
+                .scratch
+                .logits
+                .slice(0, row_u64)
+                .and_then(|v| self.backend.copy_h2d(v, &row));
+            self.staging_logits = row;
+            copied?;
+            Some(Logits::new(
+                self.scratch.logits.slice(0, row_u64)?,
+                1,
+                self.info.vocab,
+            )?)
+        } else {
+            None
+        };
+
+        Ok(Some(ResumeInfo::new(
+            reused,
+            tokens,
+            frontier_logits,
+            source_of(resume.source),
+        )))
     }
 
-    fn kv_save(
-        &mut self,
-        session: SessionId,
-        _reason: shiso_engine::Reason,
-    ) -> CoreResult<shiso_engine::SaveOutcome> {
+    fn kv_save(&mut self, session: SessionId, reason: Reason) -> CoreResult<SaveOutcome> {
+        let Some(options) = self.ckpt_options else {
+            if !self.sessions.contains_key(&session) {
+                return Err(CoreError::UnknownSession(session));
+            }
+            return Ok(SaveOutcome::Disabled);
+        };
         if !self.sessions.contains_key(&session) {
             return Err(CoreError::UnknownSession(session));
         }
-        Ok(shiso_engine::SaveOutcome::Disabled)
+        if self.has_pending_verify(session) {
+            return Ok(SaveOutcome::NoDraftRow);
+        }
+        let (q, keyed_at) = {
+            let sess = self
+                .sessions
+                .get(&session)
+                .ok_or(CoreError::UnknownSession(session))?;
+            (sess.pos, sess.keyed_at(sess.pos))
+        };
+        if !keyed_at {
+            return Ok(SaveOutcome::CarriesMedia);
+        }
+        let min = options.min_tokens;
+        if q < min {
+            return Ok(SaveOutcome::Refused(PersistRefusal::BelowMinTokens {
+                tokens: q,
+                min,
+            }));
+        }
+        self.sync_session_pages(session)?;
+        let synced = self.sessions.get(&session).map_or(0, |s| s.synced_pos);
+        if synced < q {
+            return Ok(SaveOutcome::Refused(PersistRefusal::NoCheckpoint));
+        }
+        let standing = self
+            .sessions
+            .get(&session)
+            .and_then(|s| s.frontier.as_ref())
+            .and_then(|fr| self.cache.frontier_ckpt(fr))
+            .is_some_and(|c| c.pos == q);
+        if !standing {
+            if let Some(mtp) = &self.mtp
+                && !mtp.session_has_pending_h(session)
+            {
+                return Ok(SaveOutcome::NoDraftRow);
+            }
+            self.snapshot_session_blob(session)?;
+            let now = self.now_secs();
+            let sess = self
+                .sessions
+                .get_mut(&session)
+                .ok_or(CoreError::UnknownSession(session))?;
+            let Some(frontier) = sess.frontier.as_mut() else {
+                return Ok(SaveOutcome::Refused(PersistRefusal::NoCheckpoint));
+            };
+            self.cache
+                .commit(
+                    frontier,
+                    &sess.cache_path,
+                    q,
+                    CommitOpts::span(&[]).checkpoint(self.staging_ckpt.as_slice(), true),
+                    now,
+                )
+                .map_err(cache_err)?;
+        }
+        let sess = self
+            .sessions
+            .get(&session)
+            .ok_or(CoreError::UnknownSession(session))?;
+        let Some(frontier) = sess.frontier.as_ref() else {
+            return Ok(SaveOutcome::Refused(PersistRefusal::NoCheckpoint));
+        };
+        let outcome = self.cache.persist(frontier, reason).map_err(cache_err)?;
+        Ok(SaveOutcome::from_persist(outcome))
+    }
+
+    fn kv_pump(&mut self, max_bytes: u64) -> CoreResult<PumpReport> {
+        self.cache.pump(max_bytes).map_err(cache_err)
+    }
+
+    fn kv_drain(&mut self, timeout: std::time::Duration) -> bool {
+        self.cache.drain(timeout)
+    }
+
+    fn kv_observe_prefill(&mut self, tokens: u32, seconds: f64) {
+        self.cache.observe_prefill(tokens, seconds);
     }
 
     fn kv_shutdown_sweep(&mut self) -> usize {
-        0
+        if self.ckpt_options.is_none() {
+            return 0;
+        }
+        let ids: Vec<SessionId> = self.sessions.keys().copied().collect();
+        let mut stored = 0usize;
+        for sid in ids {
+            match self.kv_save(sid, Reason::Shutdown) {
+                Ok(outcome) if outcome.stored().is_some() => stored += 1,
+                Ok(outcome) => {
+                    tracing::debug!(%sid, ?outcome, "nemochonk session not stored on shutdown");
+                }
+                Err(error) => {
+                    tracing::warn!(%sid, %error, "could not store nemochonk session on shutdown");
+                }
+            }
+        }
+        tracing::info!(stored, "nemochonk shutdown sweep complete");
+        stored
     }
 }

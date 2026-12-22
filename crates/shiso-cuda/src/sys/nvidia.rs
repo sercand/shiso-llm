@@ -633,20 +633,40 @@ pub(crate) fn module_load(image: &[u8]) -> SysResult<CuModule> {
             what: "the kernel image is empty",
         });
     }
-    let mut module: cu::CUmodule = std::ptr::null_mut();
-    let status = if image.starts_with(b"\x7fELF") {
-        // SAFETY: `image` is a live borrow for the whole call and the driver
-        // copies whatever it needs out of it before returning.
-        unsafe { cu::cuModuleLoadData(&raw mut module, image.as_ptr().cast::<c_void>()) }
+    let text_buf = if image.starts_with(b"\x7fELF") {
+        None
     } else {
         let text = image.strip_suffix(b"\0").unwrap_or(image);
-        let text = CString::new(text).map_err(|_| SysError::Host {
+        Some(CString::new(text).map_err(|_| SysError::Host {
             op: "cuModuleLoadData",
             what: "the kernel image is text with an interior NUL byte",
-        })?;
-        // SAFETY: `text` is a live NUL-terminated buffer for the whole call.
-        unsafe { cu::cuModuleLoadData(&raw mut module, text.as_ptr().cast::<c_void>()) }
+        })?)
     };
+    // Lazy module loading can occur on a thread whose stream is currently in
+    // `THREAD_LOCAL` capture mode (for example when a resumed checkpoint goes
+    // straight into graph-captured decode before any eager prefill kernel has
+    // loaded the module). Temporarily relax this thread's capture mode for the
+    // driver load call and unconditionally restore the previous mode after.
+    let mut prev_mode = cu::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED;
+    // SAFETY: `prev_mode` is a valid local `CUstreamCaptureMode` pointer.
+    let exchanged = unsafe { cu::cuThreadExchangeStreamCaptureMode(&raw mut prev_mode) }
+        == cu::CUresult::CUDA_SUCCESS;
+    let mut module: cu::CUmodule = std::ptr::null_mut();
+    let status = match text_buf {
+        None => {
+            // SAFETY: `image` is a live borrow for the whole call and the driver
+            // copies whatever it needs out of it before returning.
+            unsafe { cu::cuModuleLoadData(&raw mut module, image.as_ptr().cast::<c_void>()) }
+        }
+        Some(ref text) => {
+            // SAFETY: `text` is a live NUL-terminated buffer for the whole call.
+            unsafe { cu::cuModuleLoadData(&raw mut module, text.as_ptr().cast::<c_void>()) }
+        }
+    };
+    if exchanged {
+        // SAFETY: restores the exact thread capture mode saved above.
+        let _ = unsafe { cu::cuThreadExchangeStreamCaptureMode(&raw mut prev_mode) };
+    }
     check(OP, status)?;
     Ok(CuModule::from_raw(module as usize))
 }

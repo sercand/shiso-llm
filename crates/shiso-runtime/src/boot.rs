@@ -559,7 +559,13 @@ pub fn boot_language_model(
     args: &ServeOptions,
     model_path: &std::path::Path,
 ) -> Result<(AppState, EngineThread), BootError> {
+    let dev_started = std::time::Instant::now();
     let OpenedDevice { backend, kind } = open_device(args, Purpose::Language)?;
+    tracing::info!(
+        device = ?kind,
+        seconds = dev_started.elapsed().as_secs_f64(),
+        "device opened"
+    );
     // The first mark: whatever is in use now belongs to the driver and the
     // rest of the machine, and the ledger's unaccounted figure is measured
     // from here.
@@ -601,7 +607,14 @@ pub fn boot_language_model(
     // rather than a failure: the ids still reach the caller, and a checkpoint
     // whose vocabulary lives somewhere this flag was not pointed at is an
     // operator mistake that should be reported, not a reason to refuse to run.
+    let vocab_started = std::time::Instant::now();
     let vocabulary = load_vocabulary(args, speech.is_none());
+    if vocabulary.is_some() {
+        tracing::info!(
+            seconds = vocab_started.elapsed().as_secs_f64(),
+            "vocabulary loaded"
+        );
+    }
 
     // Before the listener binds, and only when the operator named one. A tower
     // that will not load, or that does not pair with this checkpoint, ends the

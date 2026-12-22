@@ -8,6 +8,7 @@
 //! dense clamped-ReLU² FFN blocks, 8 no-FFN blocks, and 3-stream wide residual
 //! connections).
 
+pub mod ckpt;
 pub mod config;
 pub mod model;
 pub mod mtp;
@@ -15,6 +16,7 @@ pub mod ops;
 pub mod vision;
 pub mod weights;
 
+pub use ckpt::{NEMOCHONK_MODEL_ID, NemoChonkCacheOpts};
 pub use config::{
     BlockSpec, DsaConfig, FfnKind, GdpConfig, MixerKind, MoeConfig, MtpConfig, NemoChonkConfig,
     VisionConfig, WideResidualConfig,

@@ -103,10 +103,17 @@ pub struct CudaOptions {
     /// rather than an environment variable: whoever chose the quality mode is
     /// the one who should be setting it.
     pub tf32: bool,
+    /// Whether every embedded kernel module is loaded into the driver during
+    /// [`CudaBackend::new`] rather than lazily on first use.
+    ///
+    /// Off by default so serving one model family does not JIT-compile dozens
+    /// of unrelated families' PTX modules at startup; image validation still
+    /// runs eagerly at open time.
+    pub eager_modules: bool,
 }
 
 impl Default for CudaOptions {
-    /// Graphs on, reduced-precision accumulation on.
+    /// Graphs on, reduced-precision accumulation on, lazy per-module loading.
     ///
     /// Both match what the reference implementation this port follows does by
     /// default, which is what the reference outputs were captured with.
@@ -114,6 +121,7 @@ impl Default for CudaOptions {
         Self {
             decode_graphs: true,
             tf32: true,
+            eager_modules: false,
         }
     }
 }
@@ -130,6 +138,14 @@ impl CudaOptions {
     #[must_use]
     pub const fn with_tf32(mut self, on: bool) -> Self {
         self.tf32 = on;
+        self
+    }
+
+    /// Chooses whether every embedded kernel module is loaded eagerly at open
+    /// time rather than on first use.
+    #[must_use]
+    pub const fn with_eager_modules(mut self, on: bool) -> Self {
+        self.eager_modules = on;
         self
     }
 }
@@ -222,15 +238,22 @@ impl CudaBackend {
     /// driver library the first of those is what every call gets; it is an
     /// `Err`, never a panic.
     pub fn new(ordinal: u32, options: CudaOptions) -> CoreResult<Arc<Self>> {
+        let started = std::time::Instant::now();
         let device = DeviceCtx::open(ordinal)?;
         let blas = Blas::open(options.tf32)?;
         blas.bind_stream(device.work_stream())?;
-        let modules = ModuleRegistry::load_all()?;
+        let modules = if options.eager_modules {
+            ModuleRegistry::load_all()?
+        } else {
+            ModuleRegistry::new_lazy()?
+        };
         tracing::debug!(
             ordinal,
             decode_graphs = options.decode_graphs,
             tf32 = options.tf32,
+            eager_modules = options.eager_modules,
             modules = modules.len(),
+            seconds = started.elapsed().as_secs_f64(),
             "opened CUDA backend",
         );
         Ok(Arc::new(Self {
@@ -243,6 +266,18 @@ impl CudaBackend {
             ledger: Arc::new(shiso_core::MemLedger::new(device.integrated)),
             device,
         }))
+    }
+
+    /// Loads every embedded kernel module into the driver immediately and
+    /// returns the number of loaded modules.
+    ///
+    /// # Errors
+    ///
+    /// [`shiso_core::CoreError::Backend`] when binding the context fails or the
+    /// driver refuses a non-family-specific module image.
+    pub fn load_all_modules(&self) -> CoreResult<usize> {
+        self.device.bind()?;
+        self.modules.load_all_embedded()
     }
 
     /// The options this backend was opened with.

@@ -114,11 +114,14 @@ fn synthetic_model_matches_reference_logits() {
     let backend = Arc::clone(gpu.device());
     let mut model = NemoChonkModel::load(Arc::clone(&backend), &dir, 64).expect("load model");
 
-    // Verify unsupported disk checkpointing refuses loudly.
-    assert!(matches!(
-        model.kv_enable(&shiso_engine::CkptConfig::new(dir.clone())),
-        Err(CoreError::Unsupported { .. })
-    ));
+    // Disk checkpointing is supported and opens cleanly when no sessions are active.
+    let ckpt_tmp = tempfile::tempdir().expect("tempdir for kv_enable");
+    model
+        .kv_enable(&shiso_engine::CkptConfig::new(
+            ckpt_tmp.path().to_path_buf(),
+        ))
+        .expect("kv_enable should succeed on nemochonk");
+    assert!(model.kv_checkpoint_enabled());
 
     let read_logits_and_pick = |backend: &Arc<dyn Backend>, logits: shiso_core::Logits<'_>| {
         let vocab = logits.vocab() as usize;
@@ -6612,5 +6615,951 @@ fn runtime_abliteration_matches_baked_weights_and_mixed_batch_synthetic() {
     );
 
     plain_model.teardown().expect("td plain");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Comprehensive end-to-end CUDA test of NemoChonk prefix & disk checkpoint reuse:
+/// covers exact hits, shared prefixes + divergent suffixes, `C=1/C=2/C=4` batched
+/// prefill/decode/verify_blocks, `spec_k=0` and `spec_k=3` (MTP + rollback state),
+/// per-session abliteration off/on + two distinct edits, disk persistence across
+/// reload, eviction, corrupt entry fallback, and configuration isolation.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn nemochonk_checkpoint_reuse_full_matrix() {
+    use shiso_core::model::{BlockStep, KeptDrafts, PromptRun};
+    use shiso_core::{DecodeStep, DraftHint, Model, Speculating, TokenId};
+    use shiso_engine::Reason;
+    use shiso_engine::ckpt::{Checkpointed, CkptConfig, CkptOptions, ResumeSource};
+    use shiso_models::nemochonk::{NemoChonkCacheOpts, NemoChonkConfig, NemoChonkModel, Residency};
+    use std::time::Duration;
+
+    let Some(gpu) = open_gpu() else { return };
+    let backend = Arc::clone(gpu.device());
+
+    let root = std::env::temp_dir().join(format!("shiso_nc_ckpt_matrix_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let ckpt_dir = root.join("model");
+    let kv_dir = root.join("kv");
+    std::fs::create_dir_all(&ckpt_dir).expect("mkdir model");
+    std::fs::create_dir_all(&kv_dir).expect("mkdir kv");
+
+    let dim = 128usize;
+    let hidden_dim = 256usize;
+    let head_dim = 256usize;
+    let n_heads = 4usize;
+    let n_kv_heads = 1usize;
+    let vocab = 256usize;
+    let n_streams = 3usize;
+    let gdp_heads = 2usize;
+    let gdp_qk = 32usize;
+    let gdp_v = 16usize;
+    let gdp_hh = 3usize;
+    let conv_k = 4usize;
+    let idx_h = 4usize;
+    let idx_d = 128usize;
+    let ne = 8usize;
+    let top_k = 2usize;
+    let ld = 64usize;
+    let eh = 64usize;
+
+    let params_json = format!(
+        r#"{{
+            "dim": {dim}, "n_layers": 5, "head_dim": {head_dim}, "hidden_dim": {hidden_dim},
+            "n_heads": {n_heads}, "n_kv_heads": {n_kv_heads}, "norm_eps": 1e-5,
+            "vocab_size": {vocab}, "tied_embeddings": false, "max_position_embeddings": 1024,
+            "nope": "nope", "ffn_type": "squared_relu",
+            "squared_relu_tanh_clamp_scale": 16.0, "unemb_logits_in_fp32": true,
+            "hybrid_layer_pattern": "M-M*E",
+            "gdp": {{
+                "n_qk_heads": {gdp_heads}, "n_v_heads": {gdp_heads},
+                "qk_head_dim": {gdp_qk}, "v_head_dim": {gdp_v},
+                "conv_kernel_size": {conv_k}, "output_gate": "mamba2",
+                "decay": {{ "activation": "softplus", "lower_bound": null }},
+                "num_householder": {gdp_hh}
+            }},
+            "dsa": {{
+                "topk": 8, "n_heads": {idx_h}, "head_dim": {idx_d},
+                "rope_head_dim": 0, "ssmax_scaling": false, "norm_eps": 1e-6,
+                "sharing": "off,off,off,full,off",
+                "fp8_indexer": true, "fp8_kv_cache": true
+            }},
+            "moe": {{
+                "num_experts": {ne}, "num_experts_per_tok": {top_k}, "routed_scale": 3.16,
+                "expert_hidden_dim": {eh}, "num_shared_experts": 1, "expert_latent_dim": {ld},
+                "expert_latent_rms_norm": true, "shortcut_moe_pos1": true,
+                "experts_fake_quant": "mxfp4", "renorm_strategy": "NORMALIZED_SIGMOID",
+                "use_load_balancing_bias": true, "router_bias_space": "score"
+            }},
+            "residual": {{
+                "residual_discount": null,
+                "wide_residual": {{ "num_residuals": {n_streams}, "wide_embedding": false, "retention": {{ "max_forget": 0.1 }} }}
+            }},
+            "mtp": {{
+                "n_layers": 1, "depth": 3, "is_moe": true, "shortcut_moe": true,
+                "norm_strategy": "megatron", "target_activation_layers": "-1", "nope": "nope",
+                "dsa": {{
+                    "topk": 8, "n_heads": {idx_h}, "head_dim": {idx_d},
+                    "rope_head_dim": 0, "ssmax_scaling": false, "norm_eps": 1e-6,
+                    "sharing": "full", "fp8_indexer": true, "fp8_kv_cache": false
+                }}
+            }}
+        }}"#
+    );
+    std::fs::write(ckpt_dir.join("params.json"), &params_json).expect("write params.json");
+
+    struct Tb {
+        entries: Vec<(String, &'static str, Vec<usize>, Vec<u8>)>,
+        seed: u64,
+    }
+    impl Tb {
+        fn new() -> Self {
+            Self {
+                entries: Vec::new(),
+                seed: 0x0A1B_2C3D_4E5F_6071,
+            }
+        }
+        fn bf16(&mut self, name: impl Into<String>, shape: Vec<usize>, scale: f32) {
+            let n: usize = shape.iter().product();
+            self.seed = self.seed.wrapping_add(1);
+            let vals = deterministic_vec(n, self.seed, scale);
+            let mut b = Vec::with_capacity(n * 2);
+            for v in vals {
+                b.extend_from_slice(&bf16_from_f32(v).to_le_bytes());
+            }
+            self.entries.push((name.into(), "BF16", shape, b));
+        }
+        fn ones(&mut self, name: impl Into<String>, shape: Vec<usize>) {
+            let n: usize = shape.iter().product();
+            let one = bf16_from_f32(1.0).to_le_bytes();
+            let mut b = Vec::with_capacity(n * 2);
+            for _ in 0..n {
+                b.extend_from_slice(&one);
+            }
+            self.entries.push((name.into(), "BF16", shape, b));
+        }
+        fn f32(&mut self, name: impl Into<String>, shape: Vec<usize>, scale: f32) {
+            let n: usize = shape.iter().product();
+            self.seed = self.seed.wrapping_add(1);
+            let vals = deterministic_vec(n, self.seed, scale);
+            let mut b = Vec::with_capacity(n * 4);
+            for v in vals {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            self.entries.push((name.into(), "F32", shape, b));
+        }
+        fn u8(&mut self, name: impl Into<String>, shape: Vec<usize>, base: u8, span: u8) {
+            let n: usize = shape.iter().product();
+            self.seed = self.seed.wrapping_add(1);
+            let mut s = self.seed;
+            let mut b = Vec::with_capacity(n);
+            for _ in 0..n {
+                s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                b.push(base.wrapping_add(((s >> 56) as u8) % span));
+            }
+            self.entries.push((name.into(), "U8", shape, b));
+        }
+        fn conn(&mut self, p: &str, s: usize) {
+            self.bf16(format!("{p}.reader.read_logit"), vec![s], 0.2);
+            self.bf16(format!("{p}.writer.write_logit"), vec![s], 0.2);
+            self.bf16(format!("{p}.writer.discount.retention_logit"), vec![s], 0.2);
+        }
+        fn gdp(&mut self, p: &str, c: &(usize, usize, usize, usize, usize, usize)) {
+            let &(d, nh, qk, vd, hh, ck) = c;
+            let (qd, kd, vo, vdim, nb) = (nh * qk, nh * qk * hh, nh * vd, nh * vd * hh, nh * hh);
+            self.ones(format!("{p}.attention_norm.weight"), vec![d]);
+            self.bf16(format!("{p}.attention.wq.weight"), vec![qd, d], 0.08);
+            self.bf16(format!("{p}.attention.wk.weight"), vec![kd, d], 0.08);
+            self.bf16(format!("{p}.attention.wv.weight"), vec![vdim, d], 0.08);
+            self.bf16(format!("{p}.attention.wo_gate.weight"), vec![vo, d], 0.08);
+            self.bf16(format!("{p}.attention.w_decay.weight"), vec![nh, d], 0.08);
+            self.bf16(format!("{p}.attention.w_beta.weight"), vec![nb, d], 0.08);
+            self.bf16(format!("{p}.attention.q_conv1d.weight"), vec![qd, ck], 0.2);
+            self.bf16(format!("{p}.attention.k_conv1d.weight"), vec![kd, ck], 0.2);
+            self.bf16(
+                format!("{p}.attention.v_conv1d.weight"),
+                vec![vdim, ck],
+                0.2,
+            );
+            self.bf16(format!("{p}.attention.decay.A_log"), vec![nh], 0.3);
+            self.bf16(format!("{p}.attention.decay.dt_bias"), vec![nh], 0.3);
+            self.ones(format!("{p}.attention.o_norm.weight"), vec![vo]);
+            self.bf16(format!("{p}.attention.wo.weight"), vec![d, vo], 0.08);
+        }
+        fn mqa(&mut self, p: &str, c: &(usize, usize, usize, usize, usize, usize)) {
+            let &(d, nh, nkv, hd, ih, id) = c;
+            let (qd, kvd) = (nh * hd, nkv * hd);
+            self.ones(format!("{p}.attention_norm.weight"), vec![d]);
+            self.bf16(format!("{p}.attention.wq.weight"), vec![qd, d], 0.08);
+            self.bf16(format!("{p}.attention.wk.weight"), vec![kvd, d], 0.08);
+            self.bf16(format!("{p}.attention.wv.weight"), vec![kvd, d], 0.08);
+            self.bf16(format!("{p}.attention.wo.weight"), vec![d, qd], 0.08);
+            self.ones(
+                format!("{p}.attention.indexer.q_input_norm.weight"),
+                vec![d],
+            );
+            self.bf16(
+                format!("{p}.attention.indexer.q_input_norm.bias"),
+                vec![d],
+                0.05,
+            );
+            self.bf16(
+                format!("{p}.attention.indexer.wq_b.weight"),
+                vec![ih * id, d],
+                0.08,
+            );
+            self.bf16(
+                format!("{p}.attention.indexer.wk.weight"),
+                vec![id, d],
+                0.08,
+            );
+            self.ones(format!("{p}.attention.indexer.k_norm.weight"), vec![id]);
+            self.bf16(format!("{p}.attention.indexer.k_norm.bias"), vec![id], 0.05);
+            self.bf16(
+                format!("{p}.attention.indexer.weights_proj.weight"),
+                vec![ih, d],
+                0.08,
+            );
+        }
+        fn moe(&mut self, p: &str, c: &(usize, usize, usize, usize, usize), has_conn: bool) {
+            let &(d, ne, ld, eh, s) = c;
+            if has_conn {
+                self.conn(&format!("{p}.ffn_connection"), s);
+                self.bf16(format!("{p}.shortcut_moe_reader.read_logit"), vec![s], 0.2);
+            }
+            self.ones(format!("{p}.ffn_norm.weight"), vec![d]);
+            self.ones(format!("{p}.shortcut_moe_pre_norm.weight"), vec![d]);
+            self.bf16(format!("{p}.gate.weight"), vec![ne, d], 0.08);
+            self.bf16(
+                format!("{p}.routed_expert_down_proj.weight"),
+                vec![ld, d],
+                0.08,
+            );
+            self.f32(format!("{p}.router_biases"), vec![ne], 0.1);
+            self.ones(format!("{p}.routed_expert_norm.weight"), vec![ld]);
+            self.bf16(
+                format!("{p}.routed_expert_up_proj.weight"),
+                vec![d, ld],
+                0.08,
+            );
+            self.bf16(format!("{p}.shared_experts.w1.weight"), vec![eh, d], 0.08);
+            self.bf16(format!("{p}.shared_experts.w2.weight"), vec![d, eh], 0.08);
+            for e in 0..ne {
+                self.u8(
+                    format!("{p}.experts.{e}.w1.weight"),
+                    vec![eh, ld / 2],
+                    0,
+                    255,
+                );
+                self.u8(
+                    format!("{p}.experts.{e}.w1.weight_scale"),
+                    vec![eh, ld / 32],
+                    122,
+                    5,
+                );
+                self.u8(
+                    format!("{p}.experts.{e}.w2.weight"),
+                    vec![ld, eh / 2],
+                    0,
+                    255,
+                );
+                self.u8(
+                    format!("{p}.experts.{e}.w2.weight_scale"),
+                    vec![ld, eh / 32],
+                    122,
+                    5,
+                );
+            }
+        }
+        fn write(self, path: &std::path::Path) {
+            let mut header = serde_json::Map::new();
+            let mut payload = Vec::new();
+            for (name, dtype, shape, bytes) in self.entries {
+                let start = payload.len();
+                payload.extend_from_slice(&bytes);
+                let end = payload.len();
+                header.insert(
+                    name,
+                    serde_json::json!({ "dtype": dtype, "shape": shape, "data_offsets": [start, end] }),
+                );
+            }
+            let hb = serde_json::to_vec(&header).expect("hdr");
+            let mut out = Vec::with_capacity(8 + hb.len() + payload.len());
+            out.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+            out.extend_from_slice(&hb);
+            out.extend_from_slice(&payload);
+            std::fs::write(path, out).expect("write st");
+        }
+    }
+
+    let mut tb = Tb::new();
+    tb.bf16("tok_embeddings.weight", vec![vocab, dim], 0.3);
+    tb.bf16("wide_residual_readout.read_logit", vec![n_streams], 0.2);
+    tb.ones("norm.weight", vec![dim]);
+    tb.bf16("output.weight", vec![vocab, dim], 0.25);
+    let gdp_cfg = (dim, gdp_heads, gdp_qk, gdp_v, gdp_hh, conv_k);
+    let mqa_cfg = (dim, n_heads, n_kv_heads, head_dim, idx_h, idx_d);
+    let moe_cfg = (dim, ne, ld, eh, n_streams);
+    tb.conn("layers.0.attention_connection", n_streams);
+    tb.gdp("layers.0", &gdp_cfg);
+    tb.conn("layers.1.ffn_connection", n_streams);
+    tb.ones("layers.1.ffn_norm.weight", vec![dim]);
+    tb.bf16("layers.1.ffn.ffn.w1.weight", vec![hidden_dim, dim], 0.08);
+    tb.bf16("layers.1.ffn.ffn.w2.weight", vec![dim, hidden_dim], 0.08);
+    tb.conn("layers.2.attention_connection", n_streams);
+    tb.gdp("layers.2", &gdp_cfg);
+    tb.conn("layers.3.attention_connection", n_streams);
+    tb.mqa("layers.3", &mqa_cfg);
+    tb.moe("layers.4", &moe_cfg, true);
+    tb.ones("mtp_norm_e.weight", vec![dim]);
+    tb.ones("mtp_norm_h.weight", vec![dim]);
+    tb.bf16("mtp_linear.weight", vec![dim, 2 * dim], 0.08);
+    tb.ones("mtp_norm.weight", vec![dim]);
+    tb.mqa("mtp_layers.0", &mqa_cfg);
+    tb.moe("mtp_layers.0", &moe_cfg, false);
+    tb.write(&ckpt_dir.join("consolidated.safetensors"));
+
+    // Write two distinct runtime abliteration edits (`edit_a` and `edit_b`).
+    let write_edit = |path: &std::path::Path, strength_val: f32| {
+        let mut b = Tb::new();
+        let rank = 3usize;
+        let mut basis = vec![0.0_f32; dim * rank];
+        for k in 0..rank {
+            basis[k * rank + k] = 1.0;
+        }
+        let b_bytes: Vec<u8> = basis.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let s_bytes: Vec<u8> = [strength_val; 3]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        b.entries
+            .push(("B.2".into(), "F32", vec![dim, rank], b_bytes));
+        b.entries.push(("s.2".into(), "F32", vec![rank], s_bytes));
+        b.write(path);
+    };
+    let edit_a = root.join("edit_a.safetensors");
+    let edit_b = root.join("edit_b.safetensors");
+    write_edit(&edit_a, 1.15);
+    write_edit(&edit_b, 0.45);
+
+    let read_row = |logits: &shiso_core::Logits<'_>, row: u32| -> Vec<f32> {
+        let v = logits.vocab() as usize;
+        let mut bytes = vec![0u8; v * 4];
+        backend
+            .copy_d2h(logits.row(row).expect("row"), &mut bytes)
+            .expect("d2h");
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().expect("4b")))
+            .collect()
+    };
+    let argmax_of = |row: &[f32]| -> u32 {
+        row.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1).then_with(|| b.0.cmp(&a.0)))
+            .map(|(i, _)| i as u32)
+            .expect("non-empty")
+    };
+
+    let make_disk_cfg = |dir: &std::path::Path, min_tokens: u32, budget_mb: u64| {
+        let mut opts = CkptOptions::new();
+        opts.min_tokens = min_tokens;
+        opts.budget_mb = Some(budget_mb);
+        CkptConfig::new(dir.to_path_buf()).with_options(opts)
+    };
+
+    let prefix: Vec<TokenId> = (10u32..34).map(TokenId::new).collect(); // 24 tokens
+    let mut prompt_a = prefix.clone();
+    prompt_a.extend((40u32..50).map(TokenId::new)); // 34 tokens
+    let mut prompt_b = prefix.clone();
+    prompt_b.extend((80u32..92).map(TokenId::new)); // 36 tokens
+    let mut prompt_c = prefix.clone();
+    prompt_c.extend((120u32..130).map(TokenId::new)); // 34 tokens
+    let dec_toks: [TokenId; 3] = [TokenId::new(17), TokenId::new(53), TokenId::new(91)];
+
+    // ── A. spec_k = 0: cold vs exact hit, shared-prefix continuation, C=2/C=4, abliteration off/on ──
+    {
+        let cfg = NemoChonkConfig::from_dir(&ckpt_dir).expect("cfg");
+        let mut cold_ref = NemoChonkModel::load_with_cache_opts(
+            Arc::clone(&backend),
+            &ckpt_dir,
+            cfg.clone(),
+            512,
+            0,
+            Residency::Resident,
+            NemoChonkCacheOpts {
+                pool_pages: 16,
+                ckpt_slots: 0, // disabled cache = pure cold reference
+            },
+        )
+        .expect("load cold ref");
+        cold_ref
+            .load_runtime_abliteration(&edit_a, false)
+            .expect("load edit_a ref");
+
+        let run_cold =
+            |m: &mut NemoChonkModel, p: &[TokenId], ablat: bool| -> (Vec<f32>, Vec<Vec<f32>>) {
+                let s = m.open_session().expect("open");
+                if ablat {
+                    m.set_session_abliteration(s, true).expect("ablat");
+                }
+                let pre = {
+                    let l = m.prefill_last(s, p).expect("prefill");
+                    read_row(&l, 0)
+                };
+                let mut dec = Vec::new();
+                for &t in &dec_toks {
+                    let l = m
+                        .decode_batch(&[DecodeStep {
+                            session: s,
+                            token: t,
+                        }])
+                        .expect("decode");
+                    dec.push(read_row(&l, 0));
+                }
+                m.close_session(s).expect("close");
+                (pre, dec)
+            };
+        let run_chunked =
+            |m: &mut NemoChonkModel, p: &[TokenId], split: usize| -> (Vec<f32>, Vec<Vec<f32>>) {
+                let s = m.open_session().expect("open chunked");
+                m.prefill_chunk(s, &p[..split]).expect("prefill chunk");
+                let pre = {
+                    let l = m.prefill_last(s, &p[split..]).expect("prefill tail");
+                    read_row(&l, 0)
+                };
+                let mut dec = Vec::new();
+                for &t in &dec_toks {
+                    let l = m
+                        .decode_batch(&[DecodeStep {
+                            session: s,
+                            token: t,
+                        }])
+                        .expect("decode chunked");
+                    dec.push(read_row(&l, 0));
+                }
+                m.close_session(s).expect("close chunked");
+                (pre, dec)
+            };
+        let (ref_a_pre, ref_a_dec) = run_cold(&mut cold_ref, &prompt_a, false);
+        let (ref_b_pre, ref_b_dec) = run_cold(&mut cold_ref, &prompt_b, false);
+        let (ref_c_pre, ref_c_dec) = run_cold(&mut cold_ref, &prompt_c, false);
+        let (chunk_b_pre, chunk_b_dec) = run_chunked(&mut cold_ref, &prompt_b, 24);
+        let (chunk_c_pre, chunk_c_dec) = run_chunked(&mut cold_ref, &prompt_c, 24);
+        let (ref_a_ablat_pre, ref_a_ablat_dec) = run_cold(&mut cold_ref, &prompt_a, true);
+        assert!(
+            max_abs_diff(&ref_a_pre, &ref_a_ablat_pre) > 1e-3,
+            "abliteration edit must visibly change logits"
+        );
+        cold_ref.teardown().expect("td ref");
+
+        // Now run with caching + disk tier enabled (`min_tokens = 16`).
+        let mut model = NemoChonkModel::load_with_cache_opts(
+            Arc::clone(&backend),
+            &ckpt_dir,
+            cfg,
+            512,
+            0,
+            Residency::Resident,
+            NemoChonkCacheOpts {
+                pool_pages: 16,
+                ckpt_slots: 8,
+            },
+        )
+        .expect("load cached spec_k=0");
+        model
+            .load_runtime_abliteration(&edit_a, false)
+            .expect("load edit_a");
+        model
+            .kv_enable(&make_disk_cfg(&kv_dir, 16, 64))
+            .expect("kv_enable");
+        assert!(model.kv_checkpoint_enabled());
+
+        // 1. Cold prefill prompt_a with hint at prefix boundary (24) -> creates checkpoints at 24 and 34.
+        let s1 = model.open_session().expect("s1");
+        model.kv_set_hints(s1, &[24]).expect("hints");
+        assert!(
+            model
+                .kv_resume(s1, &prompt_a)
+                .expect("resume cold")
+                .is_none()
+        );
+        let p1 = {
+            let l = model.prefill_last(s1, &prompt_a).expect("prefill a");
+            read_row(&l, 0)
+        };
+        assert_eq!(argmax_of(&p1), argmax_of(&ref_a_pre));
+        assert!(max_abs_diff(&p1, &ref_a_pre) < 5e-2);
+        let mut s1_dec = Vec::new();
+        for &t in &dec_toks {
+            let l = model
+                .decode_batch(&[DecodeStep {
+                    session: s1,
+                    token: t,
+                }])
+                .expect("decode s1");
+            s1_dec.push(read_row(&l, 0));
+        }
+        model.close_session(s1).expect("close s1");
+
+        // 2. Exact repeat of prompt_a -> full hit from Memory, BIT-EXACT frontier logits & decode!
+        let s2 = model.open_session().expect("s2");
+        let hit_pre = {
+            let info = model
+                .kv_resume(s2, &prompt_a)
+                .expect("resume a")
+                .expect("must hit exact a");
+            assert_eq!(info.tokens_reused, prompt_a.len() as u32);
+            assert_eq!(info.source, ResumeSource::Memory);
+            read_row(info.frontier_logits.as_ref().expect("frontier logits"), 0)
+        };
+        assert_eq!(hit_pre, p1, "exact hit frontier logits must be bit-exact");
+        for (i, &t) in dec_toks.iter().enumerate() {
+            let l = model
+                .decode_batch(&[DecodeStep {
+                    session: s2,
+                    token: t,
+                }])
+                .expect("decode s2");
+            let r = read_row(&l, 0);
+            assert_eq!(
+                r, s1_dec[i],
+                "resumed decode step {i} must be bit-exact to s1"
+            );
+            assert_eq!(argmax_of(&r), argmax_of(&ref_a_dec[i]));
+            assert!(max_abs_diff(&r, &ref_a_dec[i]) < 5e-2);
+        }
+        model.close_session(s2).expect("close s2");
+
+        // 3. Shared prefix + divergent suffix (prompt_b & prompt_c) -> hit at 24, prefill suffix only!
+        for (prompt, chunk_pre, chunk_dec, ref_pre, ref_dec) in [
+            (
+                &prompt_b,
+                &chunk_b_pre,
+                &chunk_b_dec,
+                &ref_b_pre,
+                &ref_b_dec,
+            ),
+            (
+                &prompt_c,
+                &chunk_c_pre,
+                &chunk_c_dec,
+                &ref_c_pre,
+                &ref_c_dec,
+            ),
+        ] {
+            let s = model.open_session().expect("s suffix");
+            let info = model
+                .kv_resume(s, prompt)
+                .expect("resume suffix")
+                .expect("must hit shared prefix at 24");
+            assert_eq!(info.tokens_reused, 24);
+            assert!(info.frontier_logits.is_none());
+            let got_pre = {
+                let l = model
+                    .prefill_last(s, &prompt[24..])
+                    .expect("prefill suffix");
+                read_row(&l, 0)
+            };
+            assert_eq!(
+                &got_pre, chunk_pre,
+                "resumed suffix prefill must be bit-exact to cold chunked prefill"
+            );
+            assert_eq!(argmax_of(&got_pre), argmax_of(ref_pre));
+            assert!(max_abs_diff(&got_pre, ref_pre) < 5e-2);
+            for (i, &t) in dec_toks.iter().enumerate() {
+                let l = model
+                    .decode_batch(&[DecodeStep {
+                        session: s,
+                        token: t,
+                    }])
+                    .expect("decode suffix");
+                let r = read_row(&l, 0);
+                assert_eq!(
+                    r, chunk_dec[i],
+                    "resumed suffix decode must be bit-exact to cold chunked decode"
+                );
+                assert_eq!(argmax_of(&r), argmax_of(&ref_dec[i]));
+            }
+            model.close_session(s).expect("close suffix");
+        }
+
+        // 4. Abliteration isolation: ablat=on session MUST NOT hit ablat=off cache,
+        //    then repeating ablat=on MUST hit its OWN ablat=on cache bit-exact!
+        let sa1 = model.open_session().expect("sa1");
+        model.set_session_abliteration(sa1, true).expect("ablat on");
+        assert!(
+            model
+                .kv_resume(sa1, &prompt_a)
+                .expect("resume ablat cold")
+                .is_none(),
+            "ablat=on must never hit ablat=off entry"
+        );
+        let ablat_p1 = {
+            let l = model.prefill_last(sa1, &prompt_a).expect("prefill ablat");
+            read_row(&l, 0)
+        };
+        assert_eq!(argmax_of(&ablat_p1), argmax_of(&ref_a_ablat_pre));
+        assert!(max_abs_diff(&ablat_p1, &ref_a_ablat_pre) < 1e-4);
+        model.close_session(sa1).expect("close sa1");
+
+        let sa2 = model.open_session().expect("sa2");
+        model
+            .set_session_abliteration(sa2, true)
+            .expect("ablat on 2");
+        let ablat_hit = {
+            let info = model
+                .kv_resume(sa2, &prompt_a)
+                .expect("resume ablat hit")
+                .expect("ablat=on repeat must hit");
+            assert_eq!(info.tokens_reused, prompt_a.len() as u32);
+            read_row(info.frontier_logits.as_ref().expect("logits"), 0)
+        };
+        assert_eq!(ablat_hit, ablat_p1, "ablat=on exact hit must be bit-exact");
+        for (i, &t) in dec_toks.iter().enumerate() {
+            let l = model
+                .decode_batch(&[DecodeStep {
+                    session: sa2,
+                    token: t,
+                }])
+                .expect("decode sa2");
+            assert_eq!(argmax_of(&read_row(&l, 0)), argmax_of(&ref_a_ablat_dec[i]));
+        }
+        model.close_session(sa2).expect("close sa2");
+
+        // 5. Concurrent C=4 batched prefill + decode mixing resumed and cold sessions.
+        let mut sids = Vec::new();
+        for _ in 0..4 {
+            sids.push(model.open_session().expect("c4 open"));
+        }
+        let c4_prompts = [&prompt_b, &prompt_c, &prompt_b, &prompt_c];
+        let mut tails = Vec::new();
+        for (idx, &sid) in sids.iter().enumerate() {
+            let info = model
+                .kv_resume(sid, c4_prompts[idx])
+                .expect("c4 resume")
+                .expect("c4 must hit");
+            assert!(info.tokens_reused >= 24);
+            tails.push(if (info.tokens_reused as usize) < c4_prompts[idx].len() {
+                &c4_prompts[idx][info.tokens_reused as usize..]
+            } else {
+                &[][..]
+            });
+        }
+        // Create 4 fresh divergent prompts sharing `prefix` (24) so all 4 run `prefill_last_many`!
+        for &sid in &sids {
+            model.close_session(sid).expect("close");
+        }
+        sids.clear();
+        let c4_div: Vec<Vec<TokenId>> = (0u32..4)
+            .map(|k| {
+                let mut p = prefix.clone();
+                p.extend((150 + k * 10..156 + k * 10).map(TokenId::new));
+                p
+            })
+            .collect();
+        for p in &c4_div {
+            let s = model.open_session().expect("c4 div open");
+            let info = model
+                .kv_resume(s, p)
+                .expect("c4 div resume")
+                .expect("hit 24");
+            assert_eq!(info.tokens_reused, 24);
+            sids.push(s);
+        }
+        let runs: Vec<PromptRun<'_>> = sids
+            .iter()
+            .zip(&c4_div)
+            .map(|(&session, p)| PromptRun {
+                session,
+                tokens: &p[24..],
+            })
+            .collect();
+        let c4_logits = model
+            .prefill_last_many(&runs)
+            .expect("prefill_last_many C=4");
+        assert_eq!(c4_logits.rows(), 4);
+        let c4_steps: Vec<DecodeStep> = sids
+            .iter()
+            .map(|&session| DecodeStep {
+                session,
+                token: dec_toks[0],
+            })
+            .collect();
+        let _ = model.decode_batch(&c4_steps).expect("decode_batch C=4");
+        for &sid in &sids {
+            let _ = model.kv_save(sid, Reason::Continued).expect("kv_save");
+            model.close_session(sid).expect("close c4");
+        }
+
+        // Pump & drain to disk, then close model.
+        let _ = model.kv_pump(u64::MAX).expect("pump");
+        assert!(model.kv_drain(Duration::from_secs(5)), "drain must finish");
+        let stats = model.kv_cache_stats().expect("stats");
+        assert!(stats.resumes_tree >= 5);
+        assert!(stats.disk.as_ref().expect("disk").entries >= 2);
+        model.teardown().expect("td spec_k=0");
+
+        // 6. Process restart: reload model pointing at SAME `kv_dir` -> must hit DISK!
+        let cfg2 = NemoChonkConfig::from_dir(&ckpt_dir).expect("cfg2");
+        let mut reloaded = NemoChonkModel::load_with_cache_opts(
+            Arc::clone(&backend),
+            &ckpt_dir,
+            cfg2,
+            512,
+            0,
+            Residency::Resident,
+            NemoChonkCacheOpts {
+                pool_pages: 16,
+                ckpt_slots: 8,
+            },
+        )
+        .expect("reload");
+        reloaded
+            .load_runtime_abliteration(&edit_a, false)
+            .expect("load edit_a reload");
+        reloaded
+            .kv_enable(&make_disk_cfg(&kv_dir, 16, 64))
+            .expect("kv_enable reload");
+
+        let sr = reloaded.open_session().expect("sr");
+        let disk_pre = {
+            let info = reloaded
+                .kv_resume(sr, &prompt_a)
+                .expect("disk resume a")
+                .expect("must hit disk after reload");
+            assert_eq!(info.source, ResumeSource::Disk);
+            assert_eq!(info.tokens_reused, prompt_a.len() as u32);
+            read_row(info.frontier_logits.as_ref().expect("disk logits"), 0)
+        };
+        assert_eq!(
+            disk_pre, p1,
+            "disk resume logits must be bit-exact across restart"
+        );
+        reloaded.close_session(sr).expect("close sr");
+
+        // Verify edit_b does NOT hit edit_a's disk entry!
+        reloaded
+            .load_runtime_abliteration(&edit_b, false)
+            .expect("swap to edit_b");
+        let seb = reloaded.open_session().expect("seb");
+        reloaded
+            .set_session_abliteration(seb, true)
+            .expect("ablat edit_b");
+        assert!(
+            reloaded
+                .kv_resume(seb, &prompt_a)
+                .expect("resume edit_b")
+                .is_none(),
+            "distinct abliteration edit_b must never reuse edit_a's disk checkpoint"
+        );
+        reloaded.close_session(seb).expect("close seb");
+        reloaded.teardown().expect("td reload");
+    }
+
+    // ── B. spec_k = 3: MTP KV + indexer + pending_h + speculative verify/settle rollback across resume & disk restart ──
+    {
+        let kv_mtp_dir = root.join("kv_mtp");
+        std::fs::create_dir_all(&kv_mtp_dir).expect("mkdir kv_mtp");
+        let cfg = NemoChonkConfig::from_dir(&ckpt_dir).expect("cfg mtp");
+
+        // Pure cold spec_k=3 reference (prompt_a + verify_block + settle_block + second verify_block).
+        let mut ref_m = NemoChonkModel::load_with_cache_opts(
+            Arc::clone(&backend),
+            &ckpt_dir,
+            cfg.clone(),
+            512,
+            3,
+            Residency::Resident,
+            NemoChonkCacheOpts {
+                pool_pages: 16,
+                ckpt_slots: 0,
+            },
+        )
+        .expect("load ref spec_k=3");
+        let s_ref = ref_m.open_session().expect("s_ref");
+        let ref_pre = {
+            let l = ref_m.prefill_last(s_ref, &prompt_a).expect("ref prefill");
+            read_row(&l, 0)
+        };
+        let first_tok = TokenId::new(argmax_of(&ref_pre));
+        let hint = DraftHint::greedy();
+        let vb1_ref = ref_m
+            .verify_block(s_ref, first_tok, hint, &[])
+            .expect("ref vb1")
+            .expect("some vb1");
+        let drafts1_ref = vb1_ref.drafts.clone();
+        // Settle with partial acceptance (accepted = 1 out of 3 -> exercises GDP rollback!).
+        ref_m.settle_block(s_ref, vb1_ref, 1).expect("ref settle 1");
+        let next_first = drafts1_ref[1];
+        let vb2_ref = ref_m
+            .verify_block(s_ref, next_first, hint, &[])
+            .expect("ref vb2")
+            .expect("some vb2");
+        let drafts2_ref = vb2_ref.drafts.clone();
+        ref_m.settle_block(s_ref, vb2_ref, 0).expect("ref settle 2");
+        ref_m.close_session(s_ref).expect("close ref");
+        ref_m.teardown().expect("td ref");
+
+        // Now run with spec_k=3 + disk tier -> verify exact resume preserves MTP drafts & rollback bit-exact!
+        let mut m = NemoChonkModel::load_with_cache_opts(
+            Arc::clone(&backend),
+            &ckpt_dir,
+            cfg.clone(),
+            512,
+            3,
+            Residency::Resident,
+            NemoChonkCacheOpts {
+                pool_pages: 16,
+                ckpt_slots: 8,
+            },
+        )
+        .expect("load cached spec_k=3");
+        // Verify spec_k=3 does NOT reuse spec_k=0's directory (`kv_dir`)!
+        m.kv_enable(&make_disk_cfg(&kv_dir, 16, 64))
+            .expect("enable on spec_k=0 dir");
+        let s_cross = m.open_session().expect("s_cross");
+        assert!(
+            m.kv_resume(s_cross, &prompt_a)
+                .expect("cross spec_k")
+                .is_none(),
+            "spec_k=3 must never reuse a spec_k=0 checkpoint from the same directory"
+        );
+        m.close_session(s_cross).expect("close cross");
+        m.teardown().expect("td cross");
+
+        // Fresh spec_k=3 instance on `kv_mtp_dir`.
+        let mut m = NemoChonkModel::load_with_cache_opts(
+            Arc::clone(&backend),
+            &ckpt_dir,
+            cfg.clone(),
+            512,
+            3,
+            Residency::Resident,
+            NemoChonkCacheOpts {
+                pool_pages: 16,
+                ckpt_slots: 8,
+            },
+        )
+        .expect("load spec_k=3");
+        m.kv_enable(&make_disk_cfg(&kv_mtp_dir, 16, 64))
+            .expect("kv_enable mtp");
+        let s1 = m.open_session().expect("mtp s1");
+        let _ = m.prefill_last(s1, &prompt_a).expect("mtp prefill");
+        let vb1 = m
+            .verify_block(s1, first_tok, hint, &[])
+            .expect("vb1")
+            .expect("some");
+        assert_eq!(vb1.drafts, drafts1_ref);
+        m.settle_block(s1, vb1, 1).expect("settle 1");
+        // Save post-settle (after partial-acceptance GDP rollback!) to disk!
+        let saved = m
+            .kv_save(s1, Reason::Continued)
+            .expect("kv_save post-settle");
+        assert!(saved.stored().is_some());
+        m.close_session(s1).expect("close mtp s1");
+        let _ = m.kv_pump(u64::MAX).expect("pump mtp");
+        assert!(m.kv_drain(Duration::from_secs(5)), "drain mtp");
+        m.teardown().expect("td mtp 1");
+
+        // Reload spec_k=3 and resume BOTH `prompt_a` (exact prefill hit) AND
+        // `prompt_a + [first_tok, drafts1_ref[0]]` (post-rollback settled hit from disk)!
+        let mut m2 = NemoChonkModel::load_with_cache_opts(
+            Arc::clone(&backend),
+            &ckpt_dir,
+            cfg,
+            512,
+            3,
+            Residency::Resident,
+            NemoChonkCacheOpts {
+                pool_pages: 16,
+                ckpt_slots: 8,
+            },
+        )
+        .expect("reload spec_k=3");
+        m2.kv_enable(&make_disk_cfg(&kv_mtp_dir, 16, 64))
+            .expect("enable mtp 2");
+
+        // 1. Exact prompt_a disk hit -> MTP drafts must match cold ref BIT-EXACT!
+        let s_hit = m2.open_session().expect("s_hit");
+        let info = m2
+            .kv_resume(s_hit, &prompt_a)
+            .expect("resume mtp a")
+            .expect("hit mtp a");
+        assert_eq!(info.source, ResumeSource::Disk);
+        assert_eq!(info.tokens_reused, prompt_a.len() as u32);
+        let vb_hit = m2
+            .verify_block(s_hit, first_tok, hint, &[])
+            .expect("vb hit")
+            .expect("some");
+        assert_eq!(
+            vb_hit.drafts, drafts1_ref,
+            "resumed MTP drafts must match cold reference bit-exact"
+        );
+        m2.settle_block(s_hit, vb_hit, 1).expect("settle hit");
+        m2.close_session(s_hit).expect("close s_hit");
+
+        // 2. Post-rollback settled disk hit -> next speculative round drafts must match cold ref!
+        let mut post_settle_path = prompt_a.clone();
+        post_settle_path.push(first_tok);
+        post_settle_path.push(drafts1_ref[0]);
+        let mut extended = post_settle_path.clone();
+        extended.push(next_first);
+        let s_roll = m2.open_session().expect("s_roll");
+        let info_r = m2
+            .kv_resume(s_roll, &extended)
+            .expect("resume post-rollback")
+            .expect("hit post-rollback");
+        assert_eq!(info_r.tokens_reused, post_settle_path.len() as u32);
+        let vb2_hit = m2
+            .verify_block(s_roll, next_first, hint, &[])
+            .expect("vb2 hit")
+            .expect("some");
+        assert_eq!(
+            vb2_hit.drafts, drafts2_ref,
+            "post-rollback resumed MTP drafts must match cold reference bit-exact"
+        );
+        m2.settle_block(s_roll, vb2_hit, 0).expect("settle vb2");
+        m2.close_session(s_roll).expect("close s_roll");
+
+        // 3. C=2 batched `verify_blocks` / `settle_blocks` after resume!
+        let sb1 = m2.open_session().expect("sb1");
+        let sb2 = m2.open_session().expect("sb2");
+        assert!(m2.kv_resume(sb1, &prompt_a).expect("sb1").is_some());
+        assert!(m2.kv_resume(sb2, &prompt_a).expect("sb2").is_some());
+        let vbs = m2
+            .verify_blocks(&[
+                BlockStep {
+                    session: sb1,
+                    first: first_tok,
+                    hint,
+                    proposal: &[],
+                },
+                BlockStep {
+                    session: sb2,
+                    first: first_tok,
+                    hint,
+                    proposal: &[],
+                },
+            ])
+            .expect("verify_blocks C=2")
+            .expect("some");
+        assert_eq!(vbs[0].drafts, drafts1_ref);
+        assert_eq!(vbs[1].drafts, drafts1_ref);
+        m2.settle_blocks(&[
+            KeptDrafts {
+                session: sb1,
+                accepted: 1,
+            },
+            KeptDrafts {
+                session: sb2,
+                accepted: 2,
+            },
+        ])
+        .expect("settle_blocks C=2");
+        m2.close_session(sb1).expect("close sb1");
+        m2.close_session(sb2).expect("close sb2");
+        m2.teardown().expect("td mtp 2");
+    }
+
     let _ = std::fs::remove_dir_all(&root);
 }

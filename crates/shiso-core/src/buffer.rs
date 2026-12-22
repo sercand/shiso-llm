@@ -385,6 +385,87 @@ pub fn import_host_bytes(
     ))
 }
 
+/// Imports `host[range]` into a device buffer tagged under `tag` using the
+/// backend's [`Backend::import_raw`] path.
+///
+/// When `backend.imports_copy()` is `true` (a backend that copies into device
+/// memory through staging rather than aliasing the host slice), the returned
+/// [`DeviceBuffer`] does not retain `host` so file mappings or staging buffers
+/// can be released once the load completes. When `backend.imports_copy()` is
+/// `false`, `host` is kept alive for zero-copy borrowing.
+///
+/// # Errors
+///
+/// [`CoreError::OutOfBounds`] when `range` exceeds `host`, and whatever
+/// [`Backend::import_raw`] reports.
+pub fn import_tagged(
+    backend: &Arc<dyn Backend>,
+    tag: MemTag,
+    host: Arc<dyn HostBytes>,
+    range: Range<usize>,
+) -> CoreResult<DeviceBuffer> {
+    let all: &[u8] = AsRef::<[u8]>::as_ref(&*host);
+    let len = range.end.saturating_sub(range.start);
+    if range.end > all.len() {
+        return Err(CoreError::OutOfBounds {
+            offset: range.start as u64,
+            len: len as u64,
+            buffer_bytes: all.len() as u64,
+        });
+    }
+    let raw = backend.import_raw(host.as_ref(), range)?;
+    if backend.imports_copy() {
+        Ok(DeviceBuffer::new(raw, Arc::clone(backend), tag))
+    } else {
+        Ok(DeviceBuffer::wrapped_host(
+            raw,
+            Arc::clone(backend),
+            host,
+            tag,
+        ))
+    }
+}
+
+/// Uploads `host[range]` into a newly allocated device buffer tagged under
+/// `tag`, routing through [`Backend::import_raw`] when `backend.imports_copy()`
+/// is `true` and falling back to [`alloc_tagged`] + [`Backend::copy_h2d`]
+/// otherwise.
+///
+/// Never retains `host`, so callers can reuse one host staging buffer across
+/// many tensors or layers while still benefiting from multi-threaded pinned
+/// import staging on copy-based backends.
+///
+/// # Errors
+///
+/// [`CoreError::OutOfBounds`] when `range` exceeds `host`, and whatever the
+/// backend reports for allocation or copy.
+pub fn upload_staged_tagged(
+    backend: &Arc<dyn Backend>,
+    tag: MemTag,
+    host: &dyn HostBytes,
+    range: Range<usize>,
+) -> CoreResult<DeviceBuffer> {
+    let all = host.as_ref();
+    let len = range.end.saturating_sub(range.start);
+    if range.end > all.len() {
+        return Err(CoreError::OutOfBounds {
+            offset: range.start as u64,
+            len: len as u64,
+            buffer_bytes: all.len() as u64,
+        });
+    }
+    if len == 0 {
+        return alloc_tagged(backend, tag, 4);
+    }
+    if backend.imports_copy() {
+        let raw = backend.import_raw(host, range)?;
+        return Ok(DeviceBuffer::new(raw, Arc::clone(backend), tag));
+    }
+    let buf = alloc_tagged(backend, tag, (len as u64).max(4))?;
+    backend.copy_h2d(buf.view().slice(0, len as u64)?, &all[range])?;
+    Ok(buf)
+}
+
 /// A backend that granted less memory than it claimed.
 #[derive(Debug)]
 struct ShortAllocation {
