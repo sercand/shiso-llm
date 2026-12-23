@@ -745,6 +745,26 @@ pub(crate) unsafe fn module_get_function(module: CuModule, entry: &CStr) -> SysR
             entry.as_ptr().cast(),
         )
     })?;
+    // For static-SMEM-heavy kernels (>= 32 KiB, e.g. QMMA MoE, WY GDP, TC MQA), request 100%
+    // SMEM carveout so 2 CTAs/SM remain resident concurrently on 99-100 KiB SMs (e.g. sm_121a).
+    let mut static_smem: c_int = 0;
+    if unsafe {
+        cu::cuFuncGetAttribute(
+            &raw mut static_smem,
+            cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
+            func,
+        )
+    } == cu::CUresult::CUDA_SUCCESS
+        && static_smem >= 32 * 1024
+    {
+        let _ = unsafe {
+            cu::cuFuncSetAttribute(
+                func,
+                cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                100,
+            )
+        };
+    }
     Ok(CuFunction::from_raw(func as usize))
 }
 

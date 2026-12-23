@@ -42,6 +42,12 @@ fn step_prof_level() -> u8 {
     })
 }
 
+/// Optional prefill profiler enabled via `SHISO_NC_PREFILL_PROF=1`.
+fn prefill_prof_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SHISO_NC_PREFILL_PROF").as_deref() == Ok("1"))
+}
+
 #[derive(Debug, Default)]
 struct StepProf {
     key: (&'static str, usize, bool),
@@ -251,19 +257,21 @@ use super::ops::{
     GdpConvQkvSnapViews, GdpPrefillPrepArgs, GdpPrefillPrepViews, GdpPrefillScanArgs,
     GdpPrefillScanBatchArgs, GdpPrefillScanBatchViews, GdpPrefillScanViews, GdpRecB1Args,
     GdpRecB1BatchViews, GdpRecB1Views, GdpRecBatchArgs, GdpRecBatchViews, GdpRecSnapArgs,
-    GdpRecurrenceArgs, GdpRecurrenceViews, IDX_TOPK_MULTIBLOCK_MIN_SEQ, IdxDposArgs,
-    IdxKCacheArgs, IdxQQuantArgs, IdxScoresArgs, IdxScoresBatchArgs, IdxTopkArgs,
+    GdpRecurrenceArgs, GdpRecurrenceViews, GdpWyArgs, GdpWyFusedConvViews, GdpWyViews,
+    GDP_WY_MAX_MACRO_CHUNKS, IDX_TOPK_MULTIBLOCK_MIN_SEQ,
+    IdxDposArgs, IdxKCacheArgs, IdxQQuantArgs, IdxScoresArgs, IdxScoresBatchArgs, IdxTopkArgs,
     IdxTopkBatchArgs, IdxTopkMbViews, KvWriteBatchArgs, KvWriteDposArgs,
     LM_XPACK_STRIDE_U32, LinearArgs, LinearRelu2Args, LinearSplit2Args, LinearSplit4Args,
     LinearSplit6Args, LinearWideWriteArgs, LinearWideWriteViews, LmHeadQ4GreedyViews, LmScreenArgs,
     MOE_PREFILL_GROUP_ROWS, MOE_W1W2_K_SPLITS_MAX, MQA_SPLITK_SPLITS, MoeGroupedViews, MoePlanArgs,
     MoePlanPrefillArgs, MoeReduceSplitArgs, MoeRouteArgs, MoeW1Args, MoeW1CompactArgs,
-    MoeW1CompactViews, MoeW1TcArgs, MoeW1TcViews, MoeW1W2FusedArgs, MoeW1W2FusedViews, MoeW2Args,
-    MoeW2SparseArgs, MoeW2SparseViews, MoeW2TcArgs, MoeW2TcViews, MqaAttnArgs, MqaAttnBatchArgs,
+    MoeW1CompactViews, MoeW1QmmaViews, MoeW1TcArgs, MoeW1TcViews, MoeW1W2FusedArgs,
+    MoeW1W2FusedViews, MoeW2Args, MoeW2QmmaViews, MoeW2SparseArgs, MoeW2SparseViews,
+    MoeW2TcArgs, MoeW2TcViews, MqaAttnArgs, MqaAttnBatchArgs,
     MqaAttnSplitkArgs, MqaKvWriteArgs, MqaSharedKvArgs, MqaSplitkViews, NormArgs, PV_TILES,
     ParallelVerifyViews, PvArgs, PvLaneDesc, PvRowDesc, Q4_BATCH_MAX_ROWS, Split4Views,
     Split6Views, SuppressArgs, TARGET_Q4_SURVIVOR_CAP, V8_BATCH_MAX_ROWS, WideReadArgs,
-    WideWriteViews,
+    WideWrDualRdArgs, WideWrDualRdViews, WideWrRdArgs, WideWriteViews,
 };
 use super::stream::LoadScratch;
 use super::weights::{
@@ -318,7 +326,7 @@ enum ForwardMode {
 }
 
 /// Maximum token rows processed in one forward pass chunk.
-const MAX_PASS_ROWS: u32 = 2048;
+const MAX_PASS_ROWS: u32 = 4096;
 
 /// Initial per-session KV/indexer capacity before growing on demand up to `ctx`.
 const INITIAL_KV_CAP: u32 = 8192;
@@ -775,6 +783,34 @@ struct Scratch {
     ablat_row_mask: Option<DeviceBuffer>,
     /// Lazily allocated scratch for 3-kernel FP64 Optimal Block Verification.
     pv_scratch: Option<ParallelVerifyScratch>,
+    /// Chunk-16 TF32 WY GDP prefill workspace (allocated when `cap_rows >= 32`).
+    gdp_wy: Option<GdpWyScratch>,
+}
+
+#[derive(Debug)]
+struct GdpWyScratch {
+    d_w: DeviceBuffer,
+    d_k_end_t: DeviceBuffer,
+    d_u_bar_t: DeviceBuffer,
+    d_q_dec: DeviceBuffer,
+    d_m_attn: DeviceBuffer,
+    d_g_end: DeviceBuffer,
+}
+
+impl GdpWyScratch {
+    fn alloc(backend: &Arc<dyn Backend>, cap_rows: u32) -> CoreResult<Self> {
+        let act = MemTag::Activations;
+        let nc = u64::from(cap_rows.div_ceil(16).min(GDP_WY_MAX_MACRO_CHUNKS));
+        let chunks = 24u64 * nc;
+        Ok(Self {
+            d_w: alloc_tagged(backend, act, chunks * 48 * 128 * 4)?,
+            d_k_end_t: alloc_tagged(backend, act, chunks * 128 * 48 * 4)?,
+            d_u_bar_t: alloc_tagged(backend, act, chunks * 64 * 48 * 4)?,
+            d_q_dec: alloc_tagged(backend, act, chunks * 16 * 128 * 4)?,
+            d_m_attn: alloc_tagged(backend, act, chunks * 16 * 48 * 4)?,
+            d_g_end: alloc_tagged(backend, act, chunks * 4)?,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -856,7 +892,9 @@ impl Scratch {
             });
         let ffn_max_h = u64::from(cfg.hidden_dim).max(expert_h);
         let max_in_dim = d.max(ffn_max_h).max(mqa_q_dim).max(gdp_v_out);
-        let max_out_dim = max_in_dim.max(gdp_k_dim);
+        let max_out_dim = max_in_dim
+            .max(gdp_k_dim)
+            .max(gdp_q_dim + gdp_k_dim + gdp_v_dim + gdp_v_out);
         let sf_rows_cap = r.div_ceil(128) * 128;
         let total_pairs = r * top_k;
         let max_items = total_pairs.min(ne + total_pairs / 8).max(1);
@@ -973,6 +1011,16 @@ impl Scratch {
             )?,
             ablat_row_mask: None,
             pv_scratch: None,
+            gdp_wy: if cap_rows >= 32
+                && g.n_v_heads == 24
+                && g.qk_head_dim == 128
+                && g.v_head_dim == 64
+                && g.num_householder == 3
+            {
+                Some(GdpWyScratch::alloc(backend, cap_rows)?)
+            } else {
+                None
+            },
         })
     }
 
@@ -1477,7 +1525,24 @@ impl NemoChonkModel {
         drop(load_scratch);
         backend.finish_imports();
 
-        let caps = FastCaps::probe(backend.as_ref());
+        let mut caps = FastCaps::probe(backend.as_ref());
+        if caps.moe_prefill_qmma || caps.mqa_prefill_tc_v2 {
+            let sm_arch = ops::query_device_arch(&backend);
+            caps.moe_prefill_qmma &= sm_arch >= 1200;
+            caps.mqa_prefill_tc_v2 &= sm_arch >= 890;
+            tracing::info!(
+                sm_arch,
+                prefill_mx8 = caps.prefill_mx8 && ops::dense_prefill_mx8_enabled(),
+                gdp_wy = caps.gdp_wy_prefill && ops::gdp_wy_enabled(),
+                gdp_wy_fused = caps.gdp_wy_fused_conv && ops::gdp_wy_enabled(),
+                ffn_relu2_mx8 = caps.ffn_relu2_mx8 && ops::dense_prefill_mx8_enabled(),
+                moe_qmma = caps.moe_prefill_qmma && ops::moe_prefill_qmma_enabled(),
+                mqa_dense_bq3 = caps.mqa_dense_bq3,
+                mqa_tc_v2 = caps.mqa_prefill_tc_v2,
+                mqa_tc_splitk = caps.mqa_tc_splitk,
+                "probed Phase 4A/4B Blackwell fast prefill and decode capabilities"
+            );
+        }
         let has_streaming_bank = weights
             .blocks
             .iter()
@@ -2101,7 +2166,7 @@ impl NemoChonkModel {
             ablat: ablat_ref,
         };
         for (spec, blk) in self.config.blocks.iter().zip(&self.weights.blocks) {
-            run_block(
+            let _ = run_block(
                 self.backend.as_ref(),
                 &self.config,
                 spec,
@@ -2110,6 +2175,8 @@ impl NemoChonkModel {
                 &self.scratch,
                 snaps_ref,
                 pass,
+                false,
+                None,
             )?;
         }
 
@@ -2417,14 +2484,41 @@ impl NemoChonkModel {
             ablat: ablat_ref,
         };
         let prof_blocks = step_prof_level() >= 2 && matches!(mode, ForwardMode::VerifyAllRows { .. });
-        for (spec, blk) in self.config.blocks.iter().zip(&self.weights.blocks) {
-            let tb = if prof_blocks {
+        let prof_prefill = prefill_prof_enabled()
+            && rows >= 256
+            && matches!(mode, ForwardMode::PrefillNoLogits | ForwardMode::PrefillLastLogits);
+        let mut pp_gdp_only = 0.0f64;
+        let mut pp_gdp_dense = 0.0f64;
+        let mut pp_gdp_moe = 0.0f64;
+        let mut pp_mqa_moe = 0.0f64;
+        let t_pass0 = if prof_prefill {
+            self.backend.sync()?;
+            Some(Instant::now())
+        } else {
+            None
+        };
+        let mut pre_read_ready = false;
+        let n_blocks = self.weights.blocks.len();
+        let allow_cross_prefetch = rows > v8_row_limit(self.caps);
+        for (bi, (spec, blk)) in self
+            .config
+            .blocks
+            .iter()
+            .zip(&self.weights.blocks)
+            .enumerate()
+        {
+            let tb = if prof_blocks || prof_prefill {
                 self.backend.sync()?;
                 Some(Instant::now())
             } else {
                 None
             };
-            run_block(
+            let next_blk = if allow_cross_prefetch && bi + 1 < n_blocks {
+                Some(&self.weights.blocks[bi + 1])
+            } else {
+                None
+            };
+            pre_read_ready = run_block(
                 self.backend.as_ref(),
                 &self.config,
                 spec,
@@ -2433,26 +2527,44 @@ impl NemoChonkModel {
                 &self.scratch,
                 snaps_ref,
                 pass,
+                pre_read_ready,
+                next_blk,
             )?;
             if let Some(t0) = tb {
                 self.backend.sync()?;
                 let dt = t0.elapsed().as_secs_f64() * 1000.0;
-                match (&blk.mixer, &blk.ffn) {
-                    (MixerWeights::Gdp(_), FfnWeights::None) => {
-                        self.step_prof.cur_blk_gdp_only_ms += dt;
+                if prof_blocks {
+                    match (&blk.mixer, &blk.ffn) {
+                        (MixerWeights::Gdp(_), FfnWeights::None) => {
+                            self.step_prof.cur_blk_gdp_only_ms += dt;
+                        }
+                        (MixerWeights::Gdp(_), FfnWeights::Dense { .. }) => {
+                            self.step_prof.cur_blk_gdp_dense_ms += dt;
+                        }
+                        (MixerWeights::Gdp(_), FfnWeights::Moe { .. }) => {
+                            self.step_prof.cur_blk_gdp_moe_ms += dt;
+                        }
+                        (MixerWeights::SparseMqa(_), _) => {
+                            self.step_prof.cur_blk_mqa_moe_ms += dt;
+                        }
                     }
-                    (MixerWeights::Gdp(_), FfnWeights::Dense { .. }) => {
-                        self.step_prof.cur_blk_gdp_dense_ms += dt;
-                    }
-                    (MixerWeights::Gdp(_), FfnWeights::Moe { .. }) => {
-                        self.step_prof.cur_blk_gdp_moe_ms += dt;
-                    }
-                    (MixerWeights::SparseMqa(_), _) => {
-                        self.step_prof.cur_blk_mqa_moe_ms += dt;
+                }
+                if prof_prefill {
+                    match (&blk.mixer, &blk.ffn) {
+                        (MixerWeights::Gdp(_), FfnWeights::None) => pp_gdp_only += dt,
+                        (MixerWeights::Gdp(_), FfnWeights::Dense { .. }) => pp_gdp_dense += dt,
+                        (MixerWeights::Gdp(_), FfnWeights::Moe { .. }) => pp_gdp_moe += dt,
+                        (MixerWeights::SparseMqa(_), _) => pp_mqa_moe += dt,
                     }
                 }
             }
         }
+        let t_mtp0 = if prof_prefill {
+            self.backend.sync()?;
+            Some(Instant::now())
+        } else {
+            None
+        };
 
         // Advance session position.
         if let Some(sess_mut) = self.sessions.get_mut(&session) {
@@ -2483,6 +2595,22 @@ impl NemoChonkModel {
                         self.scratch.final_hidden_all.view(),
                         rows,
                     )?;
+                }
+                if let (Some(tp0), Some(tm0)) = (t_pass0, t_mtp0) {
+                    self.backend.sync()?;
+                    let mtp_ms = tm0.elapsed().as_secs_f64() * 1000.0;
+                    let tot_ms = tp0.elapsed().as_secs_f64() * 1000.0;
+                    tracing::info!(
+                        rows,
+                        pos0,
+                        tot_ms = format_args!("{tot_ms:.1}"),
+                        gdp_only_ms = format_args!("{pp_gdp_only:.1}"),
+                        gdp_dense_ms = format_args!("{pp_gdp_dense:.1}"),
+                        gdp_moe_ms = format_args!("{pp_gdp_moe:.1}"),
+                        mqa_moe_ms = format_args!("{pp_mqa_moe:.1}"),
+                        mtp_abs_ms = format_args!("{mtp_ms:.1}"),
+                        "NC_PREFILL_PROF"
+                    );
                 }
             }
             ForwardMode::PrefillLastLogits => {
@@ -3852,6 +3980,269 @@ fn fast_linear_mx8_scratch(
     fast_linear_opt_mx8(backend, caps, args, x, scratch.x_bf16.view(), w, mx8, out)
 }
 
+/// Fused Track B FFN (`w1_mx8 -> BF16 -> bf16_clamped_relu2_to_mxfp8_lt -> w2_mx8`) eliminating
+/// `bf16_to_f32`, `clamped_relu2_f32`, and `ffn_hidden` FP32 DRAM traffic across all 32 Dense/Shared FFNs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fused MXFP8 FFN dimensions, weights, and scratch"
+)]
+fn try_ffn_relu2_mx8_prefill(
+    backend: &dyn Backend,
+    caps: FastCaps,
+    rows: u32,
+    in_dim: u32,
+    hidden_dim: u32,
+    clamp_scale: f32,
+    x: DeviceView<'_>,
+    scratch: &Scratch,
+    mx8_w1: Option<&ops::Mxfp8Weight>,
+    mx8_w2: Option<&ops::Mxfp8Weight>,
+    out: DeviceView<'_>,
+) -> CoreResult<bool> {
+    if rows <= v8_row_limit(caps)
+        || !caps.prefill_mx8
+        || !caps.ffn_relu2_mx8
+        || !ops::dense_prefill_mx8_enabled()
+        || !in_dim.is_multiple_of(128)
+        || !hidden_dim.is_multiple_of(128)
+        || backend.as_blas().is_none()
+    {
+        return Ok(false);
+    }
+    let (Some(w1), Some(w2)) = (mx8_w1, mx8_w2) else {
+        return Ok(false);
+    };
+    let (Some(w1_sf), Some(w2_sf)) = (w1.scale_lt.as_ref(), w2.scale_lt.as_ref()) else {
+        return Ok(false);
+    };
+    let sf_rows = rows.div_ceil(128) * 128;
+    let max_k = in_dim.max(hidden_dim);
+    if scratch.x_fp8.len() < u64::from(rows) * u64::from(max_k)
+        || scratch.x_scale_lt.len() < u64::from(sf_rows) * u64::from(max_k / 32)
+        || scratch.y_bf16.len() < u64::from(rows) * u64::from(hidden_dim) * 2
+    {
+        return Ok(false);
+    }
+    ops::quantize_f32_to_mxfp8_lt(
+        backend,
+        rows,
+        in_dim,
+        x,
+        scratch.x_fp8.view(),
+        scratch.x_scale_lt.view(),
+    )?;
+    if !ops::linear_mxfp8_prefill_bf16_out(
+        backend,
+        LinearArgs {
+            rows,
+            in_dim,
+            out_dim: hidden_dim,
+        },
+        scratch.x_fp8.view(),
+        scratch.x_scale_lt.view(),
+        w1.data.view(),
+        w1_sf.view(),
+        scratch.y_bf16.view(),
+    )? {
+        return Ok(false);
+    }
+    ops::bf16_clamped_relu2_to_mxfp8_lt(
+        backend,
+        rows,
+        hidden_dim,
+        clamp_scale,
+        scratch.y_bf16.view(),
+        scratch.x_fp8.view(),
+        scratch.x_scale_lt.view(),
+    )?;
+    ops::linear_mxfp8_prefill_prequant(
+        backend,
+        LinearArgs {
+            rows,
+            in_dim: hidden_dim,
+            out_dim: in_dim,
+        },
+        scratch.x_fp8.view(),
+        scratch.x_scale_lt.view(),
+        w2.data.view(),
+        w2_sf.view(),
+        scratch.y_bf16.view(),
+        out,
+    )
+}
+
+/// Fused Track B GDP prefill:
+/// 1. Single cuBLASLt MXFP8 GEMM `[q,k,v,gate]` (`18432` cols) -> BF16 `y_bf16` (zero `bf16_to_f32`).
+/// 2. Single BF16 cuBLAS GEMM `[decay,beta]` (`96` cols) -> FP32 `gdp_q_raw`.
+/// 3. Fused Conv1d+SiLU + Chunk-16 TF32 WY Prep + Conv State Update + 8-Warp WY Scan -> `gdp_rec_out`.
+/// 4. Fused Gated RMSNorm (BF16 gate from `y_bf16`) -> MXFP8 E4M3 + 128x4 UE8M0 -> `wo` MXFP8 GEMM.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fused Track B GDP prefill dimensions, weights, state, and scratch"
+)]
+fn try_run_gdp_fused_track_b(
+    backend: &dyn Backend,
+    cfg: &NemoChonkConfig,
+    caps: FastCaps,
+    rows: u32,
+    gdp_idx: usize,
+    w: &GdpWeights,
+    st: &GdpSessionState,
+    scratch: &Scratch,
+) -> CoreResult<bool> {
+    let d = cfg.dim;
+    let g = &cfg.gdp;
+    if rows < 32
+        || !caps.prefill_mx8
+        || !caps.gdp_wy_fused_conv
+        || !ops::dense_prefill_mx8_enabled()
+        || !ops::gdp_wy_enabled()
+        || !d.is_multiple_of(128)
+        || g.n_qk_heads != 24
+        || g.n_v_heads != 24
+        || g.qk_head_dim != 128
+        || g.v_head_dim != 64
+        || g.num_householder != 3
+        || g.conv_kernel_size != 4
+        || backend.as_blas().is_none()
+    {
+        return Ok(false);
+    }
+    let (Some(mx8_in), Some(mx8_wo), Some(wy)) = (&w.mx8_in, &w.mx8_wo, &scratch.gdp_wy) else {
+        return Ok(false);
+    };
+    let (Some(in_sf), Some(wo_sf)) = (mx8_in.scale_lt.as_ref(), mx8_wo.scale_lt.as_ref()) else {
+        return Ok(false);
+    };
+    // Verify `[decay, beta]` slices are contiguous in `w.w_in` (96 rows total).
+    let (dec_off, dec_len) = w.w_in_slices[4];
+    let (beta_off, beta_len) = w.w_in_slices[5];
+    if dec_off + dec_len != beta_off {
+        return Ok(false);
+    }
+    if scratch.y_bf16.len() < u64::from(rows) * 18432 * 2 {
+        return Ok(false);
+    }
+    // 1. Single fused MXFP8 GEMM `[q,k,v,gate]` -> `y_bf16 [rows, 18432]`.
+    ops::quantize_f32_to_mxfp8_lt(
+        backend,
+        rows,
+        d,
+        scratch.normed.view(),
+        scratch.x_fp8.view(),
+        scratch.x_scale_lt.view(),
+    )?;
+    if !ops::linear_mxfp8_prefill_bf16_out(
+        backend,
+        LinearArgs {
+            rows,
+            in_dim: d,
+            out_dim: 18432,
+        },
+        scratch.x_fp8.view(),
+        scratch.x_scale_lt.view(),
+        mx8_in.data.view(),
+        in_sf.view(),
+        scratch.y_bf16.view(),
+    )? {
+        return Ok(false);
+    }
+    // 2. Single BF16 cuBLAS GEMM `[decay(24), beta(72)]` -> FP32 `gdp_q_raw [rows, 96]`.
+    ops::f32_to_bf16(backend, rows * d, scratch.normed.view(), scratch.x_bf16.view())?;
+    let w_dec_beta = w.w_in.slice(dec_off, dec_len + beta_len)?;
+    if !ops::linear_bf16_precast(
+        backend,
+        LinearArgs {
+            rows,
+            in_dim: d,
+            out_dim: 96,
+        },
+        scratch.x_bf16.view(),
+        w_dec_beta,
+        scratch.gdp_q_raw.view(),
+        0.0,
+    )? {
+        return Ok(false);
+    }
+    // 3. Fused Conv1d+SiLU + Chunk-16 TF32 WY Prep + State Update + 8-Warp WY Scan -> `gdp_rec_out`.
+    let t_g0 = if prefill_prof_enabled() && rows >= 256 && gdp_idx == 0 {
+        backend.sync()?;
+        Some(Instant::now())
+    } else {
+        None
+    };
+    ops::gdp_wy_chunk16_fused_conv_bf16(
+        backend,
+        GdpWyArgs {
+            rows,
+            num_chunks: rows.div_ceil(16),
+            eps: 1e-6,
+            q_scale: (g.qk_head_dim as f32).powf(-0.5),
+            t_off: 0,
+            _pad: 0,
+        },
+        &GdpWyFusedConvViews {
+            qkvg_bf16: scratch.y_bf16.view(),
+            q_conv1d: w.q_conv1d.view(),
+            k_conv1d: w.k_conv1d.view(),
+            v_conv1d: w.v_conv1d.view(),
+            q_state: st.q_conv.view(),
+            k_state: st.k_conv.view(),
+            v_state: st.v_conv.view(),
+            decay_beta: scratch.gdp_q_raw.view(),
+            a_log: w.a_log.view(),
+            dt_bias: w.dt_bias.view(),
+            d_w: wy.d_w.view(),
+            d_k_end_t: wy.d_k_end_t.view(),
+            d_u_bar_t: wy.d_u_bar_t.view(),
+            d_q_dec: wy.d_q_dec.view(),
+            d_m_attn: wy.d_m_attn.view(),
+            d_g_end: wy.d_g_end.view(),
+            state: st.state.view(),
+            out: scratch.gdp_rec_out.view(),
+        },
+    )?;
+    if let Some(tg) = t_g0 {
+        backend.sync()?;
+        tracing::info!(
+            rows,
+            gdp_wy_fused_ms = format_args!("{:.2}", tg.elapsed().as_secs_f64() * 1000.0),
+            "NC_GDP_SCAN_BLK"
+        );
+    }
+    // 4. Fused Gated RMSNorm (reading BF16 gate from `y_bf16`) -> MXFP8 E4M3 + 128x4 UE8M0 -> `wo` GEMM.
+    ops::gdp_gated_rmsnorm_bf16gate_to_mxfp8_lt(
+        backend,
+        rows,
+        18432,
+        16896,
+        cfg.norm_eps,
+        scratch.gdp_rec_out.view(),
+        scratch.y_bf16.view(),
+        w.o_norm.view(),
+        scratch.x_fp8.view(),
+        scratch.x_scale_lt.view(),
+    )?;
+    if !ops::linear_mxfp8_prefill_prequant(
+        backend,
+        LinearArgs {
+            rows,
+            in_dim: 1536,
+            out_dim: d,
+        },
+        scratch.x_fp8.view(),
+        scratch.x_scale_lt.view(),
+        mx8_wo.data.view(),
+        wo_sf.view(),
+        scratch.y_bf16.view(),
+        scratch.mixer_out.view(),
+    )? {
+        // Fallback if cuBLASLt declined `wo` (extremely unlikely on Blackwell): recompute norm & BF16 GEMM.
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 /// Track B cuBLASLt MXFP8 prefill for GDP `[q, k, v, gate]` (quantizes `normed` once)
 /// with exact 2-pass BF16 for `[decay, beta]`. Returns `Ok(true)` if handled.
 #[expect(clippy::too_many_arguments, reason = "GDP input projection dimensions and scratch")]
@@ -4126,6 +4517,94 @@ fn fast_wide_write_opt_mx8(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "internal helper writes streams and optionally prefetches next block norm inputs in one pass"
+)]
+fn wide_write_or_prefetch_next(
+    backend: &dyn Backend,
+    caps: FastCaps,
+    rows: u32,
+    d: u32,
+    num_streams: u32,
+    max_forget: f32,
+    eps: f32,
+    update: DeviceView<'_>,
+    extra_update: Option<DeviceView<'_>>,
+    conn: &WideConnWeights,
+    next_blk: Option<&BlockWeights>,
+    scratch: &Scratch,
+) -> CoreResult<bool> {
+    if caps.wide_fused_rw
+        && num_streams == 3
+        && d == 3072
+        && let Some(next) = next_blk
+    {
+        let (has_b, ra, na, oa, rb, nb, ob) =
+            if let FfnWeights::Moe { weights: next_moe, .. } = &next.ffn {
+                (
+                    1u32,
+                    next_moe.shortcut_read_logit.view(),
+                    next_moe.shortcut_pre_norm.view(),
+                    scratch.shortcut_normed.view(),
+                    Some(next.attn_conn.read_logit.view()),
+                    Some(next.attn_norm.view()),
+                    Some(scratch.normed.view()),
+                )
+            } else {
+                (
+                    0u32,
+                    next.attn_conn.read_logit.view(),
+                    next.attn_norm.view(),
+                    scratch.normed.view(),
+                    None,
+                    None,
+                    None,
+                )
+            };
+        ops::wide_write_and_dual_read_rmsnorm_bf16(
+            backend,
+            WideWrDualRdArgs {
+                rows,
+                hidden: d,
+                has_extra: u32::from(extra_update.is_some()),
+                has_b,
+                max_forget,
+                eps,
+            },
+            &WideWrDualRdViews {
+                streams: scratch.streams.view(),
+                update,
+                extra_update,
+                write_logit: conn.write_logit.view(),
+                retention_logit: conn.retention_logit.view(),
+                next_read_logit_a: ra,
+                next_norm_w_a: na,
+                next_out_a: oa,
+                next_read_logit_b: rb,
+                next_norm_w_b: nb,
+                next_out_b: ob,
+            },
+        )?;
+        return Ok(true);
+    }
+    ops::wide_write_f32(
+        backend,
+        rows,
+        d,
+        num_streams,
+        max_forget,
+        &WideWriteViews {
+            streams: scratch.streams.view(),
+            update,
+            extra_update,
+            write_logit: conn.write_logit.view(),
+            retention_logit: conn.retention_logit.view(),
+        },
+    )?;
+    Ok(false)
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "internal helper forwards borrowed model components across 40 hybrid blocks"
 )]
 fn run_block(
@@ -4137,17 +4616,78 @@ fn run_block(
     scratch: &Scratch,
     gdp_snaps: Option<&GdpVerifySnapshots>,
     pass: PassWindow<'_>,
-) -> CoreResult<()> {
+    pre_read_ready: bool,
+    next_blk: Option<&BlockWeights>,
+) -> CoreResult<bool> {
     let rows = pass.rows;
     let caps = pass.caps;
     let d = cfg.dim;
     let num_streams = cfg.wide_residual.num_residuals;
     let max_forget = cfg.wide_residual.max_forget;
     let eps = cfg.norm_eps;
+    let mut next_pre_read = false;
 
     // Pre-mixer shortcut readout for MoE blocks MUST happen BEFORE the mixer writes to streams.
+    // On prefill, `pre_read_ready == true` means the previous block's cross-layer fused wide_write
+    // already computed `shortcut_normed` (for MoE) and `normed` directly from registers.
     let mut forked_moe_side = false;
-    if let FfnWeights::Moe { weights: moe_w, .. } = &blk.ffn {
+    let mut mixer_normed_ready = pre_read_ready;
+    if !pre_read_ready
+        && let FfnWeights::Moe { weights: moe_w, .. } = &blk.ffn
+    {
+        let will_fork = rows <= 4
+            && caps.fused_mega
+            && caps.linear_v8
+            && moe_w.bank.compacted().is_some()
+            && cfg.moe.as_ref().is_some_and(|moe| {
+                moe.expert_latent_dim <= 768 && moe.expert_latent_dim.is_multiple_of(32)
+            });
+        if !will_fork && caps.wide_fused_rw && num_streams == 3 && d == 3072 {
+            ops::wide_read_dual_rmsnorm_bf16(
+                backend,
+                WideReadArgs {
+                    rows,
+                    hidden: d,
+                    num_streams,
+                    eps,
+                },
+                scratch.streams.view(),
+                moe_w.shortcut_read_logit.view(),
+                moe_w.shortcut_pre_norm.view(),
+                scratch.shortcut_normed.view(),
+                blk.attn_conn.read_logit.view(),
+                blk.attn_norm.view(),
+                scratch.normed.view(),
+            )?;
+            mixer_normed_ready = true;
+        } else {
+            ops::wide_read_rmsnorm_bf16(
+                backend,
+                WideReadArgs {
+                    rows,
+                    hidden: d,
+                    num_streams,
+                    eps,
+                },
+                scratch.streams.view(),
+                moe_w.shortcut_read_logit.view(),
+                moe_w.shortcut_pre_norm.view(),
+                scratch.shortcut_normed.view(),
+            )?;
+        }
+        // Architectural overlap: ShortcutMoE routed path depends ONLY on pre-mixer
+        // `shortcut_normed` and uses 100%-disjoint scratch buffers from the mixer + shared
+        // expert, so fork it onto the backend's side stream to overlap compute with DRAM reads.
+        if will_fork {
+            backend.fork()?;
+            run_shortcut_moe_routed_fused(backend, cfg, moe_w, scratch, rows)?;
+            backend.resume()?;
+            forked_moe_side = true;
+        }
+    }
+
+    // Mixer input readout + RMSNorm (already fused with shortcut readout on prefill MoE blocks).
+    if !mixer_normed_ready {
         ops::wide_read_rmsnorm_bf16(
             backend,
             WideReadArgs {
@@ -4157,42 +4697,11 @@ fn run_block(
                 eps,
             },
             scratch.streams.view(),
-            moe_w.shortcut_read_logit.view(),
-            moe_w.shortcut_pre_norm.view(),
-            scratch.shortcut_normed.view(),
+            blk.attn_conn.read_logit.view(),
+            blk.attn_norm.view(),
+            scratch.normed.view(),
         )?;
-        // Architectural overlap: ShortcutMoE routed path depends ONLY on pre-mixer
-        // `shortcut_normed` and uses 100%-disjoint scratch buffers from the mixer + shared
-        // expert, so fork it onto the backend's side stream to overlap compute with DRAM reads.
-        if rows <= 4
-            && caps.fused_mega
-            && caps.linear_v8
-            && moe_w.bank.compacted().is_some()
-            && let Some(moe) = &cfg.moe
-            && moe.expert_latent_dim <= 768
-            && moe.expert_latent_dim.is_multiple_of(32)
-        {
-            backend.fork()?;
-            run_shortcut_moe_routed_fused(backend, cfg, moe_w, scratch, rows)?;
-            backend.resume()?;
-            forked_moe_side = true;
-        }
     }
-
-    // Mixer input readout + RMSNorm.
-    ops::wide_read_rmsnorm_bf16(
-        backend,
-        WideReadArgs {
-            rows,
-            hidden: d,
-            num_streams,
-            eps,
-        },
-        scratch.streams.view(),
-        blk.attn_conn.read_logit.view(),
-        blk.attn_norm.view(),
-        scratch.normed.view(),
-    )?;
 
     // Mixer execution (fuses `wo` + in-place `wide_write` on decode when `fused_mega` is available
     // and no runtime abliteration edit applies to this block).
@@ -4242,6 +4751,8 @@ fn run_block(
     }
 
     // Write mixer output into wide residual streams if not already fused into `wo`.
+    // When followed by a Dense/MoE FFN, fuse the next `wide_read_rmsnorm` in registers!
+    let mut ffn_normed_ready = false;
     if fused_mixer_ww.is_none() {
         if let Some((ab_w, ab_rank)) = blk_ablat {
             ops::abliterate_project_f32(
@@ -4262,20 +4773,55 @@ fn run_block(
                 },
             )?;
         }
-        ops::wide_write_f32(
-            backend,
-            rows,
-            d,
-            num_streams,
-            max_forget,
-            &WideWriteViews {
-                streams: scratch.streams.view(),
-                update: scratch.mixer_out.view(),
-                extra_update: None,
-                write_logit: blk.attn_conn.write_logit.view(),
-                retention_logit: blk.attn_conn.retention_logit.view(),
-            },
-        )?;
+        let next_ffn_rd = match &blk.ffn {
+            FfnWeights::Dense { conn, norm, .. } | FfnWeights::Moe { conn, norm, .. } => {
+                Some((conn.read_logit.view(), norm.view()))
+            }
+            FfnWeights::None => None,
+        };
+        if caps.wide_fused_rw
+            && num_streams == 3
+            && d == 3072
+            && let Some((next_rd, next_norm)) = next_ffn_rd
+        {
+            ops::wide_write_and_read_rmsnorm_bf16(
+                backend,
+                WideWrRdArgs {
+                    rows,
+                    hidden: d,
+                    max_forget,
+                    eps,
+                },
+                scratch.streams.view(),
+                scratch.mixer_out.view(),
+                blk.attn_conn.write_logit.view(),
+                blk.attn_conn.retention_logit.view(),
+                next_rd,
+                next_norm,
+                scratch.normed.view(),
+            )?;
+            ffn_normed_ready = true;
+        } else {
+            let cross_next = if matches!(blk.ffn, FfnWeights::None) {
+                next_blk
+            } else {
+                None
+            };
+            next_pre_read = wide_write_or_prefetch_next(
+                backend,
+                caps,
+                rows,
+                d,
+                num_streams,
+                max_forget,
+                eps,
+                scratch.mixer_out.view(),
+                None,
+                &blk.attn_conn,
+                cross_next,
+                scratch,
+            )?;
+        }
     }
 
     // Feed-forward execution.
@@ -4286,19 +4832,21 @@ fn run_block(
             norm,
             weights: dense_w,
         } => {
-            ops::wide_read_rmsnorm_bf16(
-                backend,
-                WideReadArgs {
-                    rows,
-                    hidden: d,
-                    num_streams,
-                    eps,
-                },
-                scratch.streams.view(),
-                conn.read_logit.view(),
-                norm.view(),
-                scratch.normed.view(),
-            )?;
+            if !ffn_normed_ready {
+                ops::wide_read_rmsnorm_bf16(
+                    backend,
+                    WideReadArgs {
+                        rows,
+                        hidden: d,
+                        num_streams,
+                        eps,
+                    },
+                    scratch.streams.view(),
+                    conn.read_logit.view(),
+                    norm.view(),
+                    scratch.normed.view(),
+                )?;
+            }
             if rows <= v8_lim && caps.fused_mega && blk_ablat.is_none() {
                 fast_relu2_opt_mx8(
                     backend,
@@ -4334,41 +4882,55 @@ fn run_block(
                     },
                 )?;
             } else {
-                fast_linear_mx8_scratch(
+                if !try_ffn_relu2_mx8_prefill(
                     backend,
                     caps,
-                    LinearArgs {
-                        rows,
-                        in_dim: d,
-                        out_dim: cfg.hidden_dim,
-                    },
+                    rows,
+                    d,
+                    cfg.hidden_dim,
+                    cfg.clamped_relu2_scale,
                     scratch.normed.view(),
                     scratch,
-                    dense_w.w1.view(),
                     dense_w.mx8_w1.as_ref(),
-                    scratch.ffn_hidden.view(),
-                )?;
-                ops::clamped_relu2_f32(
-                    backend,
-                    rows * cfg.hidden_dim,
-                    cfg.clamped_relu2_scale,
-                    scratch.ffn_hidden.view(),
-                    scratch.ffn_hidden.view(),
-                )?;
-                fast_linear_mx8_scratch(
-                    backend,
-                    caps,
-                    LinearArgs {
-                        rows,
-                        in_dim: cfg.hidden_dim,
-                        out_dim: d,
-                    },
-                    scratch.ffn_hidden.view(),
-                    scratch,
-                    dense_w.w2.view(),
                     dense_w.mx8_w2.as_ref(),
                     scratch.ffn_out.view(),
-                )?;
+                )? {
+                    fast_linear_mx8_scratch(
+                        backend,
+                        caps,
+                        LinearArgs {
+                            rows,
+                            in_dim: d,
+                            out_dim: cfg.hidden_dim,
+                        },
+                        scratch.normed.view(),
+                        scratch,
+                        dense_w.w1.view(),
+                        dense_w.mx8_w1.as_ref(),
+                        scratch.ffn_hidden.view(),
+                    )?;
+                    ops::clamped_relu2_f32(
+                        backend,
+                        rows * cfg.hidden_dim,
+                        cfg.clamped_relu2_scale,
+                        scratch.ffn_hidden.view(),
+                        scratch.ffn_hidden.view(),
+                    )?;
+                    fast_linear_mx8_scratch(
+                        backend,
+                        caps,
+                        LinearArgs {
+                            rows,
+                            in_dim: cfg.hidden_dim,
+                            out_dim: d,
+                        },
+                        scratch.ffn_hidden.view(),
+                        scratch,
+                        dense_w.w2.view(),
+                        dense_w.mx8_w2.as_ref(),
+                        scratch.ffn_out.view(),
+                    )?;
+                }
                 if let Some((ab_w, ab_rank)) = blk_ablat {
                     ops::abliterate_project_f32(
                         backend,
@@ -4388,19 +4950,19 @@ fn run_block(
                         },
                     )?;
                 }
-                ops::wide_write_f32(
+                next_pre_read = wide_write_or_prefetch_next(
                     backend,
+                    caps,
                     rows,
                     d,
                     num_streams,
                     max_forget,
-                    &WideWriteViews {
-                        streams: scratch.streams.view(),
-                        update: scratch.ffn_out.view(),
-                        extra_update: None,
-                        write_logit: conn.write_logit.view(),
-                        retention_logit: conn.retention_logit.view(),
-                    },
+                    eps,
+                    scratch.ffn_out.view(),
+                    None,
+                    conn,
+                    next_blk,
+                    scratch,
                 )?;
             }
         }
@@ -4410,19 +4972,21 @@ fn run_block(
             weights: moe_w,
         } => {
             // Post-mixer FFN readout feeds the shared expert.
-            ops::wide_read_rmsnorm_bf16(
-                backend,
-                WideReadArgs {
-                    rows,
-                    hidden: d,
-                    num_streams,
-                    eps,
-                },
-                scratch.streams.view(),
-                conn.read_logit.view(),
-                norm.view(),
-                scratch.normed.view(),
-            )?;
+            if !ffn_normed_ready {
+                ops::wide_read_rmsnorm_bf16(
+                    backend,
+                    WideReadArgs {
+                        rows,
+                        hidden: d,
+                        num_streams,
+                        eps,
+                    },
+                    scratch.streams.view(),
+                    conn.read_logit.view(),
+                    norm.view(),
+                    scratch.normed.view(),
+                )?;
+            }
             if forked_moe_side {
                 let moe = cfg.moe.as_ref().expect("checked before fork");
                 let eh = moe.expert_hidden_dim;
@@ -4554,25 +5118,25 @@ fn run_block(
                 } else {
                     Some(scratch.ffn_out.view())
                 };
-                ops::wide_write_f32(
+                next_pre_read = wide_write_or_prefetch_next(
                     backend,
+                    caps,
                     rows,
                     d,
                     num_streams,
                     max_forget,
-                    &WideWriteViews {
-                        streams: scratch.streams.view(),
-                        update: scratch.moe_routed_out.view(),
-                        extra_update: extra,
-                        write_logit: conn.write_logit.view(),
-                        retention_logit: conn.retention_logit.view(),
-                    },
+                    eps,
+                    scratch.moe_routed_out.view(),
+                    extra,
+                    conn,
+                    next_blk,
+                    scratch,
                 )?;
             }
         }
     }
 
-    Ok(())
+    Ok(next_pre_read)
 }
 
 #[expect(
@@ -4601,6 +5165,14 @@ fn run_gdp(
     let v_dim = v_out * g.num_householder;
     let nh = g.n_v_heads;
     let nb = nh * g.num_householder;
+
+    if snap_target.is_none()
+        && !pass.use_gdp_b1
+        && fused_ww.is_none()
+        && try_run_gdp_fused_track_b(backend, cfg, caps, rows, gdp_idx, w, st, scratch)?
+    {
+        return Ok(());
+    }
 
     if rows <= v8_row_limit(caps) && caps.linear_v8 {
         let split6_args = LinearSplit6Args {
@@ -4991,40 +5563,101 @@ fn run_gdp(
                 v_dst: scratch.gdp_v.view(),
             },
         )?;
-        ops::gdp_prefill_prep(
-            backend,
-            GdpPrefillPrepArgs {
-                rows,
-                n_heads: g.n_v_heads,
-                eps: 1e-6,
-                q_scale: (g.qk_head_dim as f32).powf(-0.5),
-            },
-            &GdpPrefillPrepViews {
-                q: scratch.gdp_q.view(),
-                k: scratch.gdp_k.view(),
-                decay_in: scratch.gdp_decay.view(),
-                beta_in: scratch.gdp_beta.view(),
-                a_log: w.a_log.view(),
-                dt_bias: w.dt_bias.view(),
-                gram_out: scratch.gdp_gram.view(),
-            },
-        )?;
-        ops::gdp_prefill_scan(
-            backend,
-            GdpPrefillScanArgs {
-                rows,
-                n_heads: g.n_v_heads,
-                v_dim: g.v_head_dim,
-            },
-            &GdpPrefillScanViews {
-                q: scratch.gdp_q.view(),
-                k: scratch.gdp_k.view(),
-                v: scratch.gdp_v.view(),
-                gram: scratch.gdp_gram.view(),
-                state: st.state.view(),
-                out: scratch.gdp_rec_out.view(),
-            },
-        )?;
+        let t_g0 = if prefill_prof_enabled() && rows >= 256 && gdp_idx == 0 {
+            backend.sync()?;
+            Some(Instant::now())
+        } else {
+            None
+        };
+        if caps.gdp_wy_prefill
+            && ops::gdp_wy_enabled()
+            && rows >= 32
+            && g.n_v_heads == 24
+            && g.qk_head_dim == 128
+            && g.v_head_dim == 64
+            && g.num_householder == 3
+            && let Some(wy) = &scratch.gdp_wy
+        {
+            ops::gdp_wy_chunk16(
+                backend,
+                GdpWyArgs {
+                    rows,
+                    num_chunks: rows.div_ceil(16),
+                    eps: 1e-6,
+                    q_scale: (g.qk_head_dim as f32).powf(-0.5),
+                    t_off: 0,
+                    _pad: 0,
+                },
+                &GdpWyViews {
+                    q: scratch.gdp_q.view(),
+                    k: scratch.gdp_k.view(),
+                    v: scratch.gdp_v.view(),
+                    decay_in: scratch.gdp_decay.view(),
+                    beta_in: scratch.gdp_beta.view(),
+                    a_log: w.a_log.view(),
+                    dt_bias: w.dt_bias.view(),
+                    d_w: wy.d_w.view(),
+                    d_k_end_t: wy.d_k_end_t.view(),
+                    d_u_bar_t: wy.d_u_bar_t.view(),
+                    d_q_dec: wy.d_q_dec.view(),
+                    d_m_attn: wy.d_m_attn.view(),
+                    d_g_end: wy.d_g_end.view(),
+                    state: st.state.view(),
+                    out: scratch.gdp_rec_out.view(),
+                },
+            )?;
+            if let Some(tg) = t_g0 {
+                backend.sync()?;
+                tracing::info!(
+                    rows,
+                    gdp_wy_ms = format_args!("{:.2}", tg.elapsed().as_secs_f64() * 1000.0),
+                    "NC_GDP_SCAN_BLK"
+                );
+            }
+        } else {
+            ops::gdp_prefill_prep(
+                backend,
+                GdpPrefillPrepArgs {
+                    rows,
+                    n_heads: g.n_v_heads,
+                    eps: 1e-6,
+                    q_scale: (g.qk_head_dim as f32).powf(-0.5),
+                },
+                &GdpPrefillPrepViews {
+                    q: scratch.gdp_q.view(),
+                    k: scratch.gdp_k.view(),
+                    decay_in: scratch.gdp_decay.view(),
+                    beta_in: scratch.gdp_beta.view(),
+                    a_log: w.a_log.view(),
+                    dt_bias: w.dt_bias.view(),
+                    gram_out: scratch.gdp_gram.view(),
+                },
+            )?;
+            ops::gdp_prefill_scan(
+                backend,
+                GdpPrefillScanArgs {
+                    rows,
+                    n_heads: g.n_v_heads,
+                    v_dim: g.v_head_dim,
+                },
+                &GdpPrefillScanViews {
+                    q: scratch.gdp_q.view(),
+                    k: scratch.gdp_k.view(),
+                    v: scratch.gdp_v.view(),
+                    gram: scratch.gdp_gram.view(),
+                    state: st.state.view(),
+                    out: scratch.gdp_rec_out.view(),
+                },
+            )?;
+            if let Some(tg) = t_g0 {
+                backend.sync()?;
+                tracing::info!(
+                    rows,
+                    gdp_scalar_ms = format_args!("{:.2}", tg.elapsed().as_secs_f64() * 1000.0),
+                    "NC_GDP_SCAN_BLK"
+                );
+            }
+        }
     } else if caps.gdp_fused_snap {
         let (q_snaps, k_snaps, v_snaps, state_snaps) = match snap_target {
             Some(s) if save_snaps != 0 => (
@@ -5670,7 +6303,7 @@ fn run_sparse_mqa(
         )?;
 
         let chunk_rows = idx_score_chunk_rows(seq_len_max);
-        let mut done = 0u32;
+        let mut done = dsa.topk.saturating_sub(pos0);
         while done < rows {
             let cr = (rows - done).min(chunk_rows);
             let q_off = u64::from(done) * u64::from(dsa.n_heads) * u64::from(dsa.head_dim);
@@ -5793,6 +6426,57 @@ fn run_sparse_mqa(
             st.kv_cache.view(),
             scratch.mqa_attn_out.view(),
         )?;
+    } else if caps.mqa_prefill_tc_v2 && rows > 4 && cfg.n_heads == 16 && cfg.head_dim == 256 {
+        let dense_rows = if caps.mqa_dense_bq3 && pos0 < dsa.topk {
+            (dsa.topk - pos0).min(rows)
+        } else {
+            0
+        };
+        if dense_rows > 0 {
+            ops::mqa_fp8_attn_dense_bq3(
+                backend,
+                MqaAttnArgs {
+                    rows: dense_rows,
+                    n_heads: cfg.n_heads,
+                    head_dim: cfg.head_dim,
+                    pos0,
+                    topk: dsa.topk,
+                    scale,
+                },
+                scratch.mqa_q.view(),
+                st.kv_cache.view(),
+                scratch.mqa_attn_out.view(),
+            )?;
+        }
+        let sparse_rows = rows - dense_rows;
+        if sparse_rows > 0 {
+            let q_row_bytes = u64::from(cfg.n_heads) * u64::from(cfg.head_dim) * 4;
+            let topk_row_bytes = u64::from(dsa.topk) * 4;
+            ops::mqa_fp8_attn_tc_prefill_v2(
+                backend,
+                MqaAttnArgs {
+                    rows: sparse_rows,
+                    n_heads: cfg.n_heads,
+                    head_dim: cfg.head_dim,
+                    pos0: pos0 + dense_rows,
+                    topk: dsa.topk,
+                    scale,
+                },
+                scratch.mqa_q.slice(
+                    u64::from(dense_rows) * q_row_bytes,
+                    u64::from(sparse_rows) * q_row_bytes,
+                )?,
+                st.kv_cache.view(),
+                scratch.idx_topk.slice(
+                    u64::from(dense_rows) * topk_row_bytes,
+                    u64::from(sparse_rows) * topk_row_bytes,
+                )?,
+                scratch.mqa_attn_out.slice(
+                    u64::from(dense_rows) * q_row_bytes,
+                    u64::from(sparse_rows) * q_row_bytes,
+                )?,
+            )?;
+        }
     } else if caps.prefill_fast && rows > 4 && cfg.n_heads == 16 && cfg.head_dim == 256 {
         ops::mqa_fp8_attn_tc_prefill(
             backend,
@@ -6005,41 +6689,55 @@ fn run_shortcut_moe(
     let ld = moe.expert_latent_dim;
 
     // 1. Shared expert on post-mixer `scratch.normed` -> `scratch.ffn_out`.
-    fast_linear_mx8_scratch(
+    if !try_ffn_relu2_mx8_prefill(
         backend,
         caps,
-        LinearArgs {
-            rows,
-            in_dim: d,
-            out_dim: eh,
-        },
+        rows,
+        d,
+        eh,
+        cfg.clamped_relu2_scale,
         scratch.normed.view(),
         scratch,
-        w.shared_w1.view(),
         w.mx8_shared_w1.as_ref(),
-        scratch.ffn_hidden.view(),
-    )?;
-    ops::clamped_relu2_f32(
-        backend,
-        rows * eh,
-        cfg.clamped_relu2_scale,
-        scratch.ffn_hidden.view(),
-        scratch.ffn_hidden.view(),
-    )?;
-    fast_linear_mx8_scratch(
-        backend,
-        caps,
-        LinearArgs {
-            rows,
-            in_dim: eh,
-            out_dim: d,
-        },
-        scratch.ffn_hidden.view(),
-        scratch,
-        w.shared_w2.view(),
         w.mx8_shared_w2.as_ref(),
         scratch.ffn_out.view(),
-    )?;
+    )? {
+        fast_linear_mx8_scratch(
+            backend,
+            caps,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: eh,
+            },
+            scratch.normed.view(),
+            scratch,
+            w.shared_w1.view(),
+            w.mx8_shared_w1.as_ref(),
+            scratch.ffn_hidden.view(),
+        )?;
+        ops::clamped_relu2_f32(
+            backend,
+            rows * eh,
+            cfg.clamped_relu2_scale,
+            scratch.ffn_hidden.view(),
+            scratch.ffn_hidden.view(),
+        )?;
+        fast_linear_mx8_scratch(
+            backend,
+            caps,
+            LinearArgs {
+                rows,
+                in_dim: eh,
+                out_dim: d,
+            },
+            scratch.ffn_hidden.view(),
+            scratch,
+            w.shared_w2.view(),
+            w.mx8_shared_w2.as_ref(),
+            scratch.ffn_out.view(),
+        )?;
+    }
 
     // 2. Router (exact FP32 compute via 2-pass hi+lo BF16 GEMM on prefill) + latent down projection.
     if rows <= v8_row_limit(caps) && caps.linear_v8 {
@@ -6187,10 +6885,120 @@ fn run_shortcut_moe(
         out_dim: ld,
     };
     if let Some(compacted) = w.bank.compacted()
+        && caps.moe_prefill_qmma
+        && ops::moe_prefill_qmma_enabled()
+        && rows > v8_row_limit(caps)
+        && ld.is_multiple_of(128)
+        && eh <= 4096
+        && eh.is_multiple_of(32)
+    {
+        let p_moe = prefill_prof_enabled() && rows >= 256;
+        let t0 = if p_moe { backend.sync()?; Some(Instant::now()) } else { None };
+        let use_bm96 = rows > 2457
+            && std::env::var("SHISO_NC_MOE_BM96").ok().as_deref() == Some("1");
+        let group_rows = if use_bm96 { 96 } else { MOE_PREFILL_GROUP_ROWS };
+        let total_pairs = rows * moe.num_experts_per_tok;
+        let max_items = total_pairs
+            .min(moe.num_experts + total_pairs / group_rows)
+            .max(1);
+        ops::quantize_f32_to_mxfp8_perm(
+            backend,
+            rows,
+            ld,
+            scratch.moe_latent_in.view(),
+            scratch.x_fp8.view(),
+            scratch.x_scale_lt.view(),
+        )?;
+        ops::moe_plan_groups_prefill(
+            backend,
+            MoePlanPrefillArgs {
+                rows,
+                top_k: moe.num_experts_per_tok,
+                n_experts: moe.num_experts,
+                max_items,
+                group_rows,
+            },
+            scratch.topk_ids.view(),
+            scratch.moe_sorted_pairs.view(),
+            scratch.moe_work_items.view(),
+            scratch.moe_num_items.view(),
+        )?;
+        let act_fp8_bytes = u64::from(total_pairs) * u64::from(eh);
+        let act_scale_off = act_fp8_bytes.next_multiple_of(256);
+        let act_scale_bytes = u64::from(total_pairs) * u64::from(eh / 32);
+        let act_fp8 = scratch.moe_act.slice(0, act_fp8_bytes)?;
+        let act_scale = scratch.moe_act.slice(act_scale_off, act_scale_bytes)?;
+        let t1 = if p_moe { backend.sync()?; Some(Instant::now()) } else { None };
+        ops::moe_mxfp4_w1_qmma_grouped(
+            backend,
+            MoeW1TcArgs {
+                rows,
+                top_k: moe.num_experts_per_tok,
+                in_dim: ld,
+                max_out_dim: eh,
+                clamp_scale: cfg.clamped_relu2_scale,
+            },
+            compacted.max_live,
+            max_items,
+            use_bm96,
+            &MoeW1QmmaViews {
+                x_fp8_perm: scratch.x_fp8.view(),
+                x_scale: scratch.x_scale_lt.view(),
+                w1_compact: compacted.w1_compact.view(),
+                s1_compact: compacted.s1_compact.view(),
+                meta: compacted.meta.view(),
+                sorted_pairs: scratch.moe_sorted_pairs.view(),
+                items: scratch.moe_work_items.view(),
+                num_items: scratch.moe_num_items.view(),
+                act_fp8,
+                act_scale,
+                tile_col_mask: scratch.moe_act_mask.view(),
+            },
+        )?;
+        let t2 = if p_moe { backend.sync()?; Some(Instant::now()) } else { None };
+        ops::moe_mxfp4_w2_qmma_grouped(
+            backend,
+            MoeW2TcArgs {
+                rows,
+                top_k: moe.num_experts_per_tok,
+                max_in_dim: eh,
+                out_dim: ld,
+                orig_k_blocks: eh / 32,
+            },
+            max_items,
+            use_bm96,
+            &MoeW2QmmaViews {
+                act_fp8,
+                act_scale,
+                tile_col_mask: scratch.moe_act_mask.view(),
+                w2_col: compacted.w2_col.view(),
+                s2_blk: compacted.s2_blk.view(),
+                live_blk_idx: compacted.live_blk_idx.view(),
+                meta: compacted.meta.view(),
+                sorted_pairs: scratch.moe_sorted_pairs.view(),
+                items: scratch.moe_work_items.view(),
+                num_items: scratch.moe_num_items.view(),
+                slots_out: scratch.moe_w2_slots.view(),
+            },
+        )?;
+        if let (Some(ta), Some(tb), Some(tc)) = (t0, t1, t2) {
+            backend.sync()?;
+            tracing::info!(
+                rows,
+                max_items,
+                qplan_ms = format_args!("{:.2}", tb.duration_since(ta).as_secs_f64() * 1000.0),
+                w1_qmma_ms = format_args!("{:.2}", tc.duration_since(tb).as_secs_f64() * 1000.0),
+                w2_qmma_ms = format_args!("{:.2}", tc.elapsed().as_secs_f64() * 1000.0),
+                "NC_MOE_QMMA_BLK"
+            );
+        }
+    } else if let Some(compacted) = w.bank.compacted()
         && caps.prefill_fast
         && rows > v8_row_limit(caps)
         && ld.is_multiple_of(32)
     {
+        let p_moe = prefill_prof_enabled() && rows >= 256;
+        let t0 = if p_moe { backend.sync()?; Some(Instant::now()) } else { None };
         let total_pairs = rows * moe.num_experts_per_tok;
         let max_items = total_pairs
             .min(moe.num_experts + total_pairs / MOE_PREFILL_GROUP_ROWS)
@@ -6215,6 +7023,7 @@ fn run_shortcut_moe(
             scratch.moe_work_items.view(),
             scratch.moe_num_items.view(),
         )?;
+        let t1 = if p_moe { backend.sync()?; Some(Instant::now()) } else { None };
         ops::moe_mxfp4_w1_tc_grouped(
             backend,
             MoeW1TcArgs {
@@ -6237,6 +7046,7 @@ fn run_shortcut_moe(
                 act_bf16: scratch.moe_act.view(),
             },
         )?;
+        let t2 = if p_moe { backend.sync()?; Some(Instant::now()) } else { None };
         ops::moe_mxfp4_w2_tc_grouped(
             backend,
             MoeW2TcArgs {
@@ -6259,6 +7069,17 @@ fn run_shortcut_moe(
                 slots_out: scratch.moe_w2_slots.view(),
             },
         )?;
+        if let (Some(ta), Some(tb), Some(tc)) = (t0, t1, t2) {
+            backend.sync()?;
+            tracing::info!(
+                rows,
+                max_items,
+                qplan_ms = format_args!("{:.2}", tb.duration_since(ta).as_secs_f64() * 1000.0),
+                w1_bf16_ms = format_args!("{:.2}", tc.duration_since(tb).as_secs_f64() * 1000.0),
+                w2_bf16_ms = format_args!("{:.2}", tc.elapsed().as_secs_f64() * 1000.0),
+                "NC_MOE_BF16_BLK"
+            );
+        }
     } else if let Some(compacted) = w.bank.compacted()
         && caps.moe_compact_sparse
     {
@@ -6758,41 +7579,55 @@ fn run_block_batched(
                     },
                 )?;
             } else {
-                fast_linear_mx8_scratch(
+                if !try_ffn_relu2_mx8_prefill(
                     backend,
                     caps,
-                    LinearArgs {
-                        rows,
-                        in_dim: d,
-                        out_dim: cfg.hidden_dim,
-                    },
+                    rows,
+                    d,
+                    cfg.hidden_dim,
+                    cfg.clamped_relu2_scale,
                     scratch.normed.view(),
                     scratch,
-                    dense_w.w1.view(),
                     dense_w.mx8_w1.as_ref(),
-                    scratch.ffn_hidden.view(),
-                )?;
-                ops::clamped_relu2_f32(
-                    backend,
-                    rows * cfg.hidden_dim,
-                    cfg.clamped_relu2_scale,
-                    scratch.ffn_hidden.view(),
-                    scratch.ffn_hidden.view(),
-                )?;
-                fast_linear_mx8_scratch(
-                    backend,
-                    caps,
-                    LinearArgs {
-                        rows,
-                        in_dim: cfg.hidden_dim,
-                        out_dim: d,
-                    },
-                    scratch.ffn_hidden.view(),
-                    scratch,
-                    dense_w.w2.view(),
                     dense_w.mx8_w2.as_ref(),
                     scratch.ffn_out.view(),
-                )?;
+                )? {
+                    fast_linear_mx8_scratch(
+                        backend,
+                        caps,
+                        LinearArgs {
+                            rows,
+                            in_dim: d,
+                            out_dim: cfg.hidden_dim,
+                        },
+                        scratch.normed.view(),
+                        scratch,
+                        dense_w.w1.view(),
+                        dense_w.mx8_w1.as_ref(),
+                        scratch.ffn_hidden.view(),
+                    )?;
+                    ops::clamped_relu2_f32(
+                        backend,
+                        rows * cfg.hidden_dim,
+                        cfg.clamped_relu2_scale,
+                        scratch.ffn_hidden.view(),
+                        scratch.ffn_hidden.view(),
+                    )?;
+                    fast_linear_mx8_scratch(
+                        backend,
+                        caps,
+                        LinearArgs {
+                            rows,
+                            in_dim: cfg.hidden_dim,
+                            out_dim: d,
+                        },
+                        scratch.ffn_hidden.view(),
+                        scratch,
+                        dense_w.w2.view(),
+                        dense_w.mx8_w2.as_ref(),
+                        scratch.ffn_out.view(),
+                    )?;
+                }
                 if let Some((ab_w, ab_rank)) = blk_ablat {
                     ops::abliterate_project_f32(
                         backend,
