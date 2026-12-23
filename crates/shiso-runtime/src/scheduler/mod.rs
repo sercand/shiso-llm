@@ -1825,6 +1825,16 @@ impl Coordinator {
                 };
                 events.extend(slot.accept(token, vocabulary.as_deref(), *stop, now));
                 produced += 1;
+                // Entering a JSON string can lift the parser's greedy override.
+                // Keep the emitted token as the next input so verification can
+                // recompute its successor with the new sampling parameters.
+                if block
+                    .tops
+                    .get(i + 1)
+                    .is_some_and(|top| !slot.top_covers_draw(top))
+                {
+                    break;
+                }
                 if draft == Some(&token) {
                     accepted += 1;
                 } else {

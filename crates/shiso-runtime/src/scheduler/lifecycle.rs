@@ -926,6 +926,23 @@ impl SeqSlot {
         self.choose(&mut row)
     }
 
+    /// Can the next verified row still supply the draw after a parser transition?
+    pub(crate) fn top_covers_draw(&self, top: &shiso_core::model::RowTop) -> bool {
+        let needed = if self.draws_argmax() {
+            1
+        } else if let Some(k) = self.sampling.top_k {
+            k.get() as usize
+        } else {
+            return false;
+        };
+        top.ids
+            .iter()
+            .zip(&top.values)
+            .filter(|(id, _)| !self.suppressed.contains(id))
+            .nth(needed - 1)
+            .is_some()
+    }
+
     /// Whether this sequence's next draw is the argmax of its row: the
     /// temperature [`SeqSlot::draw`] hands the sampler is not above zero.
     ///
@@ -2220,6 +2237,30 @@ mod tests {
         );
         // The request's own settings are untouched: the override is per draw.
         assert_eq!(slot.sampling, asked);
+    }
+
+    #[test]
+    fn greedy_verification_stops_at_a_sampled_tool_argument() {
+        let mut slot = slot_with(
+            &[1],
+            8,
+            shiso_parsers::parser(
+                shiso_parsers::ReasoningScheme::None,
+                shiso_parsers::ToolCallScheme::Mistral,
+            ),
+        );
+        slot.rule = super::DrawRule::Keyed;
+        slot.sampling = SamplingParams::neutral();
+        let pick = shiso_core::model::RowTop {
+            ids: vec![TokenId::new(3)],
+            values: vec![1.0],
+        };
+        let _ = slot.parser.push(r#"[TOOL_CALLS]read[ARGS]{"filePath":"#);
+        assert!(slot.top_covers_draw(&pick));
+        let _ = slot.parser.push("\"");
+        assert!(!slot.top_covers_draw(&pick));
+        slot.sampling.temperature = 0.0;
+        assert!(slot.top_covers_draw(&pick));
     }
 
     /// The reasoning traces, the prose blocks and the number of tool calls of a
