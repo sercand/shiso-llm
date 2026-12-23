@@ -1312,6 +1312,44 @@ extern "C" __global__ void kernel_nemochonk_idx_k_cache_write(
     }
 }
 
+// A decode warp reuses its four query fragments across four keys. Keep
+// the scalar kernel's dot and head reduction order for near-tied keys.
+__device__ __forceinline__ void nc_idx_scores_h4(
+    const u8* q, const float* weights, const u8* cache, float* scores,
+    u32 block_key0, u32 seq_len
+) {
+    const u32 lane = threadIdx.x & 31u;
+    float qr[4][4];
+    #pragma unroll
+    for (u32 h = 0; h < 4u; ++h) {
+        const u32 word = reinterpret_cast<const u32*>(q)[32u * h + lane];
+        #pragma unroll
+        for (u32 c = 0; c < 4u; ++c) qr[h][c] = nc_e4m3_to_f32((word >> (8u*c)) & 255u);
+    }
+    #pragma unroll
+    for (u32 rep = 0; rep < 4u; ++rep) {
+        const u32 idx = block_key0 + rep * 4u + (threadIdx.x >> 5u);
+        if (idx >= seq_len) return;
+        const u8* k = cache + u64(idx) * 132u;
+        const float scale = *reinterpret_cast<const float*>(k + 128u);
+        const u32 word = reinterpret_cast<const u32*>(k)[lane];
+        float dots[4] = {};
+        #pragma unroll
+        for (u32 c = 0; c < 4u; ++c) {
+            const float kv = nc_e4m3_to_f32((word >> (8u*c)) & 255u);
+            #pragma unroll
+            for (u32 h = 0; h < 4u; ++h) dots[h] = fmaf(qr[h][c], kv, dots[h]);
+        }
+        float total = 0.0f;
+        #pragma unroll
+        for (u32 h = 0; h < 4u; ++h) {
+            const float dot = nc_warp_sum(dots[h]);
+            total = fmaf(weights[h], fmaxf(0.0f, dot) * scale, total);
+        }
+        if (lane == 0u) scores[idx] = total;
+    }
+}
+
 // Compute causal FP8 indexer scores:
 // score(row, j) = sum_{h=0..n_heads-1} weights[row, h] * relu(dot(q_fp8[row, h], k_fp8[j])) * k_scale[j]
 // Fast path for `head_dim == 128 && n_heads <= 16`: caches `q_fp8` and `weights` in shared memory
@@ -1342,6 +1380,10 @@ extern "C" __global__ void kernel_nemochonk_idx_scores(
         return;
     }
 
+    if (D == 128u && H == 4u) {
+        nc_idx_scores_h4(q_row, w_row, k_cache, scores + u64(row) * args.score_stride, block_key0, seq_len);
+        return;
+    }
     if (D == 128u && H <= NC_MAX_IDX_HEADS) {
         __shared__ u32 s_q32[NC_MAX_IDX_HEADS * 32u];
         __shared__ float s_w[NC_MAX_IDX_HEADS];
@@ -2774,27 +2816,40 @@ extern "C" __global__ void kernel_nemochonk_idx_topk_mb_thresh(
     }
     u32* __restrict__ h_row = hist + u64(row) * 2048u;
     u32* __restrict__ m_row = meta + u64(row) * 8u;
-    if (threadIdx.x == 0u) {
-        const u32 seq_len = args.pos0 + row + 1u;
-        if (seq_len > args.topk) {
-            const u32 need = (args.stage == 0u) ? args.topk : (args.topk - m_row[1]);
-            u32 gt = 0u;
-            u32 chosen = 0u;
-            for (int b = 2047; b >= 0; --b) {
-                const u32 cnt = h_row[b];
-                if (gt + cnt < need) {
-                    gt += cnt;
-                } else {
-                    chosen = u32(b);
+    // Search the 2048 bins in descending order. Each lane owns eight adjacent
+    // bins, so only the lane straddling the requested rank needs a local scan.
+    if (args.pos0 + row + 1u > args.topk) {
+        const u32 need = args.stage == 0u ? args.topk : args.topk - m_row[1];
+        const u32 lane = threadIdx.x & 31u;
+        const u32 warp = threadIdx.x >> 5u;
+        const u32 start = 2048u - (threadIdx.x + 1u) * 8u;
+        const uint4 lo = *reinterpret_cast<const uint4*>(h_row + start);
+        const uint4 hi = *reinterpret_cast<const uint4*>(h_row + start + 4u);
+        const u32 count = lo.x + lo.y + lo.z + lo.w + hi.x + hi.y + hi.z + hi.w;
+        u32 sum = count;
+        #pragma unroll
+        for (int delta = 1; delta < 32; delta *= 2) {
+            const u32 prev = __shfl_up_sync(0xffffffffu, sum, delta);
+            if (lane >= u32(delta)) sum += prev;
+        }
+        __shared__ u32 totals[8];
+        if (lane == 31u) totals[warp] = sum;
+        __syncthreads();
+        u32 gt = sum - count;
+        #pragma unroll
+        for (u32 w = 0; w < 7u; ++w) {
+            if (w < warp) gt += totals[w];
+        }
+        if (gt < need && need <= gt + count) {
+            const u32 bins[8] = {hi.w, hi.z, hi.y, hi.x, lo.w, lo.z, lo.y, lo.x};
+            #pragma unroll
+            for (u32 k = 0; k < 8u; ++k) {
+                if (gt + bins[k] >= need) {
+                    m_row[args.stage * 2u] = start + 7u - k;
+                    m_row[args.stage * 2u + 1u] = gt;
                     break;
                 }
-            }
-            if (args.stage == 0u) {
-                m_row[0] = chosen;
-                m_row[1] = gt;
-            } else {
-                m_row[2] = chosen;
-                m_row[3] = gt;
+                gt += bins[k];
             }
         }
     }
@@ -3598,6 +3653,84 @@ extern "C" __global__ void __launch_bounds__(64) kernel_nemochonk_argmax_f32_sta
     }
 }
 
+// One warp per head. Cooperatively decode each key/value once for all
+// heads. Splitting the keys over grid.y keeps the device busy even for one
+// query row, including graph replays where the sequence length lives on device.
+__device__ __forceinline__ void nc_mqa_sharedkv(
+    u32 heads, u32 topk, float scale, u32 seq_len, bool fp8,
+    const float* __restrict__ q, const void* __restrict__ kv_cache,
+    const int32_t* __restrict__ topk_indices, float* __restrict__ out,
+    float* __restrict__ partial_ml
+) {
+    const u32 row = blockIdx.x;
+    const u32 tid = threadIdx.x;
+    const u32 h = tid >> 5u;
+    const u32 lane = tid & 31u;
+    const bool dense = seq_len <= topk;
+    const u32 steps = min(seq_len, topk);
+    const u32 chunk = (steps + gridDim.y - 1u) / gridDim.y;
+    const u32 start = blockIdx.y * chunk;
+    const u32 end = min(start + chunk, steps);
+    const u64 head = u64(row) * heads + h;
+    const int32_t* idx = topk_indices + u64(row) * topk;
+    __shared__ float kv[8][512];
+    __shared__ u32 valid[8];
+    float qr[8], acc[8] = {};
+    if (h < heads) {
+        #pragma unroll
+        for (u32 c = 0; c < 8u; ++c) qr[c] = q[head * 256u + c * 32u + lane];
+    }
+    float peak = -INFINITY;
+    float mass = 0.f;
+    for (u32 base = start; base < end; base += 8u) {
+        const u32 tile = min(end - base, 8u);
+        for (u32 t = 0; t < tile; ++t) {
+            const u32 key = dense ? base + t : u32(__ldg(idx + base + t));
+            if (tid == t) valid[t] = key < seq_len;
+            if (key < seq_len) {
+                if (fp8) {
+                    const u8* src = static_cast<const u8*>(kv_cache) + u64(key) * NC_FP8_KV_ROW_BYTES;
+                    const float sc = __ldg(reinterpret_cast<const float*>(src + 512u) + (tid >> 7u));
+                    kv[t][tid] = nc_e4m3_to_f32(__ldg(src + tid)) * sc;
+                } else {
+                    const u16* src = static_cast<const u16*>(kv_cache) + u64(key) * 512u;
+                    kv[t][tid] = nc_bf16_to_f32(__ldg(src + tid));
+                }
+            }
+        }
+        __syncthreads();
+        if (h < heads) {
+            for (u32 t = 0; t < tile; ++t) {
+                if (!valid[t]) continue;
+                float dot = 0.f;
+                #pragma unroll
+                for (u32 c = 0; c < 8u; ++c) dot = fmaf(qr[c], kv[t][c * 32u + lane], dot);
+                const float score = nc_warp_sum_all(dot) * scale;
+                const float next = fmaxf(peak, score);
+                const float alpha = (peak == -INFINITY) ? 0.f : expf(peak - next);
+                const float p = expf(score - next);
+                mass = mass * alpha + p;
+                peak = next;
+                #pragma unroll
+                for (u32 c = 0; c < 8u; ++c) {
+                    acc[c] = fmaf(p, kv[t][256u + c * 32u + lane], acc[c] * alpha);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (h >= heads) return;
+    // Empty splits publish zero mass so the reduction can safely ignore them.
+    const u64 slot = head * gridDim.y + blockIdx.y;
+    if (partial_ml && !lane) {
+        partial_ml[2 * slot] = peak;
+        partial_ml[2 * slot + 1] = mass;
+    }
+    const float norm = partial_ml ? 1.f : (mass > 0.f ? 1.f / mass : 0.f);
+    #pragma unroll
+    for (u32 c = 0; c < 8u; ++c) out[slot * 256u + c * 32u + lane] = acc[c] * norm;
+}
+
 // Shared-KV 16-head Sparse MQA FP8 attention (`head_dim == 256`, `n_heads == 16`).
 // All 16 Q heads run in one 512-thread block (16 warps), cooperatively loading and
 // decoding each 528-byte KV row ONCE into shared memory (16x less KV DRAM traffic!).
@@ -3611,92 +3744,11 @@ extern "C" __global__ void __launch_bounds__(512) kernel_nemochonk_mqa_fp8_attn_
     float* __restrict__ out
 ) {
     const u32 row = blockIdx.x;
-    if (row >= args.rows) {
-        return;
-    }
-    const u32 tid = threadIdx.x;
-    const u32 h = tid >> 5u;
-    const u32 lane = tid & 31u;
-    const u32 pos0 = (args.use_pos_dev != 0u) ? (pos_dev[0] + args.pos_offset) : args.pos0;
+    if (row >= args.rows) return;
+    const u32 pos0 = args.use_pos_dev ? pos_dev[0] + args.pos_offset : args.pos0;
     const u32 seq_len = pos0 + row + 1u;
-    const bool dense = (seq_len <= args.topk);
-    const u32 n_steps = dense ? seq_len : args.topk;
-
-    __shared__ float s_k[8][256];
-    __shared__ float s_v[8][256];
-    __shared__ u32 s_valid[8];
-
-    float qr[8];
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    if (h < args.n_heads) {
-        const float* __restrict__ q_ptr = q + (u64(row) * u64(args.n_heads) + u64(h)) * 256u;
-        #pragma unroll
-        for (u32 c = 0u; c < 8u; ++c) {
-            qr[c] = q_ptr[c * 32u + lane];
-        }
-    }
-
-    const int32_t* __restrict__ idx_row = topk_indices + u64(row) * u64(args.topk);
-    float m_max = -INFINITY;
-    float l_sum = 0.0f;
-    const u32 part = tid >> 8u;
-    const u32 elem = tid & 255u;
-    const u32 sc_idx = part * 2u + (elem >> 7u);
-
-    for (u32 base = 0u; base < n_steps; base += 8u) {
-        const u32 tile = (n_steps - base < 8u) ? (n_steps - base) : 8u;
-        for (u32 t = 0u; t < tile; ++t) {
-            const int32_t key_idx = dense ? int32_t(base + t) : __ldg(idx_row + base + t);
-            const bool ok = (key_idx >= 0 && u32(key_idx) < seq_len);
-            if (tid == t) {
-                s_valid[t] = ok ? 1u : 0u;
-            }
-            if (ok) {
-                const u8* __restrict__ kv_row = kv_cache + u64(key_idx) * u64(NC_FP8_KV_ROW_BYTES);
-                const float sc = __ldg(reinterpret_cast<const float*>(kv_row + 512u) + sc_idx);
-                const float val = nc_e4m3_to_f32(__ldg(kv_row + tid)) * sc;
-                if (part == 0u) {
-                    s_k[t][elem] = val;
-                } else {
-                    s_v[t][elem] = val;
-                }
-            }
-        }
-        __syncthreads();
-
-        if (h < args.n_heads) {
-            for (u32 t = 0u; t < tile; ++t) {
-                if (s_valid[t] == 0u) {
-                    continue;
-                }
-                float dot = 0.0f;
-                #pragma unroll
-                for (u32 c = 0u; c < 8u; ++c) {
-                    dot = fmaf(qr[c], s_k[t][c * 32u + lane], dot);
-                }
-                const float score = nc_warp_sum_all(dot) * args.scale;
-                const float m_new = fmaxf(m_max, score);
-                const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
-                const float p = expf(score - m_new);
-                l_sum = l_sum * alpha + p;
-                m_max = m_new;
-                #pragma unroll
-                for (u32 c = 0u; c < 8u; ++c) {
-                    acc[c] = fmaf(p, s_v[t][c * 32u + lane], acc[c] * alpha);
-                }
-            }
-        }
-        __syncthreads();
-    }
-
-    if (h < args.n_heads) {
-        const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-        float* __restrict__ out_ptr = out + (u64(row) * u64(args.n_heads) + u64(h)) * 256u;
-        #pragma unroll
-        for (u32 c = 0u; c < 8u; ++c) {
-            out_ptr[c * 32u + lane] = acc[c] * inv_l;
-        }
-    }
+    nc_mqa_sharedkv(args.n_heads, args.topk, args.scale, seq_len, true,
+                    q, kv_cache, topk_indices, out, nullptr);
 }
 
 // Device-position wrappers for CUDA Graph capture (KV write, indexer K write, BF16 MQA).
@@ -3853,71 +3905,10 @@ extern "C" __global__ void __launch_bounds__(512) kernel_nemochonk_mqa_bf16_attn
 ) {
     const u32 row = blockIdx.x;
     if (row >= args.rows) return;
-    const u32 tid = threadIdx.x;
-    const u32 h = tid >> 5u;
-    const u32 lane = tid & 31u;
-    const u32 pos0 = (args.use_pos_dev != 0u) ? (pos_dev[0] + args.pos_offset) : args.pos0;
+    const u32 pos0 = args.use_pos_dev ? pos_dev[0] + args.pos_offset : args.pos0;
     const u32 seq_len = pos0 + row + 1u;
-    const bool dense = (seq_len <= args.topk);
-    const u32 n_steps = dense ? seq_len : args.topk;
-
-    __shared__ float s_k[8][256];
-    __shared__ float s_v[8][256];
-    __shared__ u32 s_valid[8];
-
-    float qr[8];
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    if (h < args.n_heads) {
-        const float* __restrict__ q_ptr = q + (u64(row) * u64(args.n_heads) + u64(h)) * 256u;
-        #pragma unroll
-        for (u32 c = 0u; c < 8u; ++c) qr[c] = q_ptr[c * 32u + lane];
-    }
-    const int32_t* __restrict__ idx_row = topk_indices + u64(row) * u64(args.topk);
-    float m_max = -INFINITY;
-    float l_sum = 0.0f;
-
-    for (u32 base = 0u; base < n_steps; base += 8u) {
-        const u32 tile = (n_steps - base < 8u) ? (n_steps - base) : 8u;
-        for (u32 t = 0u; t < tile; ++t) {
-            const int32_t key_idx = dense ? int32_t(base + t) : __ldg(idx_row + base + t);
-            const bool ok = (key_idx >= 0 && u32(key_idx) < seq_len);
-            if (tid == t) {
-                s_valid[t] = ok ? 1u : 0u;
-            }
-            if (ok) {
-                const u16* __restrict__ kv_row = kv_cache + u64(key_idx) * 512u;
-                const float val = nc_bf16_to_f32(__ldg(kv_row + tid));
-                if (tid < 256u) s_k[t][tid] = val;
-                else s_v[t][tid - 256u] = val;
-            }
-        }
-        __syncthreads();
-
-        if (h < args.n_heads) {
-            for (u32 t = 0u; t < tile; ++t) {
-                if (s_valid[t] == 0u) continue;
-                float dot = 0.0f;
-                #pragma unroll
-                for (u32 c = 0u; c < 8u; ++c) dot = fmaf(qr[c], s_k[t][c * 32u + lane], dot);
-                const float score = nc_warp_sum_all(dot) * args.scale;
-                const float m_new = fmaxf(m_max, score);
-                const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
-                const float p = expf(score - m_new);
-                l_sum = l_sum * alpha + p;
-                m_max = m_new;
-                #pragma unroll
-                for (u32 c = 0u; c < 8u; ++c) acc[c] = fmaf(p, s_v[t][c * 32u + lane], acc[c] * alpha);
-            }
-        }
-        __syncthreads();
-    }
-
-    if (h < args.n_heads) {
-        const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-        float* __restrict__ out_ptr = out + (u64(row) * u64(args.n_heads) + u64(h)) * 256u;
-        #pragma unroll
-        for (u32 c = 0u; c < 8u; ++c) out_ptr[c * 32u + lane] = acc[c] * inv_l;
-    }
+    nc_mqa_sharedkv(args.n_heads, args.topk, args.scale, seq_len, false,
+                    q, kv_cache, topk_indices, out, nullptr);
 }
 
 // ---- 8b. Fused 3-in-1 GDP Conv1d + Recurrence with Inline Rollback Snaps ---
@@ -5156,13 +5147,84 @@ extern "C" __global__ void __launch_bounds__(256) kernel_nemochonk_lm_head_q2_sc
     }
 }
 
-// MTP Draft LM Head Stage 2a: Multi-block exact BF16 dot on `n_cand` (512) candidates.
-// Grid: (32, 1, 1), Block: (256, 1, 1) -> 256 warps across 32 SMs (2 candidates/warp).
+// Match the scheduler's keyed Gumbel draw on the refined draft shortlist.
+// The target still applies all sampling filters and verifies every proposal.
+__device__ __forceinline__ u64 nc_mix(u64 x) {
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
+}
+
+__device__ __forceinline__ float nc_draft_uniform(uint4 hint, u32 id) {
+    const u64 key = (u64(hint.y) << 32) | hint.x;
+    u64 x = nc_mix(key + 0x9E3779B97F4A7C15ull);
+    x = nc_mix(x ^ (u64(hint.z) * 0xD1B54A32D192ED03ull));
+    const float bits = float(u32(nc_mix(x ^ id) >> 40));
+    return fminf((bits + 0.5f) * 0x1p-24f, 0x1.fffffep-1f);
+}
+
+__device__ __forceinline__ float nc_draft_score(float logit, uint4 hint, u32 id) {
+    const float temp = __uint_as_float(hint.w);
+    if (!(temp > 0.0f)) return logit;
+    const float u = nc_draft_uniform(hint, id);
+    return logit / temp - logf(-logf(u));
+}
+
+// Keep every ID that can win the scheduler's draw. For u >= 1/2,
+// 1-u <= -ln u <= 2(1-u), so -ln(-ln u) lies between -(e+2)ln 2
+// and -e ln 2, e=floor(log2(1-u)). Below 1/2 the 24-bit uniform
+// bounds it between -3 and 0.37. Round outwards to cover host ln.
+__device__ __forceinline__ float nc_draw_bound(uint4 hint, u32 id, bool upper) {
+    const float u = nc_draft_uniform(hint, id);
+    if (u < 0.5f) return upper ? 0.37f : -3.f;
+    const int e = int(__float_as_uint(1.f - u) >> 23u) - 127;
+    return upper ? -float(e) * 0.69314718f + 0.001f : -float(e + 2) * 0.69314718f - 0.001f;
+}
+
+// Output row: count, best lower bound, then (token, logit bits) pairs.
+// Only unperturbed target logits reach the sampler for the final decision.
+extern "C" __global__ void kernel_nemochonk_lm_draw_max(
+    nc_args_lm_collect args, const float* logits, const uint4* hints, u32* rows
+) {
+    const u32 row = blockIdx.y;
+    u32* dst = rows + row * (2u + 2u * args.cap);
+    const uint4 hint = hints[row];
+    float lower = -INFINITY;
+    for (u32 id = blockIdx.x * blockDim.x + threadIdx.x; id < args.vocab; id += blockDim.x * gridDim.x) {
+        const float scaled = __fmul_rn(logits[u64(row) * args.vocab + id], __uint_as_float(hint.w));
+        lower = fmaxf(lower, scaled + nc_draw_bound(hint, id, false));
+    }
+    lower = nc_warp_max_all(lower);
+    if (!(threadIdx.x & 31u)) atomicMax(dst + 1, nc_f32_to_ord(lower));
+}
+
+extern "C" __global__ void kernel_nemochonk_lm_draw_collect(
+    nc_args_lm_collect args, const float* logits, const uint4* hints, u32* rows
+) {
+    const u32 row = blockIdx.y;
+    const u32 id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= args.vocab) return;
+    u32* dst = rows + row * (2u + 2u * args.cap);
+    const uint4 hint = hints[row];
+    const float raw = logits[u64(row) * args.vocab + id];
+    const float scaled = __fmul_rn(raw, __uint_as_float(hint.w));
+    if (nc_f32_to_ord(scaled + 17.f) < dst[1]) return;
+    if (nc_f32_to_ord(scaled + nc_draw_bound(hint, id, true)) >= dst[1]) {
+        const u32 slot = atomicAdd(dst, 1u);
+        if (slot < args.cap) {
+            dst[2u + 2u * slot] = id;
+            dst[3u + 2u * slot] = __float_as_uint(raw);
+        }
+    }
+}
+
+// Stage 2a computes exact BF16 dots for the screened candidates.
 extern "C" __global__ void __launch_bounds__(256) kernel_nemochonk_lm_head_q2_refine_p1(
     nc_args_lm_q2_refine args,
     const float* __restrict__ x,
     const u16* __restrict__ w_bf16,
     const u32* __restrict__ cand_ids,
+    const uint4* __restrict__ noise,
     float* __restrict__ part_val,
     int32_t* __restrict__ part_idx
 ) {
@@ -5201,6 +5263,7 @@ extern "C" __global__ void __launch_bounds__(256) kernel_nemochonk_lm_head_q2_re
         }
         acc = nc_warp_sum(acc);
         if (lane == 0u && isfinite(acc)) {
+            acc = nc_draft_score(acc, noise[0], v);
             if (best_i < 0 || acc > best_v || (acc == best_v && int32_t(v) < best_i)) {
                 best_v = acc;
                 best_i = int32_t(v);
@@ -6544,6 +6607,10 @@ extern "C" __global__ void kernel_nemochonk_idx_scores_batch(
     const float* __restrict__ w_row = weights + u64(row) * u64(H);
     const u8* __restrict__ k_cache = reinterpret_cast<const u8*>(idx_k_ptrs[rm.sess_idx]);
 
+    if (D == 128u && H == 4u) {
+        nc_idx_scores_h4(q_row, w_row, k_cache, scores + u64(row) * args.score_stride, block_key0, seq_len);
+        return;
+    }
     if (D == 128u && H <= NC_MAX_IDX_HEADS) {
         __shared__ u32 s_q32[NC_MAX_IDX_HEADS * 32u];
         __shared__ float s_w[NC_MAX_IDX_HEADS];
@@ -6736,6 +6803,29 @@ extern "C" __global__ void kernel_nemochonk_idx_topk_select_batch(
     }
 }
 
+// Grid (rows, splits, 1), one 512-thread CTA per key range. The batch
+// stores one pointer per session and an absolute position per packed row.
+extern "C" __global__ void __launch_bounds__(512) kernel_nemochonk_mqa_sharedkv_splitk(
+    nc_args_mqa_sharedkv args, u32 fp8, u32 batched, const u32* __restrict__ positions,
+    const float* __restrict__ q, const void* __restrict__ kv_cache,
+    const int32_t* __restrict__ topk_indices, float* __restrict__ partial_acc,
+    float* __restrict__ partial_ml
+) {
+    const u32 row = blockIdx.x;
+    if (row >= args.rows) return;
+    const void* kv = kv_cache;
+    u32 pos;
+    if (batched) {
+        const nc_batch_row rm = reinterpret_cast<const nc_batch_row*>(positions)[row];
+        pos = rm.pos;
+        kv = reinterpret_cast<const void*>(static_cast<const u64*>(kv_cache)[rm.sess_idx]);
+    } else {
+        pos = (args.use_pos_dev ? positions[0] + args.pos_offset : args.pos0) + row;
+    }
+    nc_mqa_sharedkv(args.n_heads, args.topk, args.scale, pos + 1u, fp8 != 0u,
+                    q, kv, topk_indices, partial_acc, partial_ml);
+}
+
 // Cross-session batched cooperative shared-KV FP8 Sparse MQA attention (`head_dim == 256`, `n_heads <= 16`).
 // Grid: (rows, 1, 1), Block: (512, 1, 1).
 extern "C" __global__ void __launch_bounds__(512) kernel_nemochonk_mqa_fp8_attn_sharedkv_batch(
@@ -6749,74 +6839,10 @@ extern "C" __global__ void __launch_bounds__(512) kernel_nemochonk_mqa_fp8_attn_
     const u32 row = blockIdx.x;
     if (row >= args.rows) return;
     const nc_batch_row rm = row_meta[row];
-    const u32 tid = threadIdx.x;
-    const u32 h = tid >> 5u;
-    const u32 lane = tid & 31u;
     const u32 seq_len = rm.pos + 1u;
-    const bool dense = (seq_len <= args.topk);
-    const u32 n_steps = dense ? seq_len : args.topk;
-    const u8* __restrict__ kv_cache = reinterpret_cast<const u8*>(kv_ptrs[rm.sess_idx]);
-
-    __shared__ float s_k[8][256];
-    __shared__ float s_v[8][256];
-    __shared__ u32 s_valid[8];
-
-    float qr[8];
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    if (h < args.n_heads) {
-        const float* __restrict__ q_ptr = q + (u64(row) * u64(args.n_heads) + u64(h)) * 256u;
-        #pragma unroll
-        for (u32 c = 0u; c < 8u; ++c) qr[c] = q_ptr[c * 32u + lane];
-    }
-
-    const int32_t* __restrict__ idx_row = topk_indices + u64(row) * u64(args.topk);
-    float m_max = -INFINITY;
-    float l_sum = 0.0f;
-    const u32 part = tid >> 8u;
-    const u32 elem = tid & 255u;
-    const u32 sc_idx = part * 2u + (elem >> 7u);
-
-    for (u32 base = 0u; base < n_steps; base += 8u) {
-        const u32 tile = (n_steps - base < 8u) ? (n_steps - base) : 8u;
-        for (u32 t = 0u; t < tile; ++t) {
-            const int32_t key_idx = dense ? int32_t(base + t) : __ldg(idx_row + base + t);
-            const bool ok = (key_idx >= 0 && u32(key_idx) < seq_len);
-            if (tid == t) s_valid[t] = ok ? 1u : 0u;
-            if (ok) {
-                const u8* __restrict__ kv_row = kv_cache + u64(key_idx) * u64(NC_FP8_KV_ROW_BYTES);
-                const float sc = __ldg(reinterpret_cast<const float*>(kv_row + 512u) + sc_idx);
-                const float val = nc_e4m3_to_f32(__ldg(kv_row + tid)) * sc;
-                if (part == 0u) s_k[t][elem] = val;
-                else s_v[t][elem] = val;
-            }
-        }
-        __syncthreads();
-
-        if (h < args.n_heads) {
-            for (u32 t = 0u; t < tile; ++t) {
-                if (s_valid[t] == 0u) continue;
-                float dot = 0.0f;
-                #pragma unroll
-                for (u32 c = 0u; c < 8u; ++c) dot = fmaf(qr[c], s_k[t][c * 32u + lane], dot);
-                const float score = nc_warp_sum_all(dot) * args.scale;
-                const float m_new = fmaxf(m_max, score);
-                const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
-                const float p = expf(score - m_new);
-                l_sum = l_sum * alpha + p;
-                m_max = m_new;
-                #pragma unroll
-                for (u32 c = 0u; c < 8u; ++c) acc[c] = fmaf(p, s_v[t][c * 32u + lane], acc[c] * alpha);
-            }
-        }
-        __syncthreads();
-    }
-
-    if (h < args.n_heads) {
-        const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-        float* __restrict__ out_ptr = out + (u64(row) * u64(args.n_heads) + u64(h)) * 256u;
-        #pragma unroll
-        for (u32 c = 0u; c < 8u; ++c) out_ptr[c * 32u + lane] = acc[c] * inv_l;
-    }
+    const auto* kv_cache = reinterpret_cast<const u8*>(kv_ptrs[rm.sess_idx]);
+    nc_mqa_sharedkv(args.n_heads, args.topk, args.scale, seq_len, true,
+                    q, kv_cache, topk_indices, out, nullptr);
 }
 
 // Cross-session batched cooperative shared-KV BF16 Sparse MQA attention (`head_dim == 256`, `n_heads <= 16`).
@@ -6832,70 +6858,10 @@ extern "C" __global__ void __launch_bounds__(512) kernel_nemochonk_mqa_bf16_attn
     const u32 row = blockIdx.x;
     if (row >= args.rows) return;
     const nc_batch_row rm = row_meta[row];
-    const u32 tid = threadIdx.x;
-    const u32 h = tid >> 5u;
-    const u32 lane = tid & 31u;
     const u32 seq_len = rm.pos + 1u;
-    const bool dense = (seq_len <= args.topk);
-    const u32 n_steps = dense ? seq_len : args.topk;
-    const u16* __restrict__ kv_cache = reinterpret_cast<const u16*>(kv_ptrs[rm.sess_idx]);
-
-    __shared__ float s_k[8][256];
-    __shared__ float s_v[8][256];
-    __shared__ u32 s_valid[8];
-
-    float qr[8];
-    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    if (h < args.n_heads) {
-        const float* __restrict__ q_ptr = q + (u64(row) * u64(args.n_heads) + u64(h)) * 256u;
-        #pragma unroll
-        for (u32 c = 0u; c < 8u; ++c) qr[c] = q_ptr[c * 32u + lane];
-    }
-
-    const int32_t* __restrict__ idx_row = topk_indices + u64(row) * u64(args.topk);
-    float m_max = -INFINITY;
-    float l_sum = 0.0f;
-
-    for (u32 base = 0u; base < n_steps; base += 8u) {
-        const u32 tile = (n_steps - base < 8u) ? (n_steps - base) : 8u;
-        for (u32 t = 0u; t < tile; ++t) {
-            const int32_t key_idx = dense ? int32_t(base + t) : __ldg(idx_row + base + t);
-            const bool ok = (key_idx >= 0 && u32(key_idx) < seq_len);
-            if (tid == t) s_valid[t] = ok ? 1u : 0u;
-            if (ok) {
-                const u16* __restrict__ kv_row = kv_cache + u64(key_idx) * 512u;
-                const float val = nc_bf16_to_f32(__ldg(kv_row + tid));
-                if (tid < 256u) s_k[t][tid] = val;
-                else s_v[t][tid - 256u] = val;
-            }
-        }
-        __syncthreads();
-
-        if (h < args.n_heads) {
-            for (u32 t = 0u; t < tile; ++t) {
-                if (s_valid[t] == 0u) continue;
-                float dot = 0.0f;
-                #pragma unroll
-                for (u32 c = 0u; c < 8u; ++c) dot = fmaf(qr[c], s_k[t][c * 32u + lane], dot);
-                const float score = nc_warp_sum_all(dot) * args.scale;
-                const float m_new = fmaxf(m_max, score);
-                const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
-                const float p = expf(score - m_new);
-                l_sum = l_sum * alpha + p;
-                m_max = m_new;
-                #pragma unroll
-                for (u32 c = 0u; c < 8u; ++c) acc[c] = fmaf(p, s_v[t][c * 32u + lane], acc[c] * alpha);
-            }
-        }
-        __syncthreads();
-    }
-
-    if (h < args.n_heads) {
-        const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-        float* __restrict__ out_ptr = out + (u64(row) * u64(args.n_heads) + u64(h)) * 256u;
-        #pragma unroll
-        for (u32 c = 0u; c < 8u; ++c) out_ptr[c * 32u + lane] = acc[c] * inv_l;
-    }
+    const auto* kv_cache = reinterpret_cast<const u16*>(kv_ptrs[rm.sess_idx]);
+    nc_mqa_sharedkv(args.n_heads, args.topk, args.scale, seq_len, false,
+                    q, kv_cache, topk_indices, out, nullptr);
 }
 
 // K-tiled Exact Cauchy-Schwarz Q4 target LM head screening for up to 16 rows in ONE
@@ -7207,6 +7173,7 @@ extern "C" __global__ void __launch_bounds__(256) kernel_nemochonk_lm_head_q2_re
     const float* __restrict__ x,
     const u16* __restrict__ w_bf16,
     const u32* __restrict__ cand_ids,
+    const uint4* __restrict__ noise,
     float* __restrict__ part_val,
     int32_t* __restrict__ part_idx
 ) {
@@ -7249,6 +7216,7 @@ extern "C" __global__ void __launch_bounds__(256) kernel_nemochonk_lm_head_q2_re
         }
         acc = nc_warp_sum(acc);
         if (lane == 0u && isfinite(acc)) {
+            acc = nc_draft_score(acc, noise[row], v);
             if (best_i < 0 || acc > best_v || (acc == best_v && int32_t(v) < best_i)) {
                 best_v = acc;
                 best_i = int32_t(v);
@@ -9238,3 +9206,161 @@ extern "C" __global__ void __launch_bounds__(256) kernel_nemochonk_abliterate_pr
         }
     }
 }
+
+// Lossless decode shadow. One warp packs a 256-weight tile into 384 bytes
+// plus a bias word. The low byte stays intact, the high byte contributes its
+// sign and three exponent bits. If any exponent falls outside the window the
+// decoder uses the original BF16 tile, which prefill needs in any case.
+extern "C" __global__ void kernel_nemochonk_pack12(
+    u32 tiles, const u16* __restrict__ w, u32* __restrict__ packed
+) {
+    const u32 tile = blockIdx.x * 8u + threadIdx.x / 32u;
+    if (tile >= tiles) return;
+    const u32 lane = threadIdx.x % 32u;
+    const uint4 v = reinterpret_cast<const uint4*>(w)[tile * 32u + lane];
+    const u32 words[4] = {v.x, v.y, v.z, v.w};
+    u32 lo = 127u, hi = 0u;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const u32 a = (words[i] >> 8u) & 127u;
+        const u32 b = (words[i] >> 24u) & 127u;
+        lo = min(lo, min(a, b));
+        hi = max(hi, max(a, b));
+    }
+    lo = __reduce_min_sync(0xffffffffu, lo);
+    hi = __reduce_max_sync(0xffffffffu, hi);
+    if (!lane) packed[tiles * 96u + tile] = hi - lo <= 7u ? lo * 0x01000100u : 0u;
+    if (hi - lo > 7u || lo == 0u) return;
+    u32* p = packed + tile * 96u;
+    reinterpret_cast<uint2*>(p)[lane] = make_uint2(
+        __byte_perm(v.x, v.y, 0x6420), __byte_perm(v.z, v.w, 0x6420));
+    const u32 a = __byte_perm(v.x, v.y, 0x7531) - lo * 0x01010101u;
+    const u32 b = __byte_perm(v.z, v.w, 0x7531) - lo * 0x01010101u;
+    p[64u + lane] = a | ((b & 0x07070707u) << 3u) | ((b & 0x80808080u) >> 1u);
+}
+
+// Optional signed INT8 with one symmetric scale per output channel. Bias
+// the stored byte by 128 for an exact integer-to-float conversion in GEMV.
+extern "C" __global__ void kernel_nemochonk_pack8(
+    u32 dim, const u16* __restrict__ w, u32* __restrict__ packed
+) {
+    const u32 row = blockIdx.x;
+    const u32 tid = threadIdx.x;
+    const u16* src = w + u64(row) * dim;
+    u8* dest = reinterpret_cast<u8*>(packed) + u64(row) * dim;
+    float m = 0.f;
+    for (u32 i = tid; i < dim; i += blockDim.x) m = fmaxf(m, fabsf(nc_bf16_to_f32(src[i])));
+    __shared__ float peaks[8];
+    m = nc_warp_max_all(m);
+    if (!(tid & 31u)) peaks[tid / 32u] = m;
+    __syncthreads();
+    const float scale = nc_warp_max_all(peaks[tid & 7u]) / 127.f;
+    if (!tid) packed[gridDim.x * (dim / 4u) + row] = __float_as_uint(scale);
+    for (u32 i = tid; i < dim; i += blockDim.x) {
+        const int q = scale > 0.f ? __float2int_rn(nc_bf16_to_f32(src[i]) / scale) : 0;
+        dest[i] = u8(128 + q);
+    }
+}
+
+__device__ __forceinline__ uint4 nc_unpack12(
+    const u16* w, const u32* packed, u32 tiles, u32 tile, u32 lane
+) {
+    const u32 bias = packed[tiles * 96u + tile];
+    if (!bias) return reinterpret_cast<const uint4*>(w)[tile * 32u + lane];
+    const u32* p = packed + tile * 96u;
+    const uint2 lo = reinterpret_cast<const uint2*>(p)[lane];
+    const u32 hi = p[64u + lane];
+    const u32 a = hi & 0x87878787u;
+    const u32 b = ((hi & 0x38383838u) >> 3u) | ((hi & 0x40404040u) << 1u);
+    return make_uint4(__byte_perm(lo.x, a, 0x5140) + bias, __byte_perm(lo.x, a, 0x7362) + bias,
+                      __byte_perm(lo.y, b, 0x5140) + bias, __byte_perm(lo.y, b, 0x7362) + bias);
+}
+
+// Match the lane mapping, FMA order and warp tree of nc_bf16_v8_dot. At
+// 16 rows, two output channels per warp amortize the activation loads across
+// both channels. Four such warps keep the same eight outputs per block.
+template<int N, bool Int8>
+__device__ __forceinline__ void nc_packed_linear(
+    nc_args_linear_split6 args, const float* x, const u16* w, const u32* packed,
+    float* o0, float* o1, float* o2, float* o3, float* o4, float* o5
+) {
+    constexpr int P = N > 4 ? 2 : 1;
+    const u32 dim = args.in_dim;
+    const u32 width = args.d0 + args.d1 + args.d2 + args.d3 + args.d4 + args.d5;
+    const u32 first = blockIdx.x * 8u + (threadIdx.x / 32u) * P;
+    if (first >= width) return;
+    const u32 lane = threadIdx.x % 32u;
+    const u32 tiles = dim / 256u;
+    float sums[P][N] = {};
+    #pragma unroll 1
+    for (u32 j = 0; j < tiles; ++j) {
+        float vals[P][8];
+        #pragma unroll
+        for (int m = 0; m < P; ++m) {
+            // Duplicate the last channel in an odd tail. Only live channels store.
+            const u32 tile = min(first + m, width - 1u) * tiles + j;
+            if (Int8) {
+                const uint2 raw = reinterpret_cast<const uint2*>(packed)[tile * 32u + lane];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const u32 byte = ((i < 4 ? raw.x : raw.y) >> (8 * (i % 4))) & 255u;
+                    vals[m][i] = __uint_as_float(0x4b000000u | byte) - 8388736.f;
+                }
+            } else {
+                const uint4 raw = nc_unpack12(w, packed, tiles * width, tile, lane);
+                const u32 words[4] = {raw.x, raw.y, raw.z, raw.w};
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    vals[m][i] = nc_bf16_to_f32(u16(words[i / 2] >> (16 * (i % 2))));
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < N; ++r) {
+            if (N == 4 && r >= args.rows) continue;
+            // Avoid a branch per FMA chain in the large unrolled tile.
+            const u32 src_row = min(u32(r), args.rows - 1u);
+            const float4* src = reinterpret_cast<const float4*>(x + src_row * dim + j * 256u + lane * 8u);
+            const float4 a = __ldg(src), b = __ldg(src + 1);
+            const float act[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                #pragma unroll
+                for (int m = 0; m < P; ++m) sums[m][r] = fmaf(act[i], vals[m][i], sums[m][r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int m = 0; m < P; ++m) {
+        const u32 row = first + m;
+        if (row >= width) break;
+        float* dst;
+        u32 stride;
+        u32 col = row;
+        if (col < args.d0) { dst = o0; stride = args.d0; }
+        else if ((col -= args.d0) < args.d1) { dst = o1; stride = args.d1; }
+        else if ((col -= args.d1) < args.d2) { dst = o2; stride = args.d2; }
+        else if ((col -= args.d2) < args.d3) { dst = o3; stride = args.d3; }
+        else if ((col -= args.d3) < args.d4) { dst = o4; stride = args.d4; }
+        else { col -= args.d4; dst = o5; stride = args.d5; }
+        const float scale = Int8 ? __uint_as_float(packed[width * (dim / 4u) + row]) : 1.f;
+        #pragma unroll
+        for (int r = 0; r < N; ++r) {
+            if (N == 4 && r >= args.rows) continue;
+            const float value = nc_warp_sum(sums[m][r]);
+            if (!lane && r < args.rows) dst[r * stride + col] = value * scale;
+        }
+    }
+}
+
+#define NC_PACKED_LINEAR(NAME, N, INT8, THREADS) \
+extern "C" __global__ void __launch_bounds__(THREADS) NAME( \
+    nc_args_linear_split6 args, const float* x, const u16* w, const u32* pack, \
+    float* o0, float* o1, float* o2, float* o3, float* o4, float* o5) { \
+    nc_packed_linear<N, INT8>(args, x, w, pack, o0, o1, o2, o3, o4, o5); \
+}
+NC_PACKED_LINEAR(kernel_nemochonk_linear_p12, 4, false, 256)
+NC_PACKED_LINEAR(kernel_nemochonk_linear_i8, 4, true, 256)
+NC_PACKED_LINEAR(kernel_nemochonk_linear_p12_b16, 16, false, 128)
+NC_PACKED_LINEAR(kernel_nemochonk_linear_i8_b16, 16, true, 128)
+#undef NC_PACKED_LINEAR

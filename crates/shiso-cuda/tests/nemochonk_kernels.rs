@@ -64,6 +64,7 @@ macro_rules! nemochonk_cases {
 }
 
 nemochonk_cases!(
+    decode_projection_packing,
     wide_residual_matches_oracle,
     norms_linear_and_argmax_match_oracle,
     gdp_kernels_match_oracle,
@@ -1787,32 +1788,54 @@ fn lm_head_q4_greedy_and_q2_draft_match_bf16_oracle() {
     let part_val = shiso_core::alloc(&backend, 32 * 4).expect("pv");
     let part_idx = shiso_core::alloc(&backend, 32 * 4).expect("pi");
     let step_tokens = upload_u32(&backend, &[0u32, 0u32]);
-    ops::lm_head_q2_draft(
-        backend.as_ref(),
-        LmScreenArgs {
-            rows: 1,
-            vocab,
-            in_dim,
-            has_suppressed: 1,
-        },
-        1,
-        &LmHeadQ2DraftViews {
-            x: x_dev.slice(0, u64::from(in_dim) * 4).expect("x0"),
-            w_bf16: w_dev.view(),
-            q2: q2.view(),
-            s2: s2.view(),
-            suppressed_mask: mask_dev.view(),
-            cand_ids: cand_ids.view(),
-            part_val: part_val.view(),
-            part_idx: part_idx.view(),
-            step_tokens: step_tokens.view(),
-        },
-    )
-    .expect("q2 draft");
-    let step_out = read_i32(&backend, &step_tokens, 2);
-    assert_eq!(
-        step_out[1], want_sup[0],
-        "Q1 draft 512-candidate refinement should match exact row-0 top-1 on 8K vocab"
+    let run_draft = |words: [u32; 4]| {
+        let noise = upload_u32(&backend, &words);
+        ops::lm_head_q2_draft(
+            backend.as_ref(),
+            LmScreenArgs {
+                rows: 1,
+                vocab,
+                in_dim,
+                has_suppressed: 1,
+            },
+            1,
+            &LmHeadQ2DraftViews {
+                noise: noise.view(),
+                x: x_dev.slice(0, u64::from(in_dim) * 4).expect("x0"),
+                w_bf16: w_dev.view(),
+                q2: q2.view(),
+                s2: s2.view(),
+                suppressed_mask: mask_dev.view(),
+                cand_ids: cand_ids.view(),
+                part_val: part_val.view(),
+                part_idx: part_idx.view(),
+                step_tokens: step_tokens.view(),
+            },
+        )
+        .expect("q2 draft");
+        read_i32(&backend, &step_tokens, 2)[1]
+    };
+    let greedy = run_draft([0; 4]);
+    assert_eq!(greedy, want_sup[0]);
+    let logits = read_f32(&backend, &logits_ref, (rows * vocab) as usize);
+    let mut ids: Vec<u32> = read_i32(&backend, &cand_ids, DRAFT_Q2_SCREEN_BLOCKS as usize)
+        .into_iter()
+        .filter_map(|id| u32::try_from(id).ok().filter(|&i| i < vocab))
+        .collect();
+    ids.sort_unstable();
+    let values: Vec<_> = ids.iter().map(|&id| logits[id as usize]).collect();
+    let params = shiso_core::SamplingParams::neutral();
+    let mut changed = false;
+    for pos in 94400..94416 {
+        let want =
+            shiso_engine::keyed_sample_ids(&values, &ids, &params, 0x1234_5678_0000_0009, pos);
+        let got = run_draft([9, 0x1234_5678, pos, params.temperature.to_bits()]);
+        assert_eq!(got.cast_unsigned(), want.get(), "position {pos}");
+        changed |= got != greedy;
+    }
+    assert!(
+        changed,
+        "sampled proposals must follow the seed and position"
     );
 }
 
@@ -3255,6 +3278,11 @@ fn batched_lm_head_q4_and_q1_match_oracle() {
         let pidx_b =
             shiso_core::alloc(&backend, u64::from(rows * ARGMAX_STAGE1_BLOCKS) * 4).expect("pib");
         let toks_b = shiso_core::alloc(&backend, u64::from(rows * 2) * 4).expect("tb");
+        let mut hints = [0u32; 16];
+        for (i, row) in hints.chunks_exact_mut(4).enumerate().skip(1) {
+            row.copy_from_slice(&[42, 0, 200 + i as u32, 1.0f32.to_bits()]);
+        }
+        let noise = upload_u32(&backend, &hints);
         ops::lm_head_q1_draft_batch(
             backend.as_ref(),
             LmScreenArgs {
@@ -3265,6 +3293,7 @@ fn batched_lm_head_q4_and_q1_match_oracle() {
             },
             rows,
             &LmHeadQ1DraftBatchViews {
+                noise: noise.view(),
                 x: x_d.view(),
                 w_bf16: w_d.view(),
                 q1: q1.view(),
@@ -3309,6 +3338,7 @@ fn batched_lm_head_q4_and_q1_match_oracle() {
                 },
                 1,
                 &LmHeadQ2DraftViews {
+                    noise: noise.slice(u64::from(r) * 16, 16).expect("noise row"),
                     x: x_d
                         .slice(u64::from(r * dim) * 4, u64::from(dim) * 4)
                         .expect("xr"),
@@ -5636,6 +5666,79 @@ fn real_checkpoint_cuda_text_mtp_and_vision_smoke() {
         "MTP spec_k=3 greedy sequence must match non-speculative decode_batch bit-for-bit"
     );
     eprintln!("real checkpoint greedy tokens (12, spec_k=3 == base): {spec_tokens:?}");
+
+    // Compare the accelerated pure-temperature path with drawing from the
+    // full, unfiltered logits. Include different keys and temperatures in
+    // the same batch, a suppressed likely token, and a graph replay.
+    use shiso_core::model::{BlockStep, DraftHint, KeptDrafts, SamplingParams};
+    let suppressed = [base_tokens[1]];
+    model.suppress_tokens(&suppressed).expect("suppress");
+    for count in [1usize, 4] {
+        let mut full = Vec::new();
+        let mut compact = Vec::new();
+        for i in 0..count {
+            let hint = DraftHint {
+                key: 0xf123_4567_89ab_cdef + i as u64,
+                sampling: SamplingParams {
+                    temperature: [1.0, 0.5, 0.8, 1.25][i],
+                    ..SamplingParams::neutral()
+                },
+            };
+            for steps in [&mut full, &mut compact] {
+                let session = model.open_session().expect("open sampling session");
+                let first = read_pick(&backend, model.prefill_last(session, &prompt).expect("prefill"));
+                steps.push(BlockStep { session, first, hint, proposal: &[] });
+            }
+        }
+        let mut positions = vec![prompt.len() as u32 + 1; count];
+        let mut saw_subset = false;
+        for _ in 0..4 {
+            let mut reference = model.verify_blocks(&full).expect("verify").expect("full rows");
+            let mut kept = Vec::new();
+            for (i, step) in full.iter().enumerate() {
+                kept.push(KeptDrafts { session: step.session, accepted: i as u32 });
+            }
+            model.settle_blocks(&kept).expect("settle full");
+            let mut actual = model.verify_keyed_blocks(&compact, &positions)
+                .expect("verify keyed").expect("keyed blocks");
+            for i in 0..count {
+                assert_eq!(reference[i].drafts, actual[i].drafts);
+                let hint = full[i].hint;
+                for r in 0..=reference[i].drafts.len() {
+                    let position = positions[i] + r as u32;
+                    let row = reference[i].row_mut(r);
+                    shiso_engine::suppress(row, &suppressed);
+                    let expected = shiso_engine::keyed_sample(row, &hint.sampling, hint.key, position);
+                    let got = if let Some(top) = actual[i].tops.get(r) {
+                        saw_subset = true;
+                        let ids: Vec<_> = top.ids.iter().map(|id| id.get()).collect();
+                        assert!(ids.windows(2).all(|w| w[0] < w[1]));
+                        for (&id, &value) in ids.iter().zip(&top.values) {
+                            assert_eq!(value.to_bits(), row[id as usize].to_bits());
+                        }
+                        shiso_engine::keyed_sample_ids(&top.values, &ids, &hint.sampling, hint.key, position)
+                    } else {
+                        let row = actual[i].row_mut(r);
+                        shiso_engine::suppress(row, &suppressed);
+                        shiso_engine::keyed_sample(row, &hint.sampling, hint.key, position)
+                    };
+                    assert_eq!(got, expected, "keyed draw session {i}, position {position}");
+                    if r == i {
+                        full[i].first = got;
+                        compact[i].first = got;
+                    }
+                }
+                positions[i] += 1 + kept[i].accepted;
+                kept[i].session = compact[i].session;
+            }
+            model.settle_blocks(&kept).expect("settle compact");
+        }
+        assert!(saw_subset, "must exercise compact draws at C={count}");
+        for step in full.iter().chain(&compact) {
+            model.close_session(step.session).expect("close");
+        }
+    }
+    model.suppress_tokens(&[]).expect("clear suppression");
 
     // 3. Native vision tower + multimodal prefill if checkpoint declares vision_encoder.
     if has_vision {

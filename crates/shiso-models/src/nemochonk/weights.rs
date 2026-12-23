@@ -499,6 +499,7 @@ pub struct WideConnWeights {
 /// Gated DeltaProduct mixer weights for one block.
 #[derive(Debug)]
 pub struct GdpWeights {
+    pub(crate) decode_in: Option<ops::DecodeProjection>,
     /// Stacked input projections `BF16 [q_dim + k_dim + v_dim + v_out + nh + nb, dim]`.
     pub w_in: DeviceBuffer,
     /// Byte offsets `(start, len)` for `[wq, wk, wv, wo_gate, w_decay, w_beta]` inside `w_in`.
@@ -666,7 +667,7 @@ pub struct BlockWeights {
 }
 
 /// Compact GPU shadows of `lm_head` built once at load time for exact 2-stage
-/// Cauchy-Schwarz target greedy argmax (`q4`/`s4`/`err_norm`) and fast 2-bit
+/// Cauchy-Schwarz target greedy argmax (`q4`/`s4`/`err_norm`) and fast 1-bit
 /// speculative draft screening (`q2`/`s2`).
 #[derive(Debug)]
 pub struct LmHeadShadows {
@@ -676,15 +677,16 @@ pub struct LmHeadShadows {
     pub s4: DeviceBuffer,
     /// Exact per-row Cauchy-Schwarz L2 residual error norms (`F32 [vocab]`).
     pub err_norm: DeviceBuffer,
-    /// 2-bit per-64-block draft screening shadow (`U8 [vocab, dim / 4]`).
+    /// 1-bit draft screening shadow (`U8 [vocab, dim / 8]`).
     pub q2: DeviceBuffer,
-    /// 2-bit FP16 block scales (`U16 [vocab, dim / 64]`).
+    /// FP16 draft row scales (`U16 [vocab]`).
     pub s2: DeviceBuffer,
 }
 
 /// All device-resident weights for the NemoChonk text trunk.
 #[derive(Debug)]
 pub struct NemoChonkWeights {
+    pub(crate) decode_head: Option<ops::DecodeProjection>,
     /// Token embedding table (`BF16 [vocab_size, dim]`).
     pub tok_embeddings: DeviceBuffer,
     /// Folded transformer blocks (`0..cfg.blocks.len()`).
@@ -695,11 +697,88 @@ pub struct NemoChonkWeights {
     pub final_norm: DeviceBuffer,
     /// LM head projection (`BF16 [vocab_size, dim]`), or `None` when tied.
     pub output: Option<DeviceBuffer>,
-    /// Optional 4-bit / 2-bit LM head screening shadows packed on device at load.
+    /// Optional 4-bit / 1-bit LM head screening shadows packed on device at load.
     pub lm_shadows: Option<LmHeadShadows>,
 }
 
 impl NemoChonkWeights {
+    pub(crate) fn pack_decode(
+        &mut self,
+        backend: &Arc<dyn Backend>,
+        dim: u32,
+        packing: ops::DecodePacking,
+    ) -> CoreResult<()> {
+        use ops::{DecodePacking, DecodeProjection};
+        if packing == DecodePacking::Original {
+            return Ok(());
+        }
+        let int8 = packing == DecodePacking::Int8;
+        let has = |name| {
+            backend
+                .max_block_threads(shiso_core::KernelRef::new(ops::MODULE, name))
+                .is_some()
+        };
+        if !dim.is_multiple_of(256)
+            || !has("kernel_nemochonk_pack12")
+            || !has("kernel_nemochonk_linear_p12")
+            || !has("kernel_nemochonk_linear_p12_b16")
+            || (int8
+                && (!has("kernel_nemochonk_pack8")
+                    || !has("kernel_nemochonk_linear_i8")
+                    || !has("kernel_nemochonk_linear_i8_b16")))
+        {
+            return if int8 {
+                Err(CoreError::Unsupported {
+                    what: "INT8 decode projections",
+                    backend: "nemochonk",
+                })
+            } else {
+                Ok(())
+            };
+        }
+        let bytes = self
+            .blocks
+            .iter()
+            .filter_map(|b| match &b.mixer {
+                MixerWeights::Gdp(g) => Some(g.w_in.len()),
+                MixerWeights::SparseMqa(_) => None,
+            })
+            .sum::<u64>()
+            + self.lm_head().len();
+        // Keep the original matrices for prefill. Optional shadows must leave
+        // room for vision, KV growth, and long-prompt scratch allocations.
+        if !int8
+            && backend
+                .memory_info()
+                .is_none_or(|m| m.free < bytes + (16 << 30))
+        {
+            return Ok(());
+        }
+        for block in &mut self.blocks {
+            if let MixerWeights::Gdp(g) = &mut block.mixer {
+                g.decode_in = Some(DecodeProjection::pack(
+                    backend,
+                    MemTag::WeightsRecurrent,
+                    g.w_in.view(),
+                    dim,
+                    int8,
+                )?);
+            }
+        }
+        self.decode_head = Some(DecodeProjection::pack(
+            backend,
+            MemTag::WeightsHead,
+            self.lm_head(),
+            dim,
+            false,
+        )?);
+        tracing::info!(
+            ?packing,
+            "packed recurrent projections and lossless output head for decode"
+        );
+        Ok(())
+    }
+
     /// Returns the LM head weight view (falling back to `tok_embeddings` if tied).
     #[must_use]
     pub fn lm_head(&self) -> shiso_core::DeviceView<'_> {
@@ -807,6 +886,7 @@ fn load_block(
             )?;
             let w_in_slices = compute_bf16_slices([q_dim, k_dim, v_dim, v_out, nh, nb], d);
             MixerWeights::Gdp(Box::new(GdpWeights {
+                decode_in: None,
                 w_in,
                 w_in_slices,
                 q_conv1d: dir.upload(
@@ -1288,6 +1368,7 @@ pub(crate) fn load_weights_with_scratch(
     }
 
     Ok(NemoChonkWeights {
+        decode_head: None,
         tok_embeddings,
         blocks,
         final_read_logit,

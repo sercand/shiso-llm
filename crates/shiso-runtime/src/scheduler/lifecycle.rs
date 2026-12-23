@@ -893,6 +893,17 @@ impl SeqSlot {
     /// that ignored the hint could produce - is taken over the row rebuilt
     /// from the entries with every other id out of reach, and said out loud.
     pub(crate) fn choose_top(&mut self, top: &shiso_core::model::RowTop, vocab: usize) -> TokenId {
+        self.choose_candidates(top, vocab, false)
+    }
+
+    /// A keyed verification can certify a subset for one specific draw
+    /// even if the sequence has no top-k filter.
+    pub(crate) fn choose_candidates(
+        &mut self,
+        top: &shiso_core::model::RowTop,
+        vocab: usize,
+        certified: bool,
+    ) -> TokenId {
         let (ids, values): (Vec<u32>, Vec<f32>) = top
             .ids
             .iter()
@@ -902,7 +913,7 @@ impl SeqSlot {
             .unzip();
         let keyed = self.rule == DrawRule::Keyed;
         let (params, _) = self.draw();
-        let exact = params.is_greedy() && !ids.is_empty()
+        let exact = (certified || params.is_greedy()) && !ids.is_empty()
             || params
                 .top_k
                 .is_some_and(|k| usize::try_from(k.get()).is_ok_and(|k| k <= ids.len()));

@@ -40,7 +40,8 @@ use shiso_core::{
 };
 use shiso_engine::ckpt::{CommitOpts, Frontier, PageId, ResumeInfo, SaveOutcome, source_of};
 use shiso_engine::{
-    CacheStats, CkptConfig, CkptOptions, KvCache, PersistRefusal, PumpReport, Reason,
+    CacheStats, CkptConfig, CkptOptions, EngineOptions, KvCache, KvCheck, KvFit, PersistRefusal,
+    PoolCost, PumpReport, Reason,
 };
 
 use super::ckpt::{
@@ -883,6 +884,42 @@ impl Scratch {
     }
 }
 
+/// Residency, cache and projection choices at model load.
+#[derive(Debug, Clone, Copy)]
+pub struct LoadOptions {
+    /// Routed expert storage.
+    pub residency: super::Residency,
+    /// Prefix cache sizing.
+    pub cache: NemoChonkCacheOpts,
+    /// Decode matrix representation.
+    pub packing: ops::DecodePacking,
+    /// Optional share of device memory to fit the prefix cache pool to once
+    /// weights and scratch are resident; overrides [`NemoChonkCacheOpts::pool_pages`].
+    pub kv_fit: Option<KvFit>,
+    /// Optional memory check for an explicit [`NemoChonkCacheOpts::pool_pages`]
+    /// count when [`LoadOptions::kv_fit`] is `None`.
+    pub kv_check: Option<KvCheck>,
+}
+
+/// Computes the per-page, per-session and fixed checkpoint byte costs used to
+/// size or check the prefix-cache pool against device memory.
+fn pool_cost(
+    page_layout: PageLayout,
+    blob_layout: BlobLayout,
+    context_capacity: u32,
+    ckpt_slots: u32,
+) -> PoolCost {
+    let initial_kv_cap = u64::from(context_capacity.clamp(1, INITIAL_KV_CAP));
+    let row_bytes = page_layout.page_bytes / u64::from(PAGE_TOKENS);
+    PoolCost {
+        page_bytes: page_layout.page_bytes,
+        session_bytes: blob_layout
+            .ckpt_bytes
+            .saturating_add(initial_kv_cap.saturating_mul(row_bytes)),
+        fixed_bytes: u64::from(ckpt_slots).saturating_mul(blob_layout.ckpt_bytes),
+    }
+}
+
 /// Loaded NemoChonk model executing on a [`Backend`].
 #[derive(Debug)]
 pub struct NemoChonkModel {
@@ -1041,6 +1078,41 @@ impl NemoChonkModel {
         policy: super::Residency,
         cache_opts: NemoChonkCacheOpts,
     ) -> CoreResult<Self> {
+        Self::load_configured(
+            backend,
+            dir,
+            config,
+            ctx,
+            spec_k,
+            LoadOptions {
+                residency: policy,
+                cache: cache_opts,
+                packing: ops::DecodePacking::Lossless,
+                kv_fit: None,
+                kv_check: None,
+            },
+        )
+    }
+
+    /// Loads with explicit cache, residency and decode projection choices.
+    ///
+    /// # Errors
+    /// Returns configuration, checkpoint, allocation or backend errors.
+    pub fn load_configured(
+        backend: Arc<dyn Backend>,
+        dir: &Path,
+        config: NemoChonkConfig,
+        ctx: u32,
+        spec_k: u32,
+        options: LoadOptions,
+    ) -> CoreResult<Self> {
+        let LoadOptions {
+            residency: policy,
+            cache: mut cache_opts,
+            packing,
+            kv_fit,
+            kv_check,
+        } = options;
         if ctx == 0 {
             return Err(CoreError::InvalidValue {
                 key: "ctx",
@@ -1077,7 +1149,7 @@ impl NemoChonkModel {
         let checkpoint_fingerprint = st_dir.checkpoint_fingerprint(&config);
         st_dir.configure(&backend, &config, spec_k > 0, policy)?;
         let mut load_scratch = LoadScratch::default();
-        let weights = load_weights_with_scratch(&backend, &st_dir, &config, &mut load_scratch)?;
+        let mut weights = load_weights_with_scratch(&backend, &st_dir, &config, &mut load_scratch)?;
         let (mtp, gdp_snaps) = if spec_k > 0 {
             let drafter = NemoChonkMtpDrafter::load_with_scratch(
                 Arc::clone(&backend),
@@ -1103,6 +1175,9 @@ impl NemoChonkModel {
             .blocks
             .iter()
             .any(|b| matches!(&b.ffn, FfnWeights::Moe { weights: m, .. } if m.bank.compacted().is_some()));
+        if !has_streaming_bank || packing == ops::DecodePacking::Int8 {
+            weights.pack_decode(&backend, config.dim, packing)?;
+        }
         let context_capacity = ctx.min(config.max_position_embeddings);
         let info = ModelInfo {
             context_capacity,
@@ -1133,8 +1208,28 @@ impl NemoChonkModel {
             compact_moe,
             caps,
             checkpoint_fingerprint,
+            int8_decode: packing == ops::DecodePacking::Int8,
             backend_numerics: backend.numerics_id(),
         };
+        let scratch = Scratch::alloc_for(&backend, &config, 16)?;
+        // Fit or check the KV pool after weights and scratch are resident so
+        // `gpu_memory_utilization` sizes the pool from what is actually left.
+        let mut engine_opts = EngineOptions::new();
+        engine_opts.ctx = context_capacity;
+        engine_opts.kv_pool_pages = cache_opts.pool_pages;
+        engine_opts.kv_ckpt_slots = cache_opts.ckpt_slots;
+        engine_opts.kv_fit = kv_fit;
+        engine_opts.kv_check = kv_check;
+        engine_opts.fit_pool(
+            backend.as_ref(),
+            pool_cost(
+                page_layout,
+                blob_layout,
+                context_capacity,
+                cache_opts.ckpt_slots,
+            ),
+        )?;
+        cache_opts.pool_pages = engine_opts.kv_pool_pages;
         let (cache, page_arena, ckpt_options) = open_kv_cache(
             &backend,
             &config,
@@ -1144,7 +1239,6 @@ impl NemoChonkModel {
             cache_opts,
             None,
         )?;
-        let scratch = Scratch::alloc_for(&backend, &config, 16)?;
         tracing::info!(
             blocks = config.blocks.len(),
             gdp_blocks = config.num_gdp_blocks,
@@ -1652,19 +1746,7 @@ impl NemoChonkModel {
                         .verify_logits
                         .as_ref()
                         .expect("allocated by ensure_verify_cap");
-                    fast_linear(
-                        self.backend.as_ref(),
-                        self.caps,
-                        LinearArgs {
-                            rows,
-                            in_dim: d,
-                            out_dim: self.config.vocab_size,
-                        },
-                        self.scratch.final_hidden_all.view(),
-                        self.scratch.x_bf16.view(),
-                        self.weights.lm_head(),
-                        verify_logits.view(),
-                    )?;
+                    self.verify_head(rows, verify_logits.view())?;
                     if mask_suppressed
                         && let Some((sup_buf, n_sup)) = &self.suppressed
                         && *n_sup > 0
@@ -1680,12 +1762,61 @@ impl NemoChonkModel {
                             verify_logits.view(),
                         )?;
                     }
-                    self.run_argmax(rows, verify_logits.view(), verify_picks.view())?;
+                    if mask_suppressed {
+                        self.run_argmax(rows, verify_logits.view(), verify_picks.view())?;
+                    }
                 }
             }
             ForwardMode::PrefillNoLogits => {}
         }
         Ok(())
+    }
+
+    fn verify_head(&self, rows: u32, out: DeviceView<'_>) -> CoreResult<()> {
+        let d = self.config.dim;
+        let vocab = self.config.vocab_size;
+        let x = self.scratch.final_hidden_all.view();
+        if rows <= V8_BATCH_MAX_ROWS
+            && let Some(pack) = &self.weights.decode_head
+        {
+            return ops::decode_split6(
+                self.backend.as_ref(),
+                LinearSplit6Args {
+                    rows,
+                    in_dim: d,
+                    d0: vocab,
+                    d1: 0,
+                    d2: 0,
+                    d3: 0,
+                    d4: 0,
+                    d5: 0,
+                },
+                x,
+                self.weights.lm_head(),
+                Some(pack),
+                &Split6Views {
+                    o0: out,
+                    o1: out,
+                    o2: out,
+                    o3: out,
+                    o4: out,
+                    o5: out,
+                },
+            );
+        }
+        fast_linear(
+            self.backend.as_ref(),
+            self.caps,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: vocab,
+            },
+            x,
+            self.scratch.x_bf16.view(),
+            self.weights.lm_head(),
+            out,
+        )
     }
 
     fn run_argmax(
@@ -1950,19 +2081,7 @@ impl NemoChonkModel {
                         .verify_logits
                         .as_ref()
                         .expect("allocated by ensure_verify_cap");
-                    fast_linear(
-                        self.backend.as_ref(),
-                        self.caps,
-                        LinearArgs {
-                            rows,
-                            in_dim: d,
-                            out_dim: self.config.vocab_size,
-                        },
-                        self.scratch.final_hidden_all.view(),
-                        self.scratch.x_bf16.view(),
-                        self.weights.lm_head(),
-                        verify_logits.view(),
-                    )?;
+                    self.verify_head(rows, verify_logits.view())?;
                     if mask_suppressed
                         && let Some((sup_buf, n_sup)) = &self.suppressed
                         && *n_sup > 0
@@ -1978,7 +2097,9 @@ impl NemoChonkModel {
                             verify_logits.view(),
                         )?;
                     }
-                    self.run_argmax(rows, verify_logits.view(), verify_picks.view())?;
+                    if mask_suppressed {
+                        self.run_argmax(rows, verify_logits.view(), verify_picks.view())?;
+                    }
                 }
             }
         }
@@ -2584,19 +2705,7 @@ impl NemoChonkModel {
                     .verify_picks
                     .as_ref()
                     .expect("allocated by ensure_verify_cap");
-                fast_linear(
-                    self.backend.as_ref(),
-                    self.caps,
-                    LinearArgs {
-                        rows: total_rows,
-                        in_dim: d,
-                        out_dim: self.config.vocab_size,
-                    },
-                    self.scratch.final_hidden_all.view(),
-                    self.scratch.x_bf16.view(),
-                    self.weights.lm_head(),
-                    verify_logits.view(),
-                )?;
+                self.verify_head(total_rows, verify_logits.view())?;
                 if mask_suppressed
                     && let Some((sup_buf, n_sup)) = &self.suppressed
                     && *n_sup > 0
@@ -2612,7 +2721,9 @@ impl NemoChonkModel {
                         verify_logits.view(),
                     )?;
                 }
-                self.run_argmax(total_rows, verify_logits.view(), verify_picks.view())?;
+                if mask_suppressed {
+                    self.run_argmax(total_rows, verify_logits.view(), verify_picks.view())?;
+                }
             }
         }
         Ok(())
@@ -3274,7 +3385,7 @@ fn run_gdp(
     let nb = nh * g.num_householder;
 
     if rows <= v8_row_limit(caps) && caps.linear_v8 {
-        ops::linear_bf16_split6(
+        ops::decode_split6(
             backend,
             LinearSplit6Args {
                 rows,
@@ -3288,6 +3399,7 @@ fn run_gdp(
             },
             scratch.normed.view(),
             w.w_in.view(),
+            w.decode_in.as_ref(),
             &Split6Views {
                 o0: scratch.gdp_q_raw.view(),
                 o1: scratch.gdp_k_raw.view(),
@@ -4229,7 +4341,7 @@ fn run_sparse_mqa(
     let scale = (cfg.head_dim as f32).powf(-0.5);
     let max_keys = seq_len_max.min(dsa.topk);
     if caps.mqa_sharedkv && rows <= 4 && cfg.n_heads == 16 && cfg.head_dim == 256 {
-        ops::mqa_fp8_attn_sharedkv(
+        ops::mqa_sharedkv_splitk(
             backend,
             MqaSharedKvArgs {
                 rows,
@@ -4241,11 +4353,16 @@ fn run_sparse_mqa(
                 pos_offset: 0,
                 scale,
             },
-            scratch.mqa_q.view(),
-            st.kv_cache.view(),
-            scratch.idx_topk.view(),
-            scratch.pos_dev.view(),
-            scratch.mqa_attn_out.view(),
+            ops::MqaPositions::Single(scratch.pos_dev.view()),
+            true,
+            &MqaSplitkViews {
+                q: scratch.mqa_q.view(),
+                kv_cache: st.kv_cache.view(),
+                topk_indices: scratch.idx_topk.view(),
+                partial_acc: scratch.mqa_splitk_acc.view(),
+                partial_ml: scratch.mqa_splitk_ml.view(),
+                out: scratch.mqa_attn_out.view(),
+            },
         )?;
     } else if caps.prefill_fast && rows > 4 && cfg.n_heads == 16 && cfg.head_dim == 256 {
         ops::mqa_fp8_attn_tc_prefill(
@@ -5493,7 +5610,7 @@ fn run_gdp_batched(
     let nb = nh * g.num_householder;
 
     if rows <= v8_row_limit(caps) && caps.linear_v8 {
-        ops::linear_bf16_split6(
+        ops::decode_split6(
             backend,
             LinearSplit6Args {
                 rows,
@@ -5507,6 +5624,7 @@ fn run_gdp_batched(
             },
             scratch.normed.view(),
             w.w_in.view(),
+            w.decode_in.as_ref(),
             &Split6Views {
                 o0: scratch.gdp_q_raw.view(),
                 o1: scratch.gdp_k_raw.view(),
@@ -6273,6 +6391,30 @@ fn run_sparse_mqa_batched(
             kv_ptrs,
             scratch.idx_topk.view(),
             scratch.mqa_attn_out.view(),
+        )?;
+    } else if caps.mqa_sharedkv && rows <= 4 && cfg.head_dim == 256 && cfg.n_heads <= 16 {
+        ops::mqa_sharedkv_splitk(
+            backend,
+            MqaSharedKvArgs {
+                rows,
+                n_heads: cfg.n_heads,
+                head_dim: cfg.head_dim,
+                pos0: 0,
+                topk: dsa.topk,
+                use_pos_dev: 0,
+                pos_offset: 0,
+                scale,
+            },
+            ops::MqaPositions::Batch(row_meta),
+            true,
+            &MqaSplitkViews {
+                q: scratch.mqa_q.view(),
+                kv_cache: kv_ptrs,
+                topk_indices: scratch.idx_topk.view(),
+                partial_acc: scratch.mqa_splitk_acc.view(),
+                partial_ml: scratch.mqa_splitk_ml.view(),
+                out: scratch.mqa_attn_out.view(),
+            },
         )?;
     } else if cfg.head_dim == 256 && cfg.n_heads <= 16 {
         ops::mqa_fp8_attn_sharedkv_batch(
@@ -7622,6 +7764,7 @@ impl Speculating for NemoChonkModel {
             .as_mut()
             .expect("checked above")
             .draft_block(&DraftBlockDesc {
+                hint: DraftHint::greedy(),
                 session,
                 first,
                 depth,
@@ -7765,6 +7908,7 @@ impl Speculating for NemoChonkModel {
                 .as_mut()
                 .expect("checked above")
                 .draft_block(&DraftBlockDesc {
+                    hint,
                     session,
                     first,
                     depth,
@@ -7989,6 +8133,7 @@ impl Speculating for NemoChonkModel {
             .as_mut()
             .expect("checked above")
             .draft_blocks_batch(&DraftBlocksBatchDesc {
+                hints: None,
                 sessions: steps,
                 depth,
                 tok_embeddings: self.weights.tok_embeddings.view(),
@@ -8077,6 +8222,157 @@ impl Speculating for NemoChonkModel {
 
     /// `None` when MTP is not loaded or the backend lacks cross-session batched kernels.
     fn verify_blocks(&mut self, steps: &[BlockStep<'_>]) -> CoreResult<Option<Vec<VerifiedBlock>>> {
+        self.verify_sessions(steps, None)
+    }
+
+    /// None leaves ordinary verification in charge of filtered sampling.
+    fn verify_keyed_blocks(
+        &mut self,
+        steps: &[BlockStep<'_>],
+        positions: &[u32],
+    ) -> CoreResult<Option<Vec<VerifiedBlock>>> {
+        if positions.len() != steps.len() {
+            return Err(CoreError::ShapeMismatch {
+                field: "draw positions",
+                expected: steps.len() as u64,
+                got: positions.len() as u64,
+            });
+        }
+        if !self.caps.lm_head_screen
+            || self.weights.lm_shadows.is_none()
+            || self.info.vocab < 4096
+            || (self.draft_depth + 1) as usize * steps.len() > Q4_BATCH_MAX_ROWS as usize
+            || steps.iter().any(|step| {
+                let p = step.hint.sampling;
+                !(p.temperature > 0.0
+                    && p.temperature.is_finite()
+                    && p.temperature.recip().is_finite())
+                    || p.top_k.is_some()
+                    || p.top_p < 1.0
+                    || !p.top_p.is_finite()
+                    || p.min_p != 0.0
+            })
+        {
+            return Ok(None);
+        }
+        self.verify_sessions(steps, Some(positions))
+    }
+
+    fn settle_blocks(&mut self, kept: &[KeptDrafts]) -> CoreResult<()> {
+        let pending = self
+            .pending_verify_batch
+            .take()
+            .ok_or(CoreError::Unsupported {
+                what: "settle_blocks without a preceding verify_blocks",
+                backend: "nemochonk",
+            })?;
+        if kept.len() != pending.entries.len()
+            || kept
+                .iter()
+                .zip(&pending.entries)
+                .any(|(k, e)| k.session != e.session)
+        {
+            return Err(CoreError::Unsupported {
+                what: "settle_blocks sessions do not match verify_blocks in order",
+                backend: "nemochonk",
+            });
+        }
+        let accepted_counts: Vec<u32> = kept.iter().map(|k| k.accepted).collect();
+        self.commit_verified_prefixes_batched(&pending.entries, &accepted_counts)
+    }
+}
+
+impl NemoChonkModel {
+    /// None requests the full target logits for an unusually broad set
+    /// of candidates. All rows must be available before any are consumed.
+    fn keyed_candidates(
+        &self,
+        steps: &[BlockStep<'_>],
+        positions: &[u32],
+        drafts: &[Vec<TokenId>],
+    ) -> CoreResult<Option<Vec<VerifiedBlock>>> {
+        use shiso_core::model::RowTop;
+        // Keep the download bounded even when the distribution is diffuse.
+        // The full rows are still available in verify_logits.
+        const CAP: usize = 128;
+        const STRIDE: usize = 2 + 2 * CAP;
+        const _: () = assert!(STRIDE <= TARGET_Q4_SURVIVOR_CAP as usize);
+        let mut hints = Vec::new();
+        for ((step, &pos), tokens) in steps.iter().zip(positions).zip(drafts) {
+            let key = step.hint.key.to_le_bytes();
+            let inv = step.hint.sampling.temperature.recip();
+            for offset in 0..=tokens.len() {
+                hints.push([
+                    u32::from_le_bytes(key[..4].try_into().expect("low word")),
+                    u32::from_le_bytes(key[4..].try_into().expect("high word")),
+                    pos.saturating_add(offset as u32),
+                    inv.to_bits(),
+                ]);
+            }
+        }
+        let rows = hints.len();
+        let logits = self.scratch.verify_logits.as_ref().expect("verify scratch").view();
+        if let Some((sup_buf, n)) = &self.suppressed && *n > 0 {
+            ops::suppress_logits_f32(
+                self.backend.as_ref(),
+                SuppressArgs {rows: rows as u32, vocab: self.config.vocab_size, n_suppressed: *n},
+                sup_buf.view(),
+                logits,
+            )?;
+        }
+        // Greedy screening and temperature sampling never run together.
+        let hint_buf = self.scratch.lm_ub.slice(0, rows as u64 * 16)?;
+        self.backend.copy_h2d(hint_buf, cast_slice(&hints))?;
+        let out = self.scratch.lm_survivors.slice(0, (rows * STRIDE * 4) as u64)?;
+        ops::lm_draw_candidates(
+            self.backend.as_ref(),
+            ops::LmCollectArgs {
+                rows: rows as u32,
+                vocab: self.config.vocab_size,
+                cap: CAP as u32,
+                in_dim: self.config.dim,
+            },
+            logits, hint_buf, out,
+        )?;
+        let mut compact = vec![0u32; rows * STRIDE];
+        self.backend.sync()?;
+        self.backend
+            .copy_d2h(out, bytemuck::cast_slice_mut(&mut compact))?;
+        let mut data = compact.chunks_exact_mut(STRIDE);
+        let mut blocks = Vec::with_capacity(steps.len());
+        for tokens in drafts {
+            let mut tops = Vec::with_capacity(1 + tokens.len());
+            for row in data.by_ref().take(1 + tokens.len()) {
+                let count = row[0] as usize;
+                if !(1..=CAP).contains(&count) {
+                    return Ok(None);
+                }
+                // Collection uses atomics. Restore the sampler's first-ID
+                // tie break regardless of the order in which CTAs ran.
+                let pairs: &mut [[u32; 2]] = bytemuck::cast_slice_mut(&mut row[2..2 + count * 2]);
+                pairs.sort_unstable_by_key(|pair| pair[0]);
+                let (ids, values) = pairs
+                    .iter()
+                    .map(|&[id, bits]| (TokenId::new(id), f32::from_bits(bits)))
+                    .unzip();
+                tops.push(RowTop { ids, values });
+            }
+            blocks.push(VerifiedBlock {
+                drafts: tokens.clone(),
+                logits: Vec::new(),
+                vocab: self.config.vocab_size as usize,
+                tops,
+            });
+        }
+        Ok(Some(blocks))
+    }
+
+    /// None when MTP or a required batched kernel is unavailable.
+    fn verify_sessions(
+        &mut self,
+        steps: &[BlockStep<'_>],
+        positions: Option<&[u32]>,
+    ) -> CoreResult<Option<Vec<VerifiedBlock>>> {
         let depth = self.draft_depth;
         if depth == 0 || self.mtp.is_none() {
             return Ok(None);
@@ -8087,7 +8383,7 @@ impl Speculating for NemoChonkModel {
             });
             return Ok(Some(Vec::new()));
         }
-        if steps.len() == 1 {
+        if steps.len() == 1 && positions.is_none() {
             let st = steps[0];
             let Some(block) = self.verify_block(st.session, st.first, st.hint, st.proposal)? else {
                 return Ok(None);
@@ -8107,7 +8403,7 @@ impl Speculating for NemoChonkModel {
         }
 
         let session_ids: Vec<SessionId> = steps.iter().map(|s| s.session).collect();
-        if !self.can_batch_sessions(&session_ids) {
+        if steps.len() > 1 && !self.can_batch_sessions(&session_ids) {
             return Ok(None);
         }
 
@@ -8136,6 +8432,7 @@ impl Speculating for NemoChonkModel {
             .as_mut()
             .expect("checked above")
             .draft_blocks_batch(&DraftBlocksBatchDesc {
+                hints: Some(steps),
                 sessions: &draft_pairs,
                 depth,
                 tok_embeddings: self.weights.tok_embeddings.view(),
@@ -8173,7 +8470,18 @@ impl Speculating for NemoChonkModel {
         let all_greedy = steps.iter().all(|s| s.hint.sampling.is_greedy());
         let mut verified_blocks = Vec::with_capacity(steps.len());
 
-        if all_greedy && self.caps.lm_head_screen && self.weights.lm_shadows.is_some() {
+        if let Some(positions) = positions {
+            if let [(session, block)] = spans.as_slice() {
+                self.forward_tokens(
+                    *session, block, ForwardMode::VerifyAllRows { mask_suppressed: false },
+                )?;
+            } else {
+                self.forward_blocks_batched(&spans, BatchedForwardMode::VerifyLogits {mask_suppressed: false})?;
+            }
+            if let Some(compact) = self.keyed_candidates(steps, positions, &drafts_per_sess)? {
+                verified_blocks = compact;
+            }
+        } else if all_greedy && self.caps.lm_head_screen && self.weights.lm_shadows.is_some() {
             self.forward_blocks_batched(&spans, BatchedForwardMode::VerifyGreedyQ4)?;
             let picks = self.read_verify_picks_with_fallback(total_rows)?;
             for (s_idx, drafts) in drafts_per_sess.iter().enumerate() {
@@ -8207,25 +8515,27 @@ impl Speculating for NemoChonkModel {
                     mask_suppressed: false,
                 },
             )?;
-            let total_floats = total_rows * vocab;
-            let total_bytes = (total_floats * 4) as u64;
+        }
+        if verified_blocks.is_empty() {
             let verify_logits = self
                 .scratch
                 .verify_logits
                 .as_ref()
                 .expect("allocated by forward_blocks_batched");
-            let mut all_logits = vec![0.0f32; total_floats];
+            // Read directly into each session's block. At four sessions a
+            // second copy would move another 16 MiB every verification.
             self.backend.sync()?;
-            self.backend.copy_d2h(
-                verify_logits.slice(0, total_bytes)?,
-                bytemuck::cast_slice_mut(&mut all_logits),
-            )?;
             for (s_idx, drafts) in drafts_per_sess.iter().enumerate() {
                 let start = (row_starts[s_idx] as usize) * vocab;
                 let len = (1 + drafts.len()) * vocab;
+                let mut logits = vec![0.0f32; len];
+                self.backend.copy_d2h(
+                    verify_logits.slice((start * 4) as u64, (len * 4) as u64)?,
+                    bytemuck::cast_slice_mut(&mut logits),
+                )?;
                 verified_blocks.push(VerifiedBlock {
                     drafts: drafts.clone(),
-                    logits: all_logits[start..start + len].to_vec(),
+                    logits,
                     vocab,
                     tops: Vec::new(),
                 });
@@ -8246,29 +8556,6 @@ impl Speculating for NemoChonkModel {
             .collect();
         self.pending_verify_batch = Some(PendingVerifyBatch { entries });
         Ok(Some(verified_blocks))
-    }
-
-    fn settle_blocks(&mut self, kept: &[KeptDrafts]) -> CoreResult<()> {
-        let pending = self
-            .pending_verify_batch
-            .take()
-            .ok_or(CoreError::Unsupported {
-                what: "settle_blocks without a preceding verify_blocks",
-                backend: "nemochonk",
-            })?;
-        if kept.len() != pending.entries.len()
-            || kept
-                .iter()
-                .zip(&pending.entries)
-                .any(|(k, e)| k.session != e.session)
-        {
-            return Err(CoreError::Unsupported {
-                what: "settle_blocks sessions do not match verify_blocks in order",
-                backend: "nemochonk",
-            });
-        }
-        let accepted_counts: Vec<u32> = kept.iter().map(|k| k.accepted).collect();
-        self.commit_verified_prefixes_batched(&pending.entries, &accepted_counts)
     }
 }
 
@@ -8613,5 +8900,49 @@ impl shiso_engine::Checkpointed for NemoChonkModel {
         }
         tracing::info!(stored, "nemochonk shutdown sweep complete");
         stored
+    }
+}
+
+#[cfg(test)]
+mod pool_cost_tests {
+    use shiso_core::MemoryInfo;
+
+    use super::*;
+
+    #[test]
+    fn kv_fit_fills_remaining_share_past_default_1m_pool() {
+        let mut cfg = NemoChonkConfig::from_json_str(super::super::config::tests::MINIMAL_PARAMS)
+            .expect("parse minimal config");
+        cfg.dim = 3072;
+        cfg.num_gdp_blocks = 32;
+        cfg.num_mqa_blocks = 8;
+        let page_layout = PageLayout::for_model(&cfg, 1, 1024, 132);
+        let blob_layout = BlobLayout::for_model(&cfg, true);
+        let cost = pool_cost(page_layout, blob_layout, 1_048_576, 16);
+
+        assert_eq!(cost.page_bytes, 1_647_616);
+        assert_eq!(cost.fixed_bytes, 16 * blob_layout.ckpt_bytes);
+        assert_eq!(
+            cost.session_bytes,
+            blob_layout.ckpt_bytes + u64::from(INITIAL_KV_CAP) * 6436
+        );
+
+        let gib = 1u64 << 30;
+        let info = MemoryInfo {
+            total: 122 * gib,
+            free: 49 * gib,
+        };
+        // 0.85 * 122 GiB = 103.7 GiB; in_use = 73 GiB; 30.7 GiB left before
+        // sessions (~0.31 GiB), ckpts (~0.47 GiB), and reserve (6.11 GiB) =>
+        // ~23.8 GiB -> ~15,500 pages (~3.97M tokens, well past the old 4096-page cap).
+        let reserve = (3 * gib) + 3_339_231_232;
+        let fit = KvFit::new(0.85, 4, reserve).expect("valid fit");
+        let pages = fit
+            .pool_pages(info, cost, 1_048_576)
+            .expect("fits at least one 1M context");
+        assert!(
+            pages > 15_000,
+            "expected ~15.5k pages (~4M tokens), got {pages}"
+        );
     }
 }

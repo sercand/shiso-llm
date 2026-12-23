@@ -70,7 +70,9 @@ impl FastCaps {
                 && has("kernel_nemochonk_linear_bf16_split6")
                 && has("kernel_nemochonk_linear_bf16_split4")
                 && has("kernel_nemochonk_linear_bf16_split2"),
-            mqa_sharedkv: has("kernel_nemochonk_mqa_fp8_attn_sharedkv")
+            mqa_sharedkv: has("kernel_nemochonk_mqa_sharedkv_splitk")
+                && has("kernel_nemochonk_mqa_splitk_reduce")
+                && has("kernel_nemochonk_mqa_fp8_attn_sharedkv")
                 && has("kernel_nemochonk_mqa_bf16_attn_sharedkv")
                 && has("kernel_nemochonk_mqa_fp8_kv_write_dpos")
                 && has("kernel_nemochonk_mqa_bf16_kv_write_dpos")
@@ -78,6 +80,8 @@ impl FastCaps {
             argmax_2stage: has("kernel_nemochonk_argmax_f32_stage1")
                 && has("kernel_nemochonk_argmax_f32_stage2"),
             lm_head_screen: has("kernel_nemochonk_lm_head_pack_shadows")
+                && has("kernel_nemochonk_lm_draw_max")
+                && has("kernel_nemochonk_lm_draw_collect")
                 && has("kernel_nemochonk_lm_head_prep_rows")
                 && has("kernel_nemochonk_lm_head_q4_screen")
                 && has("kernel_nemochonk_lm_head_q4_anchor")
@@ -164,7 +168,7 @@ pub const FP8_MQA_KV_ROW_BYTES: u64 = 528;
 pub const BF16_MQA_KV_ROW_BYTES: u64 = 1024;
 
 /// Default split-K factor used for long-context Sparse MQA decode passes.
-pub const MQA_SPLITK_SPLITS: u32 = 8;
+pub const MQA_SPLITK_SPLITS: u32 = 32;
 
 /// Sequence length threshold above which multi-block parallel radix top-k is used.
 pub const IDX_TOPK_MULTIBLOCK_MIN_SEQ: u32 = 16_384;
@@ -1734,6 +1738,71 @@ pub fn mqa_bf16_attn(
     )
 }
 
+/// Position source for a cooperative split-K attention pass.
+#[derive(Clone, Copy, Debug)]
+pub enum MqaPositions<'a> {
+    /// Single session. Graph replay can read the start position from this scalar.
+    Single(DeviceView<'a>),
+    /// Per-row session indices and absolute positions. The KV view is a
+    /// table of device pointers, one per session.
+    Batch(DeviceView<'a>),
+}
+
+/// Share each key across heads and reduce independent ranges of the key list.
+///
+/// # Errors
+/// Returns an error for an unsupported launch shape or backend failure.
+pub fn mqa_sharedkv_splitk(
+    backend: &dyn Backend,
+    args: MqaSharedKvArgs,
+    positions: MqaPositions<'_>,
+    fp8: bool,
+    views: &MqaSplitkViews<'_>,
+) -> CoreResult<()> {
+    if !(1..=4).contains(&args.rows) || !(1..=16).contains(&args.n_heads) || args.head_dim != 256 {
+        return Err(CoreError::InvalidValue {
+            key: "mqa_sharedkv_splitk",
+            value: format!("unsupported shape {args:?}"),
+        });
+    }
+    let (batch, pos) = match positions {
+        MqaPositions::Single(view) => (0u32, view),
+        MqaPositions::Batch(view) => (1u32, view),
+    };
+    let splits = MQA_SPLITK_SPLITS;
+    let format = u32::from(fp8);
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_sharedkv_splitk"),
+        &LaunchArgs::new(
+            Extent3::new(args.rows, splits, 1),
+            Extent3::linear(512),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Bytes(bytes_of(&format)),
+                KernelArg::Bytes(bytes_of(&batch)),
+                KernelArg::Buffer(pos),
+                KernelArg::Buffer(views.q),
+                KernelArg::Buffer(views.kv_cache),
+                KernelArg::Buffer(views.topk_indices),
+                KernelArg::Buffer(views.partial_acc),
+                KernelArg::Buffer(views.partial_ml),
+            ],
+        ),
+    )?;
+    mqa_splitk_reduce(
+        backend,
+        MqaSplitkReduceArgs {
+            rows: args.rows,
+            n_heads: args.n_heads,
+            head_dim: args.head_dim,
+            splits,
+        },
+        views.partial_acc,
+        views.partial_ml,
+        views.out,
+    )
+}
+
 /// Split-K Sparse/dense MQA attention over 528-byte FP8 KV cache rows + reduction.
 ///
 /// # Errors
@@ -2461,9 +2530,9 @@ pub struct LmHeadPackViews<'a> {
     pub s4_out: DeviceView<'a>,
     /// Destination exact per-row `(||w - w_hat||_2, ||w_hat||_2)` norms (`F32 [vocab, 2]`).
     pub err_norm_out: DeviceView<'a>,
-    /// Destination 2-bit draft shadow weights (`[vocab, in_dim / 4]`).
+    /// Destination 1-bit draft shadow weights (`[vocab, in_dim / 8]`).
     pub q2_out: DeviceView<'a>,
-    /// Destination 2-bit FP16 block scales (`[vocab, in_dim / 64]`).
+    /// Destination FP16 draft row scales (`[vocab]`).
     pub s2_out: DeviceView<'a>,
 }
 
@@ -2505,13 +2574,15 @@ pub struct LmHeadQ4GreedyViews<'a> {
 /// Buffer views for [`lm_head_q2_draft`].
 #[derive(Debug)]
 pub struct LmHeadQ2DraftViews<'a> {
+    /// Per-row keyed draw hint (key low/high words, position, temperature bits).
+    pub noise: DeviceView<'a>,
     /// Input hidden row (`F32 [1, in_dim]`).
     pub x: DeviceView<'a>,
     /// Exact BF16 LM head (`BF16 [vocab, in_dim]`).
     pub w_bf16: DeviceView<'a>,
-    /// 2-bit shadow weights (`U8 [vocab, in_dim / 4]`).
+    /// 1-bit shadow weights (`U8 [vocab, in_dim / 8]`).
     pub q2: DeviceView<'a>,
-    /// 2-bit FP16 scales (`U16 [vocab, in_dim / 64]`).
+    /// FP16 row scales (`U16 [vocab]`).
     pub s2: DeviceView<'a>,
     /// Optional suppressed-token bitmask (`U32 [vocab.div_ceil(32)]`).
     pub suppressed_mask: DeviceView<'a>,
@@ -3000,7 +3071,7 @@ pub fn moe_mxfp4_w2_colmajor_sparse(
     )
 }
 
-/// Packs 4-bit Cauchy-Schwarz and 2-bit draft LM head shadows from BF16 `output.weight`.
+/// Packs 4-bit Cauchy-Schwarz and 1-bit draft LM head shadows from BF16 `output.weight`.
 ///
 /// # Errors
 ///
@@ -3201,6 +3272,7 @@ pub fn lm_head_q2_draft(
                 KernelArg::Buffer(views.x),
                 KernelArg::Buffer(views.w_bf16),
                 KernelArg::Buffer(views.cand_ids),
+                KernelArg::Buffer(views.noise),
                 KernelArg::Buffer(views.part_val),
                 KernelArg::Buffer(views.part_idx),
             ],
@@ -3695,6 +3767,8 @@ pub struct GdpRecBatchViews<'a> {
 /// Buffer views for [`lm_head_q1_draft_batch`].
 #[derive(Debug)]
 pub struct LmHeadQ1DraftBatchViews<'a> {
+    /// Per-row keyed draw hint (key low/high words, position, temperature bits).
+    pub noise: DeviceView<'a>,
     /// Input hidden rows (`F32 [rows, in_dim]`).
     pub x: DeviceView<'a>,
     /// Exact BF16 LM head (`BF16 [vocab, in_dim]`).
@@ -4060,6 +4134,7 @@ pub fn lm_head_q1_draft_batch(
                 KernelArg::Buffer(views.x),
                 KernelArg::Buffer(views.w_bf16),
                 KernelArg::Buffer(views.cand_ids),
+                KernelArg::Buffer(views.noise),
                 KernelArg::Buffer(views.part_val),
                 KernelArg::Buffer(views.part_idx),
             ],
@@ -4793,4 +4868,159 @@ pub fn abliterate_project_f32(
             ],
         ),
     )
+}
+
+pub(crate) fn lm_draw_candidates(
+    backend: &dyn Backend,
+    args: LmCollectArgs,
+    logits: DeviceView<'_>,
+    hints: DeviceView<'_>,
+    out: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.fill_zero(out)?;
+    let params = [
+        KernelArg::Bytes(bytes_of(&args)),
+        KernelArg::Buffer(logits),
+        KernelArg::Buffer(hints),
+        KernelArg::Buffer(out),
+    ];
+    for (name, blocks) in [
+        ("kernel_nemochonk_lm_draw_max", 128),
+        ("kernel_nemochonk_lm_draw_collect", args.vocab.div_ceil(256)),
+    ] {
+        backend.run(
+            KernelRef::new(MODULE, name),
+            &LaunchArgs::new(
+                Extent3::new(blocks, args.rows, 1),
+                Extent3::linear(256),
+                &params,
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// Projection storage for small decode and verification passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodePacking {
+    /// Use the original BF16 matrices for every pass.
+    Original,
+    /// Accelerate small passes with a bit-exact twelve-bit shadow when memory permits.
+    Lossless,
+    /// Quantize recurrent input projections to signed eight-bit weights for decode.
+    Int8,
+}
+
+/// A decode-only projection, paired with the BF16 matrix retained for prefill.
+#[derive(Debug)]
+pub(crate) struct DecodeProjection {
+    buffer: shiso_core::DeviceBuffer,
+    int8: bool,
+}
+
+impl DecodeProjection {
+    /// Packs a matrix whose rows contain a whole number of 256-element tiles.
+    ///
+    /// # Errors
+    /// Returns an error for invalid dimensions, insufficient memory or kernel failure.
+    pub(crate) fn pack(
+        backend: &std::sync::Arc<dyn Backend>,
+        tag: shiso_core::MemTag,
+        w: DeviceView<'_>,
+        dim: u32,
+        int8: bool,
+    ) -> CoreResult<Self> {
+        let invalid = || CoreError::InvalidValue {
+            key: "decode_projection",
+            value: format!("invalid input width {dim} for {} bytes", w.len()),
+        };
+        if dim == 0
+            || !dim.is_multiple_of(256)
+            || w.is_empty()
+            || !w.len().is_multiple_of(u64::from(dim) * 2)
+        {
+            return Err(invalid());
+        }
+        let elements = u32::try_from(w.len() / 2).map_err(|_| invalid())?;
+        let rows = elements / dim;
+        let tiles = elements / 256;
+        let (kernel, count, grid, bytes) = if int8 {
+            (
+                "kernel_nemochonk_pack8",
+                dim,
+                rows,
+                u64::from(elements) + 4 * u64::from(rows),
+            )
+        } else {
+            (
+                "kernel_nemochonk_pack12",
+                tiles,
+                tiles.div_ceil(8),
+                u64::from(tiles) * 388,
+            )
+        };
+        let buffer = shiso_core::alloc_tagged(backend, tag, bytes)?;
+        backend.run(
+            KernelRef::new(MODULE, kernel),
+            &LaunchArgs::new(
+                Extent3::linear(grid),
+                Extent3::linear(256),
+                &[
+                    KernelArg::Bytes(bytes_of(&count)),
+                    KernelArg::Buffer(w),
+                    KernelArg::Buffer(buffer.view()),
+                ],
+            ),
+        )?;
+        Ok(Self { buffer, int8 })
+    }
+
+    fn kernel(&self, rows: u32) -> Option<&'static str> {
+        match (self.int8, rows) {
+            (false, 1..=4) => Some("kernel_nemochonk_linear_p12"),
+            (false, 5..=16) => Some("kernel_nemochonk_linear_p12_b16"),
+            (true, 1..=4) => Some("kernel_nemochonk_linear_i8"),
+            (true, 5..=16) => Some("kernel_nemochonk_linear_i8_b16"),
+            _ => None,
+        }
+    }
+}
+
+/// Projects into six views using the packed matrix for supported row counts.
+///
+/// # Errors
+/// Propagates kernel launch errors.
+pub(crate) fn decode_split6(
+    backend: &dyn Backend,
+    args: LinearSplit6Args,
+    x: DeviceView<'_>,
+    w: DeviceView<'_>,
+    pack: Option<&DecodeProjection>,
+    outs: &Split6Views<'_>,
+) -> CoreResult<()> {
+    if let Some(pack) = pack
+        && let Some(kernel) = pack.kernel(args.rows)
+    {
+        let total = args.d0 + args.d1 + args.d2 + args.d3 + args.d4 + args.d5;
+        return backend.run(
+            KernelRef::new(MODULE, kernel),
+            &LaunchArgs::new(
+                Extent3::linear(total.div_ceil(8)),
+                Extent3::linear(if args.rows <= 4 { 256 } else { 128 }),
+                &[
+                    KernelArg::Bytes(bytes_of(&args)),
+                    KernelArg::Buffer(x),
+                    KernelArg::Buffer(w),
+                    KernelArg::Buffer(pack.buffer.view()),
+                    KernelArg::Buffer(outs.o0),
+                    KernelArg::Buffer(outs.o1),
+                    KernelArg::Buffer(outs.o2),
+                    KernelArg::Buffer(outs.o3),
+                    KernelArg::Buffer(outs.o4),
+                    KernelArg::Buffer(outs.o5),
+                ],
+            ),
+        );
+    }
+    linear_bf16_split6(backend, args, x, w, outs)
 }

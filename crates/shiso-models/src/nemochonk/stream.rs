@@ -91,12 +91,16 @@ impl ConsolidatedDir {
             Residency::Resident => return Ok(()),
             Residency::Auto { reserve, prefetch } => {
                 let bytes = self.shards.iter().map(|s| s.len() as u64).sum::<u64>();
-                if backend
-                    .memory_info()
-                    .is_some_and(|info| info.free >= bytes.saturating_add(reserve))
-                {
+                let available = backend.memory_info().map(|info| info.free);
+                let required = bytes.saturating_add(reserve);
+                if available.is_some_and(|free| free >= required) {
                     return Ok(());
                 }
+                tracing::warn!(
+                    available_mib = ?available.map(|free| free >> 20),
+                    required_mib = required >> 20,
+                    "insufficient confirmed memory for resident experts, streaming from disk will slow prefill and decode"
+                );
                 (m.num_experts, prefetch)
             }
             Residency::Stream { slots, prefetch } => {

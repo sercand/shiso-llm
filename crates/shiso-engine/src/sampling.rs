@@ -797,7 +797,19 @@ fn keyed_index(
     if top_k == 0 && top_p >= 1.0 && min_p == 0.0 {
         let mut best = (f32::NEG_INFINITY, 0usize);
         for (id, &l) in logits.iter().enumerate() {
-            let score = l * inv_t + noise(id);
+            // The largest keyed uniform is 1 - 2^-24, so its Gumbel is
+            // below 17. Below 0.99 it is under 5. Compare sums, not a
+            // difference, to preserve f32 rounding and first-id ties.
+            let scaled = l * inv_t;
+            if scaled + 17.0 <= best.0 {
+                continue;
+            }
+            let token = id_of(u32::try_from(id).unwrap_or(u32::MAX));
+            let u = keyed_uniform(key, position, token);
+            if scaled + 5.0 <= best.0 && u <= 0.99 {
+                continue;
+            }
+            let score = scaled - (-u.ln()).ln();
             if score > best.0 {
                 best = (score, id);
             }
@@ -809,6 +821,12 @@ fn keyed_index(
     // temperature-scaled units below the maximum carries under e^-40 of its
     // mass, which no nucleus below 1 and no min-p floor keeps.
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    if top_k == 0
+        && logits.len() >= 4096
+        && let Some(head) = concentrated_nucleus(logits, max, inv_t, top_p, min_p)
+    {
+        return keyed_winner(&head, inv_t, noise);
+    }
     let mut cands: Vec<(f32, u32)> = if top_k > 0 && top_k <= SCAN_TOP_K {
         scan_top_k(logits, top_k)
     } else if top_k > 0 {
@@ -851,14 +869,69 @@ fn keyed_index(
         let floor = f64::from(min_p) * weights.first().copied().unwrap_or(1.0);
         keep = keep.min(weights.iter().take_while(|&&w| w >= floor).count().max(1));
     }
+    keyed_winner(&cands[..keep], inv_t, noise)
+}
+
+fn keyed_winner(cands: &[(f32, u32)], inv_t: f32, noise: impl Fn(usize) -> f32) -> u32 {
     let mut best = (f32::NEG_INFINITY, cands.first().map_or(0, |c| c.1));
-    for &(l, id) in cands.iter().take(keep.max(1)) {
+    for &(l, id) in cands {
         let score = l * inv_t + noise(id as usize);
         if score > best.0 {
             best = (score, id);
         }
     }
     best.1
+}
+
+/// Try the high-logit end first, counting the entire eligible tail in the
+/// normalizer. Return None for a diffuse row or an ambiguous cutoff so the
+/// full sorted scan decides exactly the same boundary as before.
+fn concentrated_nucleus(
+    logits: &[f32],
+    max: f32,
+    inv_t: f32,
+    top_p: f32,
+    min_p: f32,
+) -> Option<Vec<(f32, u32)>> {
+    let mut head = Vec::new();
+    let mut total = 0.0f64;
+    for (i, &l) in logits.iter().enumerate() {
+        let scaled = (l - max) * inv_t;
+        if scaled > -40.0 {
+            total += f64::from(scaled).exp();
+            if scaled >= -12.0 {
+                if head.len() == 2048 {
+                    return None;
+                }
+                head.push((l, u32::try_from(i).ok()?));
+            }
+        }
+    }
+    // Summing n positive weights in a different order perturbs their sum
+    // by at most twice the usual n*epsilon relative bound. Leave additional
+    // room for the division and prefix sums on both paths.
+    let guard = 8.0 * f64::from(u32::try_from(logits.len()).ok()?) * f64::EPSILON;
+    head.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut cumulative = 0.0;
+    for (i, &(l, _)) in head.iter().enumerate() {
+        let weight = f64::from((l - max) * inv_t).exp();
+        if i > 0 && weight < f64::from(min_p) {
+            head.truncate(i);
+            return Some(head);
+        }
+        if top_p < 1.0 {
+            cumulative += weight / total;
+            let margin = cumulative - f64::from(top_p);
+            if margin.abs() <= guard {
+                return None;
+            }
+            if margin > 0.0 {
+                head.truncate(i + 1);
+                return Some(head);
+            }
+        }
+    }
+    None
 }
 
 /// The widest top-k [`scan_top_k`] answers; a wider one partitions the row.
@@ -918,6 +991,61 @@ pub(crate) fn keyed_uniform(key: u64, position: u32, id: u32) -> f32 {
 mod keyed_tests {
     use super::keyed_sample_ids;
     use super::scan_top_k;
+
+    #[test]
+    fn concentrated_nucleus_agrees_with_sorted_scan() {
+        let mut row: Vec<_> = (0..1024).map(|i| -((i * 79 % 101) as f32) / 4.0).collect();
+        let mut short = row.clone();
+        row.resize(262_144, f32::NEG_INFINITY);
+        for p in [
+            params(1.0, 0, 0.95),
+            params(0.65, 0, 0.8),
+            SamplingParams {
+                min_p: 0.02,
+                ..SamplingParams::neutral()
+            },
+        ] {
+            for pos in 0..8 {
+                assert_eq!(
+                    keyed_sample(&row, &p, 5, pos),
+                    keyed_sample(&short, &p, 5, pos)
+                );
+            }
+        }
+        short.fill(f32::NEG_INFINITY);
+        short[0] = 0.0;
+        short[1] = 0.0;
+        assert!(super::concentrated_nucleus(&short, 0.0, 1.0, 0.5, 0.0).is_none());
+        // Individually tiny tail entries collectively move the cutoff.
+        row.fill(-13.0);
+        row[0] = 0.0;
+        assert!(super::concentrated_nucleus(&row, 0.0, 1.0, 0.95, 0.0).is_none());
+    }
+
+    #[test]
+    fn bounded_gumbel_scan_matches_exhaustive_draws() {
+        let row: Vec<_> = (0..8192)
+            .map(|i| -((i * 137 % 1009) as f32) / 32.0)
+            .collect();
+        for temperature in [0.1, 0.7, 1.0, 2.0, 10.0] {
+            let p = SamplingParams {
+                temperature,
+                ..SamplingParams::neutral()
+            };
+            for pos in 0..32 {
+                let mut best = (f32::NEG_INFINITY, 0);
+                for (i, &l) in row.iter().enumerate() {
+                    let id = u32::try_from(i).expect("fixture index");
+                    let u = super::keyed_uniform(42, pos, id);
+                    let score = l * temperature.recip() - (-u.ln()).ln();
+                    if score > best.0 {
+                        best = (score, id);
+                    }
+                }
+                assert_eq!(keyed_sample(&row, &p, 42, pos).get(), best.1);
+            }
+        }
+    }
 
     #[test]
     fn largest_uniform_does_not_give_a_remote_token_infinite_noise() {

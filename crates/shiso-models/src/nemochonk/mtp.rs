@@ -174,6 +174,7 @@ struct MtpScratch {
     absorb_embeds: DeviceBuffer,
     absorb_hiddens: DeviceBuffer,
     step_token: DeviceBuffer,
+    draft_noise: DeviceBuffer,
     step_tokens: DeviceBuffer,
     pos_dev: DeviceBuffer,
     dummy_mask: DeviceBuffer,
@@ -289,6 +290,7 @@ impl MtpScratch {
             absorb_embeds: alloc_tagged(backend, tag, r * d * f32b)?,
             absorb_hiddens: alloc_tagged(backend, tag, r * d * f32b)?,
             step_token: alloc_tagged(backend, tag, 4)?,
+            draft_noise: alloc_tagged(backend, tag, r * u64::from(mtp.depth) * 16)?,
             step_tokens: alloc_tagged(backend, tag, u64::from(mtp.depth + 2) * 4)?,
             pos_dev: alloc_tagged(backend, tag, 4)?,
             dummy_mask,
@@ -401,8 +403,26 @@ pub(crate) struct NemoChonkMtpDrafter {
     sessions: HashMap<SessionId, MtpSessionState>,
 }
 
+// The MTP cache trails the target by one slot, and the scheduler has already
+// emitted `first`. Its next keyed draw is therefore at MTP position + 2.
+fn draft_noise(hint: shiso_core::DraftHint, pos: u32) -> [u32; 4] {
+    let key = hint.key.to_le_bytes();
+    let temperature = if hint.sampling.top_k.is_some_and(|k| k.get() == 1) {
+        0.0
+    } else {
+        hint.sampling.temperature
+    };
+    [
+        u32::from_le_bytes(key[..4].try_into().expect("low word")),
+        u32::from_le_bytes(key[4..].try_into().expect("high word")),
+        pos + 2,
+        temperature.to_bits(),
+    ]
+}
+
 /// Arguments for [`NemoChonkMtpDrafter::draft_block`].
 pub(crate) struct DraftBlockDesc<'a> {
+    pub(crate) hint: shiso_core::DraftHint,
     pub(crate) session: SessionId,
     pub(crate) first: TokenId,
     pub(crate) depth: u32,
@@ -415,6 +435,7 @@ pub(crate) struct DraftBlockDesc<'a> {
 
 /// Arguments for [`NemoChonkMtpDrafter::draft_blocks_batch`].
 pub(crate) struct DraftBlocksBatchDesc<'a> {
+    pub(crate) hints: Option<&'a [shiso_core::model::BlockStep<'a>]>,
     pub(crate) sessions: &'a [(SessionId, TokenId)],
     pub(crate) depth: u32,
     pub(crate) tok_embeddings: DeviceView<'a>,
@@ -949,11 +970,21 @@ impl NemoChonkMtpDrafter {
 
         let kv_cap = self.ensure_session_kv(desc.session, start_pos + effective_depth)?;
 
-        // Fast zero-mid-sync GPU-chained draft path using the 2-bit draft LM head
+        // Fast zero-mid-sync GPU-chained draft path using the 1-bit draft LM head
         // (and full CUDA Graph capture when sequence fits within `dsa.topk`).
         if self.caps.lm_head_screen
             && let Some(shadows) = desc.lm_shadows
         {
+            // Device data keeps graph replays independent of the request seed.
+            let noise: Vec<_> = (0..effective_depth)
+                .map(|step| draft_noise(desc.hint, start_pos + step))
+                .collect();
+            self.backend.copy_h2d(
+                self.scratch
+                    .draft_noise
+                    .slice(0, u64::from(effective_depth) * 16)?,
+                cast_slice(&noise),
+            )?;
             let first_raw = [desc.first.get()];
             self.backend.copy_h2d(
                 self.scratch.step_tokens.view().slice(0, 4)?,
@@ -1163,17 +1194,22 @@ impl NemoChonkMtpDrafter {
             || desc.lm_shadows.is_none()
         {
             let mut out = Vec::with_capacity(n_usize);
-            for &(session, first) in desc.sessions {
-                out.push(self.draft_block(&DraftBlockDesc {
-                    session,
-                    first,
-                    depth: desc.depth,
-                    tok_embeddings: desc.tok_embeddings,
-                    lm_head: desc.lm_head,
-                    lm_shadows: desc.lm_shadows,
-                    suppressed: desc.suppressed,
-                    suppressed_mask: desc.suppressed_mask,
-                })?);
+            for (i, &(session, first)) in desc.sessions.iter().enumerate() {
+                out.push(
+                    self.draft_block(&DraftBlockDesc {
+                        hint: desc
+                            .hints
+                            .map_or_else(shiso_core::DraftHint::greedy, |steps| steps[i].hint),
+                        session,
+                        first,
+                        depth: desc.depth,
+                        tok_embeddings: desc.tok_embeddings,
+                        lm_head: desc.lm_head,
+                        lm_shadows: desc.lm_shadows,
+                        suppressed: desc.suppressed,
+                        suppressed_mask: desc.suppressed_mask,
+                    })?,
+                );
             }
             return Ok(out);
         }
@@ -1187,6 +1223,22 @@ impl NemoChonkMtpDrafter {
         self.ensure_scratch(n)?;
         self.scratch
             .ensure_batch_cap(&self.backend, &self.mtp, self.weights.layers.len(), n, n)?;
+
+        let mut noise = Vec::new();
+        for step in 0..depth {
+            for (i, &pos) in start_positions.iter().enumerate() {
+                let hint = desc
+                    .hints
+                    .map_or_else(shiso_core::DraftHint::greedy, |steps| steps[i].hint);
+                noise.push(draft_noise(hint, pos + step));
+            }
+        }
+        self.backend.copy_h2d(
+            self.scratch
+                .draft_noise
+                .slice(0, u64::from(depth) * u64::from(n) * 16)?,
+            cast_slice(&noise),
+        )?;
 
         // Pack MTP KV + indexer K pointers for all layers and all `n` sessions in one call.
         let session_ids: Vec<SessionId> = desc.sessions.iter().map(|(s, _)| *s).collect();
@@ -1316,6 +1368,10 @@ impl NemoChonkMtpDrafter {
                     },
                     (step + 1) * n + done,
                     &LmHeadQ1DraftBatchViews {
+                        noise: self
+                            .scratch
+                            .draft_noise
+                            .slice(u64::from(step * n + done) * 16, u64::from(cr) * 16)?,
                         x: x_slice,
                         w_bf16: desc.lm_head,
                         q1: shadows.q2.view(),
@@ -2583,7 +2639,31 @@ impl NemoChonkMtpDrafter {
                 topk: dsa.topk,
                 scale,
             };
-            if dsa.fp8_kv_cache {
+            if self.caps.mqa_sharedkv && rows <= 4 {
+                ops::mqa_sharedkv_splitk(
+                    self.backend.as_ref(),
+                    MqaSharedKvArgs {
+                        rows,
+                        n_heads: self.cfg.n_heads,
+                        head_dim: self.cfg.head_dim,
+                        pos0: 0,
+                        topk: dsa.topk,
+                        use_pos_dev: 0,
+                        pos_offset: 0,
+                        scale,
+                    },
+                    ops::MqaPositions::Batch(row_meta),
+                    dsa.fp8_kv_cache,
+                    &MqaSplitkViews {
+                        q: self.scratch.mqa_q.view(),
+                        kv_cache: kv_ptrs,
+                        topk_indices: self.scratch.idx_topk.view(),
+                        partial_acc: self.scratch.mqa_splitk_acc.view(),
+                        partial_ml: self.scratch.mqa_splitk_ml.view(),
+                        out: self.scratch.mqa_attn_out.view(),
+                    },
+                )?;
+            } else if dsa.fp8_kv_cache {
                 ops::mqa_fp8_attn_sharedkv_batch(
                     self.backend.as_ref(),
                     attn_args,
@@ -2723,6 +2803,7 @@ impl NemoChonkMtpDrafter {
                 },
                 step + 1,
                 &LmHeadQ2DraftViews {
+                    noise: self.scratch.draft_noise.slice(u64::from(step) * 16, 16)?,
                     x: self.scratch.step_out_h.view(),
                     w_bf16: desc.lm_head,
                     q2: shadows.q2.view(),
@@ -3871,27 +3952,20 @@ impl NemoChonkMtpDrafter {
                 pos_offset,
                 scale,
             };
-            if dsa.fp8_kv_cache {
-                ops::mqa_fp8_attn_sharedkv(
-                    self.backend.as_ref(),
-                    shared_args,
-                    self.scratch.mqa_q.view(),
-                    kv_view,
-                    self.scratch.idx_topk.view(),
-                    self.scratch.pos_dev.view(),
-                    self.scratch.mqa_attn_out.view(),
-                )?;
-            } else {
-                ops::mqa_bf16_attn_sharedkv(
-                    self.backend.as_ref(),
-                    shared_args,
-                    self.scratch.mqa_q.view(),
-                    kv_view,
-                    self.scratch.idx_topk.view(),
-                    self.scratch.pos_dev.view(),
-                    self.scratch.mqa_attn_out.view(),
-                )?;
-            }
+            ops::mqa_sharedkv_splitk(
+                self.backend.as_ref(),
+                shared_args,
+                ops::MqaPositions::Single(self.scratch.pos_dev.view()),
+                dsa.fp8_kv_cache,
+                &MqaSplitkViews {
+                    q: self.scratch.mqa_q.view(),
+                    kv_cache: kv_view,
+                    topk_indices: self.scratch.idx_topk.view(),
+                    partial_acc: self.scratch.mqa_splitk_acc.view(),
+                    partial_ml: self.scratch.mqa_splitk_ml.view(),
+                    out: self.scratch.mqa_attn_out.view(),
+                },
+            )?;
         } else if rows <= 4 && max_keys >= 256 {
             let split_args = MqaAttnSplitkArgs {
                 rows,
