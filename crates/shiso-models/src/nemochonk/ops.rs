@@ -11,7 +11,7 @@
 use bytemuck::{Pod, Zeroable, bytes_of};
 use shiso_core::{
     Backend, CoreError, CoreResult, DeviceView, Extent3, GemmDType, GemmDesc, GemmOp,
-    GemmReduction, KernelArg, KernelRef, LaunchArgs,
+    GemmReduction, KernelArg, KernelRef, LaunchArgs, Mxfp8GemmDesc,
 };
 
 /// Kernel module name in `shiso-kernels`.
@@ -62,6 +62,12 @@ pub struct FastCaps {
     pub gdp_b1_replay: bool,
     /// Device-position DSA indexer scoring & radix top-k for unbounded >2K CUDA graphs.
     pub idx_dpos: bool,
+    /// Track B cuBLASLt MXFP8 dense prefill kernels (`pack_scales_lt`, `quantize_f32_to_mxfp8_lt`, `bf16_to_f32`).
+    pub prefill_mx8: bool,
+    /// Dense causal BQ=3 Flash-MQA prefill kernel (`cp.async L2::256B` + `exp2f` + `m16n8k16.f16`).
+    pub mqa_dense_bq3: bool,
+    /// FP16 Tensor-Core Split-K Decode MQA (`cp.async L2::256B` + `exp2f` + `m16n8k16.f16`).
+    pub mqa_tc_splitk: bool,
 }
 
 impl FastCaps {
@@ -171,6 +177,11 @@ impl FastCaps {
                 && has("kernel_nemochonk_gdp_flush_ssm_b1"),
             idx_dpos: has("kernel_nemochonk_idx_scores_dpos")
                 && has("kernel_nemochonk_idx_topk_dpos"),
+            prefill_mx8: has("kernel_nemochonk_pack_mxfp8_scales_lt")
+                && has("kernel_nemochonk_quantize_f32_to_mxfp8_lt")
+                && has("kernel_nemochonk_bf16_to_f32"),
+            mqa_dense_bq3: has("kernel_nemochonk_mqa_fp8_attn_dense_bq3"),
+            mqa_tc_splitk: has("kernel_nemochonk_mqa_sharedkv_fp8_tc_splitk"),
         }
     }
 }
@@ -1808,25 +1819,54 @@ pub fn mqa_sharedkv_splitk(
         MqaPositions::Batch(view) => (1u32, view),
     };
     let splits = MQA_SPLITK_SPLITS;
-    let format = u32::from(fp8);
-    backend.run(
-        KernelRef::new(MODULE, "kernel_nemochonk_mqa_sharedkv_splitk"),
-        &LaunchArgs::new(
-            Extent3::new(args.rows, splits, 1),
-            Extent3::linear(512),
-            &[
-                KernelArg::Bytes(bytes_of(&args)),
-                KernelArg::Bytes(bytes_of(&format)),
-                KernelArg::Bytes(bytes_of(&batch)),
-                KernelArg::Buffer(pos),
-                KernelArg::Buffer(views.q),
-                KernelArg::Buffer(views.kv_cache),
-                KernelArg::Buffer(views.topk_indices),
-                KernelArg::Buffer(views.partial_acc),
-                KernelArg::Buffer(views.partial_ml),
-            ],
-        ),
-    )?;
+    let use_fp8_tc = fp8
+        && args.n_heads == 16
+        && args.head_dim == 256
+        && backend
+            .max_block_threads(KernelRef::new(
+                MODULE,
+                "kernel_nemochonk_mqa_sharedkv_fp8_tc_splitk",
+            ))
+            .is_some();
+    if use_fp8_tc {
+        backend.run(
+            KernelRef::new(MODULE, "kernel_nemochonk_mqa_sharedkv_fp8_tc_splitk"),
+            &LaunchArgs::new(
+                Extent3::new(args.rows, splits, 1),
+                Extent3::linear(128),
+                &[
+                    KernelArg::Bytes(bytes_of(&args)),
+                    KernelArg::Bytes(bytes_of(&batch)),
+                    KernelArg::Buffer(pos),
+                    KernelArg::Buffer(views.q),
+                    KernelArg::Buffer(views.kv_cache),
+                    KernelArg::Buffer(views.topk_indices),
+                    KernelArg::Buffer(views.partial_acc),
+                    KernelArg::Buffer(views.partial_ml),
+                ],
+            ),
+        )?;
+    } else {
+        let format = u32::from(fp8);
+        backend.run(
+            KernelRef::new(MODULE, "kernel_nemochonk_mqa_sharedkv_splitk"),
+            &LaunchArgs::new(
+                Extent3::new(args.rows, splits, 1),
+                Extent3::linear(512),
+                &[
+                    KernelArg::Bytes(bytes_of(&args)),
+                    KernelArg::Bytes(bytes_of(&format)),
+                    KernelArg::Bytes(bytes_of(&batch)),
+                    KernelArg::Buffer(pos),
+                    KernelArg::Buffer(views.q),
+                    KernelArg::Buffer(views.kv_cache),
+                    KernelArg::Buffer(views.topk_indices),
+                    KernelArg::Buffer(views.partial_acc),
+                    KernelArg::Buffer(views.partial_ml),
+                ],
+            ),
+        )?;
+    }
     mqa_splitk_reduce(
         backend,
         MqaSplitkReduceArgs {
@@ -4965,22 +5005,41 @@ pub struct QuantMxfp8Args {
 }
 const _: () = assert!(size_of::<QuantMxfp8Args>() == 12);
 
-/// Block-32 MXFP8 (`E4M3` data + `UE8M0` scales) decode weight matrix.
+/// Block-32 MXFP8 (`E4M3` data + `UE8M0` scales) weight matrix for decode and Track B prefill.
 #[derive(Debug)]
 pub struct Mxfp8Weight {
     /// `U8 [out_dim, in_dim]` FP8 E4M3FN elements.
     pub data: shiso_core::DeviceBuffer,
     /// `U8 [out_dim, in_dim / 32]` UE8M0 power-of-two block scales.
     pub scale: shiso_core::DeviceBuffer,
+    /// Optional `128x4` swizzled UE8M0 scales (`[ceil128(out_dim), in_dim / 32]`) for cuBLASLt Track B prefill.
+    pub(crate) scale_lt: Option<shiso_core::DeviceBuffer>,
     /// Input feature width (multiple of 32).
     pub in_dim: u32,
     /// Output row count.
     pub out_dim: u32,
 }
 
+/// Arguments for `kernel_nemochonk_pack_mxfp8_scales_lt` and `kernel_nemochonk_quantize_f32_to_mxfp8_lt`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub(crate) struct Mxfp8LtArgs {
+    pub(crate) rows: u32,
+    pub(crate) k: u32,
+    pub(crate) sf_rows: u32,
+}
+const _: () = assert!(size_of::<Mxfp8LtArgs>() == 12);
+
+/// Whether Track B cuBLASLt MXFP8 dense prefill is enabled (default `true`; opt-out `SHISO_NC_DENSE_PREFILL_MX8=0`).
+pub(crate) fn dense_prefill_mx8_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("SHISO_NC_DENSE_PREFILL_MX8").as_deref() != Ok("0"))
+}
+
 impl Mxfp8Weight {
     /// Quantizes BF16 `[out_dim, in_dim]` on device to MXFP8 (`E4M3` + `UE8M0`),
-    /// optionally using checkpoint FP32 `qscale_weight` (`[out_dim, in_dim / 32]`).
+    /// optionally using checkpoint FP32 `qscale_weight` (`[out_dim, in_dim / 32]`),
+    /// and packs `128x4` swizzled cuBLASLt scales when `in_dim % 128 == 0` and Track B is enabled.
     ///
     /// # Errors
     ///
@@ -5038,16 +5097,89 @@ impl Mxfp8Weight {
                 ],
             ),
         )?;
+        let scale_lt = if dense_prefill_mx8_enabled()
+            && in_dim.is_multiple_of(128)
+            && backend
+                .max_block_threads(KernelRef::new(
+                    MODULE,
+                    "kernel_nemochonk_pack_mxfp8_scales_lt",
+                ))
+                .is_some()
+        {
+            let sf_rows = out_dim.div_ceil(128) * 128;
+            let lt_bytes = u64::from(sf_rows) * blocks_per_row;
+            let lt_buf = shiso_core::alloc_tagged(backend, tag, lt_bytes)?;
+            let lt_args = Mxfp8LtArgs {
+                rows: out_dim,
+                k: in_dim,
+                sf_rows,
+            };
+            let lt_grid = u32::try_from(lt_bytes.div_ceil(256)).map_err(|_| {
+                CoreError::InvalidValue {
+                    key: "mxfp8_weight",
+                    value: format!("scale_lt count overflow for [{out_dim}, {in_dim}]"),
+                }
+            })?;
+            backend.run(
+                KernelRef::new(MODULE, "kernel_nemochonk_pack_mxfp8_scales_lt"),
+                &LaunchArgs::new(
+                    Extent3::linear(lt_grid),
+                    Extent3::linear(256),
+                    &[
+                        KernelArg::Bytes(bytes_of(&lt_args)),
+                        KernelArg::Buffer(scale.view()),
+                        KernelArg::Buffer(lt_buf.view()),
+                    ],
+                ),
+            )?;
+            Some(lt_buf)
+        } else {
+            None
+        };
         Ok(Self {
             data,
             scale,
+            scale_lt,
             in_dim,
             out_dim,
         })
     }
+
+    /// Returns a zero-copy `(w_fp8, w_scale_lt)` sub-matrix slice for `[row_off..row_off+rows, :]`.
+    ///
+    /// Requires `row_off % 128 == 0` and either `rows % 128 == 0` or `row_off + rows == self.out_dim`
+    /// so the `128x4` swizzled cuBLASLt scale tiles align on exact tile boundaries.
+    pub(crate) fn slice_lt(
+        &self,
+        row_off: u32,
+        rows: u32,
+    ) -> CoreResult<Option<(DeviceView<'_>, DeviceView<'_>)>> {
+        let Some(ref lt) = self.scale_lt else {
+            return Ok(None);
+        };
+        if !row_off.is_multiple_of(128)
+            || rows == 0
+            || row_off.saturating_add(rows) > self.out_dim
+            || (!rows.is_multiple_of(128) && row_off + rows != self.out_dim)
+        {
+            return Ok(None);
+        }
+        let d_off = u64::from(row_off) * u64::from(self.in_dim);
+        let d_len = u64::from(rows) * u64::from(self.in_dim);
+        let g = u64::from(self.in_dim / 32);
+        let s_off = u64::from(row_off) * g;
+        let s_len = u64::from(rows.div_ceil(128) * 128) * g;
+        Ok(Some((
+            self.data.slice(d_off, d_len)?,
+            lt.slice(s_off, s_len)?,
+        )))
+    }
 }
 
 /// Streaming MXFP8 linear projection (`1..=16` rows).
+///
+/// Uses scalar 8-warp GEMV for `rows <= 3` and double-buffered Tensor-Core `_b16` GEMV
+/// (`BN=32`, 32x lower L2 `X` traffic) for `rows >= 4`.
 ///
 /// # Errors
 /// Propagates kernel launch errors.
@@ -5058,7 +5190,7 @@ pub fn linear_mxfp8(
     w: &Mxfp8Weight,
     out: DeviceView<'_>,
 ) -> CoreResult<()> {
-    let (kernel, bn, threads, max_m) = if args.rows <= 4 {
+    let (kernel, bn, threads, max_m) = if args.rows < 4 || (args.rows == 4 && args.out_dim < 65_536) {
         ("kernel_nemochonk_linear_mxfp8", 8u32, 256u32, 4u32)
     } else {
         ("kernel_nemochonk_linear_mxfp8_b16", 32u32, 128u32, 16u32)
@@ -6096,6 +6228,192 @@ pub(crate) fn idx_scores_and_topk_dpos(
                 KernelArg::Buffer(pos_dev),
                 KernelArg::Buffer(scores),
                 KernelArg::Buffer(topk_out),
+            ],
+        ),
+    )
+}
+
+
+// ---- Phase 4A: Track B cuBLASLt MXFP8 Dense Prefill & BQ=3 Dense Flash-MQA -
+
+/// Quantizes FP32 `src [rows, k]` to E4M3 `dst_fp8` and `128x4` swizzled UE8M0 `dst_scale_lt`.
+pub(crate) fn quantize_f32_to_mxfp8_lt(
+    backend: &dyn Backend,
+    rows: u32,
+    k: u32,
+    src: DeviceView<'_>,
+    dst_fp8: DeviceView<'_>,
+    dst_scale_lt: DeviceView<'_>,
+) -> CoreResult<()> {
+    let sf_rows = rows.div_ceil(128) * 128;
+    let total_blks = u64::from(sf_rows) * u64::from(k / 32);
+    let grid_x = u32::try_from(total_blks.div_ceil(64)).map_err(|_| CoreError::InvalidValue {
+        key: "quantize_f32_to_mxfp8_lt",
+        value: format!("block count overflow for [{rows}, {k}]"),
+    })?;
+    let args = Mxfp8LtArgs { rows, k, sf_rows };
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_quantize_f32_to_mxfp8_lt"),
+        &LaunchArgs::new(
+            Extent3::linear(grid_x),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(src),
+                KernelArg::Buffer(dst_fp8),
+                KernelArg::Buffer(dst_scale_lt),
+            ],
+        ),
+    )
+}
+
+/// Vectorized BF16 -> FP32 conversion (`8` elements/thread).
+pub(crate) fn bf16_to_f32(
+    backend: &dyn Backend,
+    count: u32,
+    src: DeviceView<'_>,
+    dst: DeviceView<'_>,
+) -> CoreResult<()> {
+    if count == 0 {
+        return Ok(());
+    }
+    let args = CountArgs { count };
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_bf16_to_f32"),
+        &LaunchArgs::new(
+            Extent3::linear(count.div_ceil(256 * 8)),
+            Extent3::linear(256),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(src),
+                KernelArg::Buffer(dst),
+            ],
+        ),
+    )
+}
+
+/// Executes one Track B cuBLASLt MXFP8 GEMM from pre-quantized `(x_fp8, x_scale_lt)`.
+///
+/// Returns `Ok(true)` if executed via cuBLASLt MXFP8, `Ok(false)` to fall back to BF16.
+#[expect(clippy::too_many_arguments, reason = "prequantized MXFP8 GEMM views")]
+pub(crate) fn linear_mxfp8_prefill_prequant(
+    backend: &dyn Backend,
+    args: LinearArgs,
+    x_fp8: DeviceView<'_>,
+    x_scale_lt: DeviceView<'_>,
+    w_fp8: DeviceView<'_>,
+    w_scale_lt: DeviceView<'_>,
+    y_bf16: DeviceView<'_>,
+    out_f32: DeviceView<'_>,
+) -> CoreResult<bool> {
+    if !dense_prefill_mx8_enabled()
+        || args.rows == 0
+        || args.out_dim == 0
+        || !args.in_dim.is_multiple_of(128)
+        || !args.out_dim.is_multiple_of(8)
+    {
+        return Ok(false);
+    }
+    let Some(blas) = backend.as_blas() else {
+        return Ok(false);
+    };
+    let out_elems = u64::from(args.rows) * u64::from(args.out_dim);
+    // Try direct FP32 output first (zero BF16 rounding + zero extra conversion kernel).
+    if args.out_dim.is_multiple_of(4)
+        && blas.gemm_mxfp8(&Mxfp8GemmDesc {
+            m: args.rows,
+            n: args.out_dim,
+            k: args.in_dim,
+            w_fp8,
+            w_scale_lt,
+            x_fp8,
+            x_scale_lt,
+            y: out_f32,
+            ldy: args.out_dim,
+            beta: 0.0,
+            out_f32: true,
+        })?
+    {
+        return Ok(true);
+    }
+    // Otherwise use BF16 output (proven native Blackwell cuBLASLt MXFP8 path) + vectorized BF16->F32.
+    if y_bf16.len() < out_elems * 2 {
+        return Ok(false);
+    }
+    if blas.gemm_mxfp8(&Mxfp8GemmDesc {
+        m: args.rows,
+        n: args.out_dim,
+        k: args.in_dim,
+        w_fp8,
+        w_scale_lt,
+        x_fp8,
+        x_scale_lt,
+        y: y_bf16,
+        ldy: args.out_dim,
+        beta: 0.0,
+        out_f32: false,
+    })? {
+        bf16_to_f32(backend, out_elems as u32, y_bf16, out_f32)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Quantizes `x` to MXFP8 (`128x4` scales) and runs Track B cuBLASLt MXFP8 GEMM against `w`.
+#[expect(clippy::too_many_arguments, reason = "MXFP8 prefill scratch views")]
+pub(crate) fn linear_mxfp8_prefill(
+    backend: &dyn Backend,
+    args: LinearArgs,
+    x: DeviceView<'_>,
+    x_fp8: DeviceView<'_>,
+    x_scale_lt: DeviceView<'_>,
+    y_bf16: DeviceView<'_>,
+    w: &Mxfp8Weight,
+    out_f32: DeviceView<'_>,
+) -> CoreResult<bool> {
+    if !dense_prefill_mx8_enabled() || !args.in_dim.is_multiple_of(128) {
+        return Ok(false);
+    }
+    let Some(ref w_scale_lt) = w.scale_lt else {
+        return Ok(false);
+    };
+    let sf_rows = args.rows.div_ceil(128) * 128;
+    let need_x_fp8 = u64::from(args.rows) * u64::from(args.in_dim);
+    let need_x_sf = u64::from(sf_rows) * u64::from(args.in_dim / 32);
+    if x_fp8.len() < need_x_fp8 || x_scale_lt.len() < need_x_sf {
+        return Ok(false);
+    }
+    quantize_f32_to_mxfp8_lt(backend, args.rows, args.in_dim, x, x_fp8, x_scale_lt)?;
+    linear_mxfp8_prefill_prequant(
+        backend,
+        args,
+        x_fp8,
+        x_scale_lt,
+        w.data.view(),
+        w_scale_lt.view(),
+        y_bf16,
+        out_f32,
+    )
+}
+
+/// Dense causal `BQ=3` Flash-MQA prefill (`n_heads == 16`, `head_dim == 256`, `pos0 + rows <= topk`).
+pub(crate) fn mqa_fp8_attn_dense_bq3(
+    backend: &dyn Backend,
+    args: MqaAttnArgs,
+    q: DeviceView<'_>,
+    kv_cache: DeviceView<'_>,
+    out: DeviceView<'_>,
+) -> CoreResult<()> {
+    backend.run(
+        KernelRef::new(MODULE, "kernel_nemochonk_mqa_fp8_attn_dense_bq3"),
+        &LaunchArgs::new(
+            Extent3::linear(args.rows.div_ceil(3)),
+            Extent3::linear(96),
+            &[
+                KernelArg::Bytes(bytes_of(&args)),
+                KernelArg::Buffer(q),
+                KernelArg::Buffer(kv_cache),
+                KernelArg::Buffer(out),
             ],
         ),
     )

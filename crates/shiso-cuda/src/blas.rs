@@ -27,14 +27,16 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
-use shiso_core::{CoreError, CoreResult, DeviceView, GemmDType, GemmDesc, GemmOp, GemmReduction};
+use shiso_core::{
+    CoreError, CoreResult, DeviceView, GemmDType, GemmDesc, GemmOp, GemmReduction, Mxfp8GemmDesc,
+};
 
 use crate::CudaBackend;
 use crate::device::BufferTable;
 use crate::sys::nvidia;
 use crate::sys::{
-    CuBlas, CuBlasLt, CuStream, DevicePtr, GemmCall, GemmStride, MathType, Op as SysOp, SysError,
-    host_error,
+    CuBlas, CuBlasLt, CuStream, DevicePtr, GemmCall, GemmStride, MathType, Mxfp8GemmCall,
+    Op as SysOp, SysError, host_error,
 };
 
 /// Bytes of scratch the heuristic tier is allowed to use.
@@ -605,6 +607,63 @@ fn lt_gemm(backend: &CudaBackend, gemm: &CudaGemm<'_>, tf32: bool) -> CoreResult
 /// As [`gemm`].
 pub(crate) fn gemm_core(backend: &CudaBackend, desc: &GemmDesc<'_>) -> CoreResult<()> {
     gemm(backend, &CudaGemm::from_core(desc))
+}
+
+/// Runs a block-scaled MXFP8 (`VEC32_UE8M0`) cuBLASLt matrix multiply.
+pub(crate) fn gemm_mxfp8_core(
+    backend: &CudaBackend,
+    desc: &Mxfp8GemmDesc<'_>,
+) -> CoreResult<bool> {
+    if desc.m == 0 || desc.n == 0 || desc.k == 0 || !desc.k.is_multiple_of(128) {
+        return Ok(false);
+    }
+    backend.device.bind()?;
+    let mut tier = backend.blas.lt.lock();
+    if tier.is_none() {
+        let handle = nvidia::blas_lt_create()?;
+        let workspace = nvidia::mem_alloc(LT_WORKSPACE_BYTES).inspect_err(|_| {
+            if let Err(err) = unsafe { nvidia::blas_lt_destroy(handle) } {
+                tracing::error!(error = %err, "matmul library handle destroy failed");
+            }
+        })?;
+        backend
+            .ledger
+            .record(shiso_core::MemTag::BlasWorkspace, LT_WORKSPACE_BYTES);
+        *tier = Some(LtTier {
+            handle,
+            workspace,
+            workspace_bytes: LT_WORKSPACE_BYTES,
+        });
+    }
+    let opened = tier
+        .as_ref()
+        .ok_or_else(|| host_error("gemm_mxfp8", "the heuristic matrix-multiply tier failed to open"))?;
+
+    let state = backend.state.lock();
+    let call = Mxfp8GemmCall {
+        m: dim("m", u64::from(desc.m))?,
+        n: dim("n", u64::from(desc.n))?,
+        k: dim("k", u64::from(desc.k))?,
+        w_fp8: state.buffers.resolve(desc.w_fp8)?,
+        w_scale_lt: state.buffers.resolve(desc.w_scale_lt)?,
+        x_fp8: state.buffers.resolve(desc.x_fp8)?,
+        x_scale_lt: state.buffers.resolve(desc.x_scale_lt)?,
+        y: state.buffers.resolve(desc.y)?,
+        ldy: dim("ldy", u64::from(desc.ldy))?,
+        beta: desc.beta,
+        out_f32: desc.out_f32,
+    };
+    let stream = state.graphs.stream(&backend.device);
+    let ok = unsafe {
+        nvidia::blas_lt_matmul_mxfp8(
+            opened.handle,
+            &call,
+            opened.workspace,
+            opened.workspace_bytes,
+            stream,
+        )
+    }?;
+    Ok(ok)
 }
 
 /// The slab a caller widens a quantized operand into, grown to fit.

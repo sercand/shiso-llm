@@ -674,6 +674,12 @@ struct Scratch {
     streams: DeviceBuffer,
     /// Reusable BF16 cast buffer for cuBLAS GEMM (`BF16 [cap_rows * max_in_dim]`).
     x_bf16: DeviceBuffer,
+    /// Reusable FP8 E4M3 activation buffer for Track B cuBLASLt MXFP8 prefill (`U8 [cap_rows * max_in_dim]`).
+    x_fp8: DeviceBuffer,
+    /// Reusable `128x4` swizzled UE8M0 activation scales for Track B cuBLASLt MXFP8 prefill.
+    x_scale_lt: DeviceBuffer,
+    /// Reusable BF16 output buffer for Track B cuBLASLt MXFP8 prefill (`BF16 [cap_rows * max_out_dim]`).
+    y_bf16: DeviceBuffer,
     /// Primary normed input (`F32 [cap_rows, dim]`).
     normed: DeviceBuffer,
     /// Pre-mixer shortcut normed input for MoE blocks (`F32 [cap_rows, dim]`).
@@ -850,6 +856,8 @@ impl Scratch {
             });
         let ffn_max_h = u64::from(cfg.hidden_dim).max(expert_h);
         let max_in_dim = d.max(ffn_max_h).max(mqa_q_dim).max(gdp_v_out);
+        let max_out_dim = max_in_dim.max(gdp_k_dim);
+        let sf_rows_cap = r.div_ceil(128) * 128;
         let total_pairs = r * top_k;
         let max_items = total_pairs.min(ne + total_pairs / 8).max(1);
         let mask_words = expert_h.div_ceil(32);
@@ -868,6 +876,9 @@ impl Scratch {
             embeds_f32: alloc_tagged(backend, act, r * d * f32b)?,
             streams: alloc_tagged(backend, act, r * s * d * f32b)?,
             x_bf16: alloc_tagged(backend, act, r * max_in_dim * 2)?,
+            x_fp8: alloc_tagged(backend, act, r * max_in_dim)?,
+            x_scale_lt: alloc_tagged(backend, act, sf_rows_cap * max_in_dim.div_ceil(32))?,
+            y_bf16: alloc_tagged(backend, act, r * max_out_dim * 2)?,
             normed: alloc_tagged(backend, act, r * d * f32b)?,
             shortcut_normed: alloc_tagged(backend, act, r * d * f32b)?,
             mixer_out: alloc_tagged(backend, act, r * d * f32b)?,
@@ -3808,6 +3819,283 @@ fn fast_linear_opt_mx8(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "optional MXFP8 shadow + Track B prefill dispatch"
+)]
+fn fast_linear_mx8_scratch(
+    backend: &dyn Backend,
+    caps: FastCaps,
+    args: LinearArgs,
+    x: DeviceView<'_>,
+    scratch: &Scratch,
+    w: DeviceView<'_>,
+    mx8: Option<&ops::Mxfp8Weight>,
+    out: DeviceView<'_>,
+) -> CoreResult<()> {
+    if args.rows > v8_row_limit(caps)
+        && caps.prefill_mx8
+        && let Some(mw) = mx8
+        && ops::linear_mxfp8_prefill(
+            backend,
+            args,
+            x,
+            scratch.x_fp8.view(),
+            scratch.x_scale_lt.view(),
+            scratch.y_bf16.view(),
+            mw,
+            out,
+        )?
+    {
+        return Ok(());
+    }
+    fast_linear_opt_mx8(backend, caps, args, x, scratch.x_bf16.view(), w, mx8, out)
+}
+
+/// Track B cuBLASLt MXFP8 prefill for GDP `[q, k, v, gate]` (quantizes `normed` once)
+/// with exact 2-pass BF16 for `[decay, beta]`. Returns `Ok(true)` if handled.
+#[expect(clippy::too_many_arguments, reason = "GDP input projection dimensions and scratch")]
+fn try_gdp_in_mx8_prefill(
+    backend: &dyn Backend,
+    caps: FastCaps,
+    rows: u32,
+    d: u32,
+    q_dim: u32,
+    k_dim: u32,
+    v_dim: u32,
+    v_out: u32,
+    nh: u32,
+    nb: u32,
+    w: &GdpWeights,
+    scratch: &Scratch,
+) -> CoreResult<bool> {
+    if !caps.prefill_mx8
+        || !ops::dense_prefill_mx8_enabled()
+        || !d.is_multiple_of(128)
+        || backend.as_blas().is_none()
+    {
+        return Ok(false);
+    }
+    let Some(ref mx8) = w.mx8_in else {
+        return Ok(false);
+    };
+    let Some((wq_f, wq_s)) = mx8.slice_lt(0, q_dim)? else {
+        return Ok(false);
+    };
+    let Some((wk_f, wk_s)) = mx8.slice_lt(q_dim, k_dim)? else {
+        return Ok(false);
+    };
+    let Some((wv_f, wv_s)) = mx8.slice_lt(q_dim + k_dim, v_dim)? else {
+        return Ok(false);
+    };
+    let Some((wg_f, wg_s)) = mx8.slice_lt(q_dim + k_dim + v_dim, v_out)? else {
+        return Ok(false);
+    };
+    ops::quantize_f32_to_mxfp8_lt(
+        backend,
+        rows,
+        d,
+        scratch.normed.view(),
+        scratch.x_fp8.view(),
+        scratch.x_scale_lt.view(),
+    )?;
+    if !ops::linear_mxfp8_prefill_prequant(
+        backend,
+        LinearArgs {
+            rows,
+            in_dim: d,
+            out_dim: q_dim,
+        },
+        scratch.x_fp8.view(),
+        scratch.x_scale_lt.view(),
+        wq_f,
+        wq_s,
+        scratch.y_bf16.view(),
+        scratch.gdp_q_raw.view(),
+    )? {
+        return Ok(false);
+    }
+    for (out_dim, wf, ws, dst) in [
+        (k_dim, wk_f, wk_s, scratch.gdp_k_raw.view()),
+        (v_dim, wv_f, wv_s, scratch.gdp_v_raw.view()),
+        (v_out, wg_f, wg_s, scratch.gdp_gate.view()),
+    ] {
+        let ok = ops::linear_mxfp8_prefill_prequant(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim,
+            },
+            scratch.x_fp8.view(),
+            scratch.x_scale_lt.view(),
+            wf,
+            ws,
+            scratch.y_bf16.view(),
+            dst,
+        )?;
+        if !ok {
+            return Ok(false);
+        }
+    }
+    // Exact 2-pass BF16 (hi + lo residual) for decay & beta gates.
+    ops::f32_to_bf16(backend, rows * d, scratch.normed.view(), scratch.x_bf16.view())?;
+    if caps.prefill_fast
+        && ops::linear_bf16_precast(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: nh,
+            },
+            scratch.x_bf16.view(),
+            w.in_slice(4)?,
+            scratch.gdp_decay.view(),
+            0.0,
+        )?
+        && ops::linear_bf16_precast(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: nb,
+            },
+            scratch.x_bf16.view(),
+            w.in_slice(5)?,
+            scratch.gdp_beta.view(),
+            0.0,
+        )?
+    {
+        ops::f32_to_bf16_lo(backend, rows * d, scratch.normed.view(), scratch.x_bf16.view())?;
+        let _ = ops::linear_bf16_precast(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: nh,
+            },
+            scratch.x_bf16.view(),
+            w.in_slice(4)?,
+            scratch.gdp_decay.view(),
+            1.0,
+        )?;
+        let _ = ops::linear_bf16_precast(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: nb,
+            },
+            scratch.x_bf16.view(),
+            w.in_slice(5)?,
+            scratch.gdp_beta.view(),
+            1.0,
+        )?;
+    } else {
+        ops::linear_bf16_direct(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: nh,
+            },
+            scratch.normed.view(),
+            w.in_slice(4)?,
+            scratch.gdp_decay.view(),
+        )?;
+        ops::linear_bf16_direct(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: nb,
+            },
+            scratch.normed.view(),
+            w.in_slice(5)?,
+            scratch.gdp_beta.view(),
+        )?;
+    }
+    Ok(true)
+}
+
+/// Track B cuBLASLt MXFP8 prefill for Sparse MQA `[q, k, v]` (quantizes `normed` once)
+/// with exact BF16 for `idx_k`. Returns `Ok(true)` if handled.
+#[expect(clippy::too_many_arguments, reason = "SMQA input projection dimensions and scratch")]
+fn try_mqa_in_mx8_prefill(
+    backend: &dyn Backend,
+    caps: FastCaps,
+    rows: u32,
+    d: u32,
+    q_dim: u32,
+    kv_dim: u32,
+    idx_d: u32,
+    w: &SparseMqaWeights,
+    scratch: &Scratch,
+) -> CoreResult<bool> {
+    if !caps.prefill_mx8
+        || !ops::dense_prefill_mx8_enabled()
+        || !d.is_multiple_of(128)
+        || backend.as_blas().is_none()
+    {
+        return Ok(false);
+    }
+    let Some(ref mx8) = w.mx8_in else {
+        return Ok(false);
+    };
+    let Some((wq_f, wq_s)) = mx8.slice_lt(0, q_dim)? else {
+        return Ok(false);
+    };
+    let Some((wk_f, wk_s)) = mx8.slice_lt(q_dim, kv_dim)? else {
+        return Ok(false);
+    };
+    let Some((wv_f, wv_s)) = mx8.slice_lt(q_dim + kv_dim, kv_dim)? else {
+        return Ok(false);
+    };
+    ops::quantize_f32_to_mxfp8_lt(
+        backend,
+        rows,
+        d,
+        scratch.normed.view(),
+        scratch.x_fp8.view(),
+        scratch.x_scale_lt.view(),
+    )?;
+    for (out_dim, wf, ws, dst) in [
+        (q_dim, wq_f, wq_s, scratch.mqa_q.view()),
+        (kv_dim, wk_f, wk_s, scratch.mqa_k.view()),
+        (kv_dim, wv_f, wv_s, scratch.mqa_v.view()),
+    ] {
+        if !ops::linear_mxfp8_prefill_prequant(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim,
+            },
+            scratch.x_fp8.view(),
+            scratch.x_scale_lt.view(),
+            wf,
+            ws,
+            scratch.y_bf16.view(),
+            dst,
+        )? {
+            return Ok(false);
+        }
+    }
+    ops::linear_bf16(
+        backend,
+        LinearArgs {
+            rows,
+            in_dim: d,
+            out_dim: idx_d,
+        },
+        scratch.normed.view(),
+        scratch.x_bf16.view(),
+        w.in_slice(3)?,
+        scratch.idx_k.view(),
+    )?;
+    Ok(true)
+}
+
 fn fast_relu2_opt_mx8(
     backend: &dyn Backend,
     args: LinearRelu2Args,
@@ -4046,7 +4334,7 @@ fn run_block(
                     },
                 )?;
             } else {
-                fast_linear_opt_mx8(
+                fast_linear_mx8_scratch(
                     backend,
                     caps,
                     LinearArgs {
@@ -4055,7 +4343,7 @@ fn run_block(
                         out_dim: cfg.hidden_dim,
                     },
                     scratch.normed.view(),
-                    scratch.x_bf16.view(),
+                    scratch,
                     dense_w.w1.view(),
                     dense_w.mx8_w1.as_ref(),
                     scratch.ffn_hidden.view(),
@@ -4067,7 +4355,7 @@ fn run_block(
                     scratch.ffn_hidden.view(),
                     scratch.ffn_hidden.view(),
                 )?;
-                fast_linear_opt_mx8(
+                fast_linear_mx8_scratch(
                     backend,
                     caps,
                     LinearArgs {
@@ -4076,7 +4364,7 @@ fn run_block(
                         out_dim: d,
                     },
                     scratch.ffn_hidden.view(),
-                    scratch.x_bf16.view(),
+                    scratch,
                     dense_w.w2.view(),
                     dense_w.mx8_w2.as_ref(),
                     scratch.ffn_out.view(),
@@ -4352,6 +4640,10 @@ fn run_gdp(
                 &split6_views,
             )?;
         }
+    } else if try_gdp_in_mx8_prefill(
+        backend, caps, rows, d, q_dim, k_dim, v_dim, v_out, nh, nb, w, scratch,
+    )? {
+        // Done via Track B cuBLASLt MXFP8 + exact 2-pass BF16 decay/beta.
     } else {
         let can_precast = rows >= ops::BLAS_MIN_ROWS && backend.as_blas().is_some();
         let mut precast_ok = false;
@@ -4974,7 +5266,7 @@ fn run_gdp(
             },
         )
     } else {
-        fast_linear_opt_mx8(
+        fast_linear_mx8_scratch(
             backend,
             caps,
             LinearArgs {
@@ -4983,7 +5275,7 @@ fn run_gdp(
                 out_dim: d,
             },
             scratch.gdp_norm_out.view(),
-            scratch.x_bf16.view(),
+            scratch,
             w.wo.view(),
             w.mx8_wo.as_ref(),
             scratch.mixer_out.view(),
@@ -5052,6 +5344,18 @@ fn run_sparse_mqa(
                 &split4_views,
             )?;
         }
+    } else if try_mqa_in_mx8_prefill(
+        backend,
+        caps,
+        rows,
+        d,
+        q_dim,
+        kv_dim,
+        dsa.head_dim,
+        w,
+        scratch,
+    )? {
+        // Done via Track B cuBLASLt MXFP8 + exact BF16 idx_k.
     } else {
         let mut precast_ok = false;
         if rows >= ops::BLAS_MIN_ROWS && backend.as_blas().is_some() {
@@ -5244,7 +5548,7 @@ fn run_sparse_mqa(
             w.indexer.q_input_norm_b.view(),
             scratch.idx_q_in.view(),
         )?;
-        fast_linear_opt_mx8(
+        fast_linear_mx8_scratch(
             backend,
             caps,
             LinearArgs {
@@ -5253,7 +5557,7 @@ fn run_sparse_mqa(
                 out_dim: dsa.n_heads * dsa.head_dim,
             },
             scratch.idx_q_in.view(),
-            scratch.x_bf16.view(),
+            scratch,
             w.indexer.wq_b.view(),
             w.indexer.mx8_wq_b.as_ref(),
             scratch.idx_q.view(),
@@ -5322,7 +5626,7 @@ fn run_sparse_mqa(
             w.indexer.q_input_norm_b.view(),
             scratch.idx_q_in.view(),
         )?;
-        fast_linear_opt_mx8(
+        fast_linear_mx8_scratch(
             backend,
             caps,
             LinearArgs {
@@ -5331,7 +5635,7 @@ fn run_sparse_mqa(
                 out_dim: dsa.n_heads * dsa.head_dim,
             },
             scratch.idx_q_in.view(),
-            scratch.x_bf16.view(),
+            scratch,
             w.indexer.wq_b.view(),
             w.indexer.mx8_wq_b.as_ref(),
             scratch.idx_q.view(),
@@ -5469,6 +5773,26 @@ fn run_sparse_mqa(
                 out: scratch.mqa_attn_out.view(),
             },
         )?;
+    } else if caps.mqa_dense_bq3
+        && rows > 4
+        && seq_len_max <= dsa.topk
+        && cfg.n_heads == 16
+        && cfg.head_dim == 256
+    {
+        ops::mqa_fp8_attn_dense_bq3(
+            backend,
+            MqaAttnArgs {
+                rows,
+                n_heads: cfg.n_heads,
+                head_dim: cfg.head_dim,
+                pos0,
+                topk: dsa.topk,
+                scale,
+            },
+            scratch.mqa_q.view(),
+            st.kv_cache.view(),
+            scratch.mqa_attn_out.view(),
+        )?;
     } else if caps.prefill_fast && rows > 4 && cfg.n_heads == 16 && cfg.head_dim == 256 {
         ops::mqa_fp8_attn_tc_prefill(
             backend,
@@ -5545,7 +5869,7 @@ fn run_sparse_mqa(
             },
         )
     } else {
-        fast_linear_opt_mx8(
+        fast_linear_mx8_scratch(
             backend,
             caps,
             LinearArgs {
@@ -5554,7 +5878,7 @@ fn run_sparse_mqa(
                 out_dim: d,
             },
             scratch.mqa_attn_out.view(),
-            scratch.x_bf16.view(),
+            scratch,
             w.wo.view(),
             w.mx8_wo.as_ref(),
             scratch.mixer_out.view(),
@@ -5681,7 +6005,7 @@ fn run_shortcut_moe(
     let ld = moe.expert_latent_dim;
 
     // 1. Shared expert on post-mixer `scratch.normed` -> `scratch.ffn_out`.
-    fast_linear_opt_mx8(
+    fast_linear_mx8_scratch(
         backend,
         caps,
         LinearArgs {
@@ -5690,7 +6014,7 @@ fn run_shortcut_moe(
             out_dim: eh,
         },
         scratch.normed.view(),
-        scratch.x_bf16.view(),
+        scratch,
         w.shared_w1.view(),
         w.mx8_shared_w1.as_ref(),
         scratch.ffn_hidden.view(),
@@ -5702,7 +6026,7 @@ fn run_shortcut_moe(
         scratch.ffn_hidden.view(),
         scratch.ffn_hidden.view(),
     )?;
-    fast_linear_opt_mx8(
+    fast_linear_mx8_scratch(
         backend,
         caps,
         LinearArgs {
@@ -5711,7 +6035,7 @@ fn run_shortcut_moe(
             out_dim: d,
         },
         scratch.ffn_hidden.view(),
-        scratch.x_bf16.view(),
+        scratch,
         w.shared_w2.view(),
         w.mx8_shared_w2.as_ref(),
         scratch.ffn_out.view(),
@@ -6434,7 +6758,7 @@ fn run_block_batched(
                     },
                 )?;
             } else {
-                fast_linear_opt_mx8(
+                fast_linear_mx8_scratch(
                     backend,
                     caps,
                     LinearArgs {
@@ -6443,7 +6767,7 @@ fn run_block_batched(
                         out_dim: cfg.hidden_dim,
                     },
                     scratch.normed.view(),
-                    scratch.x_bf16.view(),
+                    scratch,
                     dense_w.w1.view(),
                     dense_w.mx8_w1.as_ref(),
                     scratch.ffn_hidden.view(),
@@ -6455,7 +6779,7 @@ fn run_block_batched(
                     scratch.ffn_hidden.view(),
                     scratch.ffn_hidden.view(),
                 )?;
-                fast_linear_opt_mx8(
+                fast_linear_mx8_scratch(
                     backend,
                     caps,
                     LinearArgs {
@@ -6464,7 +6788,7 @@ fn run_block_batched(
                         out_dim: d,
                     },
                     scratch.ffn_hidden.view(),
-                    scratch.x_bf16.view(),
+                    scratch,
                     dense_w.w2.view(),
                     dense_w.mx8_w2.as_ref(),
                     scratch.ffn_out.view(),
@@ -6763,6 +7087,10 @@ fn run_gdp_batched(
                 &split6_views,
             )?;
         }
+    } else if try_gdp_in_mx8_prefill(
+        backend, caps, rows, d, q_dim, k_dim, v_dim, v_out, nh, nb, w, scratch,
+    )? {
+        // Done via Track B cuBLASLt MXFP8 + exact 2-pass BF16 decay/beta.
     } else {
         let mut precast_ok = false;
         if rows >= ops::BLAS_MIN_ROWS && backend.as_blas().is_some() {
@@ -7212,7 +7540,7 @@ fn run_gdp_batched(
             },
         )
     } else {
-        fast_linear_opt_mx8(
+        fast_linear_mx8_scratch(
             backend,
             caps,
             LinearArgs {
@@ -7221,7 +7549,7 @@ fn run_gdp_batched(
                 out_dim: d,
             },
             scratch.gdp_norm_out.view(),
-            scratch.x_bf16.view(),
+            scratch,
             w.wo.view(),
             w.mx8_wo.as_ref(),
             scratch.mixer_out.view(),
@@ -7285,6 +7613,18 @@ fn run_sparse_mqa_batched(
                 &split4_views,
             )?;
         }
+    } else if try_mqa_in_mx8_prefill(
+        backend,
+        caps,
+        rows,
+        d,
+        q_dim,
+        kv_dim,
+        dsa.head_dim,
+        w,
+        scratch,
+    )? {
+        // Done via Track B cuBLASLt MXFP8 + exact BF16 idx_k.
     } else {
         let mut precast_ok = false;
         if rows >= ops::BLAS_MIN_ROWS && backend.as_blas().is_some() {
@@ -7452,7 +7792,7 @@ fn run_sparse_mqa_batched(
             w.indexer.q_input_norm_b.view(),
             scratch.idx_q_in.view(),
         )?;
-        fast_linear_opt_mx8(
+        fast_linear_mx8_scratch(
             backend,
             caps,
             LinearArgs {
@@ -7461,7 +7801,7 @@ fn run_sparse_mqa_batched(
                 out_dim: dsa.n_heads * dsa.head_dim,
             },
             scratch.idx_q_in.view(),
-            scratch.x_bf16.view(),
+            scratch,
             w.indexer.wq_b.view(),
             w.indexer.mx8_wq_b.as_ref(),
             scratch.idx_q.view(),
@@ -7704,7 +8044,7 @@ fn run_sparse_mqa_batched(
             },
         )
     } else {
-        fast_linear_opt_mx8(
+        fast_linear_mx8_scratch(
             backend,
             caps,
             LinearArgs {
@@ -7713,7 +8053,7 @@ fn run_sparse_mqa_batched(
                 out_dim: d,
             },
             scratch.mqa_attn_out.view(),
-            scratch.x_bf16.view(),
+            scratch,
             w.wo.view(),
             w.mx8_wo.as_ref(),
             scratch.mixer_out.view(),

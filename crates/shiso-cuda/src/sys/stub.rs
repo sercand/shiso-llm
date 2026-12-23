@@ -19,7 +19,7 @@ use shiso_core::Extent3;
 
 use super::{
     CuBlas, CuBlasLt, CuContext, CuDevice, CuEvent, CuFunction, CuGraph, CuGraphExec, CuModule,
-    CuStream, DevicePtr, GemmCall, GemmStride, PinnedPtr, SysError, SysResult,
+    CuStream, DevicePtr, GemmCall, GemmStride, Mxfp8GemmCall, PinnedPtr, SysError, SysResult,
 };
 
 /// Whether the driver library can be found: never, on this target.
@@ -687,4 +687,14 @@ pub(crate) unsafe fn blas_lt_matmul_pinned(
     _stream: CuStream,
 ) -> SysResult<()> {
     Err(SysError::no_driver("cublasLtMatmul"))
+}
+
+pub(crate) unsafe fn blas_lt_matmul_mxfp8(
+    _handle: CuBlasLt,
+    _call: &Mxfp8GemmCall,
+    _workspace: DevicePtr,
+    _workspace_bytes: u64,
+    _stream: CuStream,
+) -> SysResult<bool> {
+    Ok(false)
 }
