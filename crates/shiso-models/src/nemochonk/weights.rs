@@ -569,7 +569,7 @@ impl GdpWeights {
     /// # Errors
     ///
     /// Propagates slice bounds errors.
-    pub fn in_slice(&self, idx: usize) -> CoreResult<shiso_core::DeviceView<'_>> {
+    pub fn in_slice(&self, idx: usize) -> CoreResult<DeviceView<'_>> {
         let (off, len) = self.w_in_slices[idx];
         self.w_in.slice(off, len)
     }
@@ -617,7 +617,7 @@ impl SparseMqaWeights {
     /// # Errors
     ///
     /// Propagates slice bounds errors.
-    pub fn in_slice(&self, idx: usize) -> CoreResult<shiso_core::DeviceView<'_>> {
+    pub fn in_slice(&self, idx: usize) -> CoreResult<DeviceView<'_>> {
         let (off, len) = self.w_in_slices[idx];
         self.w_in.slice(off, len)
     }
@@ -679,7 +679,7 @@ impl MoeFfnWeights {
     /// # Errors
     ///
     /// Propagates slice bounds errors.
-    pub fn gate_down_slice(&self, idx: usize) -> CoreResult<shiso_core::DeviceView<'_>> {
+    pub fn gate_down_slice(&self, idx: usize) -> CoreResult<DeviceView<'_>> {
         let (off, len) = self.w_gate_down_slices[idx];
         self.w_gate_down.slice(off, len)
     }
@@ -745,7 +745,6 @@ pub struct LmHeadShadows {
 #[derive(Debug)]
 pub(crate) struct PcaDraftHead {
     pub(crate) vocab_size: u32,
-    pub(crate) dim: u32,
     pub(crate) rank: u32,
     pub(crate) num_tiles: u32,
     pub(crate) strided_tiles: bool,
@@ -757,7 +756,7 @@ pub(crate) struct PcaDraftHead {
 impl PcaDraftHead {
     /// Shortlist candidate count (`num_tiles * 16`, `4096` for `vocab = 262144`).
     #[must_use]
-    pub const fn k_short(&self) -> u32 {
+    pub(crate) const fn k_short(&self) -> u32 {
         self.num_tiles * 16
     }
 
@@ -768,7 +767,7 @@ impl PcaDraftHead {
         clippy::cast_possible_truncation,
         reason = "SVD geometry dimensions fit cleanly in usize/u32 and f32/f64"
     )]
-    pub fn build_on_gpu(
+    pub(crate) fn build_on_gpu(
         backend: &Arc<dyn Backend>,
         lm_head_bf16: DeviceView<'_>,
         vocab: u32,
@@ -1134,7 +1133,6 @@ impl PcaDraftHead {
         );
         Ok(Some(Self {
             vocab_size: vocab,
-            dim,
             rank: RANK as u32,
             num_tiles,
             strided_tiles,
@@ -1471,7 +1469,7 @@ impl NemoChonkWeights {
 
     /// Returns the LM head weight view (falling back to `tok_embeddings` if tied).
     #[must_use]
-    pub fn lm_head(&self) -> shiso_core::DeviceView<'_> {
+    pub fn lm_head(&self) -> DeviceView<'_> {
         self.output
             .as_ref()
             .map_or_else(|| self.tok_embeddings.view(), DeviceBuffer::view)

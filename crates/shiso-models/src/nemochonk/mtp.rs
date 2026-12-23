@@ -72,9 +72,9 @@ struct MtpMoeWeights {
     routed_expert_norm: DeviceBuffer,
     up_proj: DeviceBuffer,
     shared_w1: DeviceBuffer,
-    mx8_shared_w1: Option<ops::Mxfp8Weight>,
+    mx8_shared_w1: Option<Mxfp8Weight>,
     shared_w2: DeviceBuffer,
-    mx8_shared_w2: Option<ops::Mxfp8Weight>,
+    mx8_shared_w2: Option<Mxfp8Weight>,
     bank: super::stream::Bank,
 }
 
@@ -104,7 +104,7 @@ struct MtpWeights {
     norm_e: Option<DeviceBuffer>,
     norm_h: Option<DeviceBuffer>,
     linear: DeviceBuffer,
-    mx8_linear: Option<ops::Mxfp8Weight>,
+    mx8_linear: Option<Mxfp8Weight>,
     layers: Vec<MtpLayerWeights>,
     final_norm: DeviceBuffer,
 }
@@ -736,7 +736,7 @@ impl NemoChonkMtpDrafter {
             &self.backend,
             &[("mtp_linear.qscale_weight", [d64, (2 * d64) / 32])],
         )?;
-        self.weights.mx8_linear = Some(ops::Mxfp8Weight::quantize(
+        self.weights.mx8_linear = Some(Mxfp8Weight::quantize(
             &self.backend,
             tag,
             self.weights.linear.view(),
@@ -765,7 +765,7 @@ impl NemoChonkMtpDrafter {
                 ],
             )?;
             let w_slice = layer.attn.w_in.slice(0, u64::from(mx_rows) * d64 * 2)?;
-            layer.attn.mx8_in = Some(ops::Mxfp8Weight::quantize(
+            layer.attn.mx8_in = Some(Mxfp8Weight::quantize(
                 &self.backend,
                 tag,
                 w_slice,
@@ -779,7 +779,7 @@ impl NemoChonkMtpDrafter {
                 &self.backend,
                 &[(&wo_qs, [d64, u64::from(q_dim) / 32])],
             )?;
-            layer.attn.mx8_wo = Some(ops::Mxfp8Weight::quantize(
+            layer.attn.mx8_wo = Some(Mxfp8Weight::quantize(
                 &self.backend,
                 tag,
                 layer.attn.wo.view(),
@@ -793,7 +793,7 @@ impl NemoChonkMtpDrafter {
                 &self.backend,
                 &[(&wqb_qs, [u64::from(idx_rows), blocks_k])],
             )?;
-            layer.attn.indexer.mx8_wq_b = Some(ops::Mxfp8Weight::quantize(
+            layer.attn.indexer.mx8_wq_b = Some(Mxfp8Weight::quantize(
                 &self.backend,
                 tag,
                 layer.attn.indexer.wq_b.view(),
@@ -810,7 +810,7 @@ impl NemoChonkMtpDrafter {
                         &self.backend,
                         &[(&sw1_qs, [u64::from(eh), blocks_k])],
                     )?;
-                    m.mx8_shared_w1 = Some(ops::Mxfp8Weight::quantize(
+                    m.mx8_shared_w1 = Some(Mxfp8Weight::quantize(
                         &self.backend,
                         tag,
                         m.shared_w1.view(),
@@ -823,7 +823,7 @@ impl NemoChonkMtpDrafter {
                         &self.backend,
                         &[(&sw2_qs, [d64, u64::from(eh) / 32])],
                     )?;
-                    m.mx8_shared_w2 = Some(ops::Mxfp8Weight::quantize(
+                    m.mx8_shared_w2 = Some(Mxfp8Weight::quantize(
                         &self.backend,
                         tag,
                         m.shared_w2.view(),
@@ -834,7 +834,7 @@ impl NemoChonkMtpDrafter {
                 }
                 MtpFfnWeights::Dense(df) => {
                     let h = self.cfg.hidden_dim;
-                    df.mx8_w1 = Some(ops::Mxfp8Weight::quantize(
+                    df.mx8_w1 = Some(Mxfp8Weight::quantize(
                         &self.backend,
                         tag,
                         df.w1.view(),
@@ -842,7 +842,7 @@ impl NemoChonkMtpDrafter {
                         d,
                         h,
                     )?);
-                    df.mx8_w2 = Some(ops::Mxfp8Weight::quantize(
+                    df.mx8_w2 = Some(Mxfp8Weight::quantize(
                         &self.backend,
                         tag,
                         df.w2.view(),
@@ -872,7 +872,7 @@ impl NemoChonkMtpDrafter {
         args: LinearArgs,
         x: DeviceView<'_>,
         w: DeviceView<'_>,
-        mx8: Option<&ops::Mxfp8Weight>,
+        mx8: Option<&Mxfp8Weight>,
         out: DeviceView<'_>,
     ) -> CoreResult<()> {
         if args.rows <= ops::V8_BATCH_MAX_ROWS

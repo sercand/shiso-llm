@@ -277,6 +277,7 @@ pub(crate) fn find_live_w2_block_columns(w2: &[u8], s2: &[u8], ld: usize, eh: us
 /// `s2[r, c / 32]` is finite (`!= 255`). Because `clamped_relu2(z, 16.0)` is
 /// bounded in `[0, 256]`, every finite `act[c] * (±0.0 * finite_scale)` equals
 /// exact `±0.0`, so omitting `c` from both `w1` and `w2` is lossless.
+#[cfg(test)]
 pub(crate) fn find_live_w2_columns(w2: &[u8], s2: &[u8], ld: usize, eh: usize) -> Vec<u16> {
     let half_eh = eh / 2;
     let n_blks = eh / 32;
