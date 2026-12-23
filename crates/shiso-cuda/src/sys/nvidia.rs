@@ -262,11 +262,48 @@ pub(crate) fn integrated(device: CuDevice) -> SysResult<bool> {
     Ok(flag != 0)
 }
 
+/// Queries the context's supported stream priority range `(least, greatest)`.
+///
+/// Numerically lower values represent higher priority in CUDA.
+///
+/// # Errors
+///
+/// [`SysError::Driver`] when the driver refuses the query.
+pub(crate) fn stream_priority_range() -> SysResult<(i32, i32)> {
+    let mut least: c_int = 0;
+    let mut greatest: c_int = 0;
+    // SAFETY: `least` and `greatest` are live locals written by the driver.
+    check("cuCtxGetStreamPriorityRange", unsafe {
+        cu::cuCtxGetStreamPriorityRange(&raw mut least, &raw mut greatest)
+    })?;
+    Ok((least, greatest))
+}
+
+/// Opens a non-blocking stream at `priority`.
+///
+/// # Errors
+///
+/// [`SysError::Driver`] when the device refuses a stream.
+pub(crate) fn stream_create_with_priority(priority: i32) -> SysResult<CuStream> {
+    let mut stream: cu::CUstream = std::ptr::null_mut();
+    // SAFETY: `stream` is a live local; `CU_STREAM_NON_BLOCKING` decouples
+    // stream scheduling from the legacy default stream.
+    check("cuStreamCreateWithPriority", unsafe {
+        cu::cuStreamCreateWithPriority(
+            &raw mut stream,
+            cu::CUstream_flags::CU_STREAM_NON_BLOCKING as u32,
+            priority,
+        )
+    })?;
+    Ok(CuStream::from_raw(stream as usize))
+}
+
 /// Opens a stream.
 ///
 /// # Errors
 ///
 /// [`SysError::Driver`] when the device refuses a stream.
+#[allow(dead_code)]
 pub(crate) fn stream_create() -> SysResult<CuStream> {
     let mut stream: cu::CUstream = std::ptr::null_mut();
     // SAFETY: `stream` is a live local of the type the driver writes; flag 0 is

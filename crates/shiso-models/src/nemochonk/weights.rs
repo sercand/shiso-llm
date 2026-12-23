@@ -20,8 +20,8 @@ use std::sync::Arc;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use shiso_core::{
-    Backend, CoreError, CoreResult, DeviceBuffer, MemTag, alloc_tagged, import_tagged,
-    upload_staged_tagged,
+    Backend, CoreError, CoreResult, DeviceBuffer, DeviceView, GemmDType, GemmDesc, GemmOp,
+    GemmReduction, MemTag, alloc_tagged, import_tagged, upload_staged_tagged,
 };
 use shiso_modelfile::st_header::{RawTensor, Shard, StDType};
 
@@ -313,6 +313,45 @@ impl ConsolidatedDir {
         Ok(buf)
     }
 
+    /// Optionally uploads and concatenates FP32 block-32 `qscale_weight` tensors
+    /// for MXFP8 quantization. Returns `Ok(None)` when any requested scale tensor
+    /// is absent from the checkpoint (falling back cleanly to dynamic scales).
+    pub(crate) fn try_upload_stacked_qscale(
+        &self,
+        backend: &Arc<dyn Backend>,
+        specs: &[(&str, [u64; 2])],
+    ) -> CoreResult<Option<DeviceBuffer>> {
+        for (name, _) in specs {
+            if !self.contains(name) {
+                return Ok(None);
+            }
+        }
+        let mut total: usize = 0;
+        let mut slices = Vec::with_capacity(specs.len());
+        let mut ranges = Vec::with_capacity(specs.len());
+        for (name, shape) in specs {
+            let (shard_idx, range, bytes) = self.tensor_checked(name, StDType::F32, shape)?;
+            total = total
+                .checked_add(bytes.len())
+                .ok_or_else(|| CoreError::InvalidValue {
+                    key: "stacked_qscale",
+                    value: "byte count overflow".to_owned(),
+                })?;
+            slices.push(bytes);
+            ranges.push((shard_idx, range));
+        }
+        let mut stage = Vec::with_capacity(total);
+        for bytes in slices {
+            stage.extend_from_slice(bytes);
+        }
+        if backend.imports_copy() && total >= (1 << 20) {
+            self.release_ranges(&ranges);
+        }
+        let buf = alloc_tagged(backend, MemTag::WeightsOther, (total as u64).max(4))?;
+        backend.copy_h2d(buf.view().slice(0, total as u64)?, &stage)?;
+        Ok(Some(buf))
+    }
+
     /// Stacks several validated 2D BF16 projections row-wise into one contiguous
     /// device buffer (zero extra memory, enables single-launch fused GEMV while
     /// preserving zero-copy sub-matrix slices for prefill BLAS).
@@ -500,6 +539,10 @@ pub struct WideConnWeights {
 #[derive(Debug)]
 pub struct GdpWeights {
     pub(crate) decode_in: Option<ops::DecodeProjection>,
+    /// Optional MXFP8 (`E4M3` + `UE8M0`) decode shadow for `[q, k, v, gate]` rows.
+    pub(crate) mx8_in: Option<ops::Mxfp8Weight>,
+    /// Optional MXFP8 (`E4M3` + `UE8M0`) decode shadow for `wo`.
+    pub(crate) mx8_wo: Option<ops::Mxfp8Weight>,
     /// Stacked input projections `BF16 [q_dim + k_dim + v_dim + v_out + nh + nb, dim]`.
     pub w_in: DeviceBuffer,
     /// Byte offsets `(start, len)` for `[wq, wk, wv, wo_gate, w_decay, w_beta]` inside `w_in`.
@@ -541,6 +584,8 @@ pub struct IndexerWeights {
     pub q_input_norm_b: DeviceBuffer,
     /// `BF16 [idx_n_heads * idx_head_dim, dim]`
     pub wq_b: DeviceBuffer,
+    /// Optional MXFP8 decode shadow for `wq_b`.
+    pub(crate) mx8_wq_b: Option<ops::Mxfp8Weight>,
     /// `BF16 [idx_head_dim]`
     pub k_norm_w: DeviceBuffer,
     /// `BF16 [idx_head_dim]`
@@ -554,10 +599,14 @@ pub struct IndexerWeights {
 pub struct SparseMqaWeights {
     /// Stacked input projections `BF16 [q_dim + kv_dim + kv_dim + idx_d, dim]`.
     pub w_in: DeviceBuffer,
+    /// Optional MXFP8 decode shadow for `[wq, wk, wv]` rows (`idx_wk` stays BF16).
+    pub(crate) mx8_in: Option<ops::Mxfp8Weight>,
     /// Byte offsets `(start, len)` for `[wq, wk, wv, idx_wk]` inside `w_in`.
     pub w_in_slices: [(u64, u64); 4],
     /// `BF16 [dim, n_heads * head_dim]`
     pub wo: DeviceBuffer,
+    /// Optional MXFP8 decode shadow for `wo`.
+    pub(crate) mx8_wo: Option<ops::Mxfp8Weight>,
     /// Indexer weights (present when `block.has_indexer`).
     pub indexer: IndexerWeights,
 }
@@ -588,8 +637,12 @@ pub enum MixerWeights {
 pub struct DenseFfnWeights {
     /// `BF16 [hidden_dim, dim]`
     pub w1: DeviceBuffer,
+    /// Optional MXFP8 decode shadow for `w1`.
+    pub(crate) mx8_w1: Option<ops::Mxfp8Weight>,
     /// `BF16 [dim, hidden_dim]`
     pub w2: DeviceBuffer,
+    /// Optional MXFP8 decode shadow for `w2`.
+    pub(crate) mx8_w2: Option<ops::Mxfp8Weight>,
 }
 
 /// Pre-mixer shortcut latent MXFP4 MoE + shared expert weights.
@@ -611,8 +664,12 @@ pub struct MoeFfnWeights {
     pub up_proj: DeviceBuffer,
     /// Shared expert W1 (`BF16 [expert_hidden_dim, dim]`).
     pub shared_w1: DeviceBuffer,
+    /// Optional MXFP8 decode shadow for `shared_w1`.
+    pub(crate) mx8_shared_w1: Option<ops::Mxfp8Weight>,
     /// Shared expert W2 (`BF16 [dim, expert_hidden_dim]`).
     pub shared_w2: DeviceBuffer,
+    /// Optional MXFP8 decode shadow for `shared_w2`.
+    pub(crate) mx8_shared_w2: Option<ops::Mxfp8Weight>,
     pub(super) bank: super::stream::Bank,
 }
 
@@ -683,10 +740,418 @@ pub struct LmHeadShadows {
     pub s2: DeviceBuffer,
 }
 
+/// Rank-256 PCA fast MTP draft LM head (`V_r [rank, dim]` BF16, strided-tile
+/// `U_r_fp8 [vocab, rank]` E4M3, and `U_r_scale [vocab]` FP32).
+#[derive(Debug)]
+pub(crate) struct PcaDraftHead {
+    pub(crate) vocab_size: u32,
+    pub(crate) dim: u32,
+    pub(crate) rank: u32,
+    pub(crate) num_tiles: u32,
+    pub(crate) strided_tiles: bool,
+    pub(crate) v_r: DeviceBuffer,
+    pub(crate) u_r_fp8: DeviceBuffer,
+    pub(crate) u_r_scale: DeviceBuffer,
+}
+
+impl PcaDraftHead {
+    /// Shortlist candidate count (`num_tiles * 16`, `4096` for `vocab = 262144`).
+    #[must_use]
+    pub const fn k_short(&self) -> u32 {
+        self.num_tiles * 16
+    }
+
+    /// Builds a rank-256 PCA draft head on GPU directly from `lm_head` BF16 weights
+    /// via 2-iteration randomized SVD (`~0.2s` on Blackwell, `~66.5 MiB` VRAM).
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "SVD geometry dimensions fit cleanly in usize/u32 and f32/f64"
+    )]
+    pub fn build_on_gpu(
+        backend: &Arc<dyn Backend>,
+        lm_head_bf16: DeviceView<'_>,
+        vocab: u32,
+        dim: u32,
+    ) -> CoreResult<Option<Self>> {
+        if std::env::var("SHISO_NC_DISABLE_PCA")
+            .ok()
+            .is_some_and(|v| v == "1")
+        {
+            return Ok(None);
+        }
+        let Some(blas) = backend.as_blas() else {
+            return Ok(None);
+        };
+        const RANK: usize = 256;
+        const OVERSAMPLE: usize = 16;
+        const K: usize = RANK + OVERSAMPLE;
+        const CHUNK_ROWS: u32 = 32_768;
+
+        if vocab < 4096 || dim < 512 || !dim.is_multiple_of(32) || (dim as usize) < K {
+            return Ok(None);
+        }
+        let t0 = std::time::Instant::now();
+        let d = dim as usize;
+        let v_usize = vocab as usize;
+        let chunk = CHUNK_ROWS.min(vocab);
+        let tag = MemTag::WeightsHead;
+
+        let f32_to_bf16_u16 = |x: f32| -> u16 {
+            let u = x.to_bits();
+            if (u & 0x7FFF_FFFF) > 0x7F80_0000 {
+                return ((u >> 16) | 0x0040) as u16;
+            }
+            let lsb = (u >> 16) & 1;
+            (u.wrapping_add(0x7FFF + lsb) >> 16) as u16
+        };
+
+        // Deterministic Box-Muller Gaussian Omega [K, D]
+        let mut q_host = vec![0.0f32; K * d];
+        let mut rng_state: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut next_u64 = || -> u64 {
+            rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng_state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        for pair in q_host.chunks_mut(2) {
+            let u1 = (((next_u64() >> 11) as f64) + 0.5) * (1.0 / ((1u64 << 53) as f64));
+            let u2 = (((next_u64() >> 11) as f64) + 0.5) * (1.0 / ((1u64 << 53) as f64));
+            let r = (-2.0 * u1.ln()).sqrt();
+            let theta = 2.0 * std::f64::consts::PI * u2;
+            pair[0] = (r * theta.cos()) as f32;
+            if pair.len() > 1 {
+                pair[1] = (r * theta.sin()) as f32;
+            }
+        }
+
+        let mgs_orthonormalize = |rows: &mut [f32], nrows: usize, ncols: usize| {
+            for i in 0..nrows {
+                for _pass in 0..2 {
+                    for j in 0..i {
+                        let mut dot = 0.0f64;
+                        let rj = j * ncols;
+                        let ri = i * ncols;
+                        for c in 0..ncols {
+                            dot += f64::from(rows[ri + c]) * f64::from(rows[rj + c]);
+                        }
+                        let dot_f = dot as f32;
+                        for c in 0..ncols {
+                            rows[ri + c] -= dot_f * rows[rj + c];
+                        }
+                    }
+                }
+                let ri = i * ncols;
+                let mut norm2 = 0.0f64;
+                for c in 0..ncols {
+                    let val = f64::from(rows[ri + c]);
+                    norm2 += val * val;
+                }
+                let inv = if norm2 > 1e-30 {
+                    (1.0 / norm2.sqrt()) as f32
+                } else {
+                    0.0
+                };
+                for c in 0..ncols {
+                    rows[ri + c] *= inv;
+                }
+            }
+        };
+
+        mgs_orthonormalize(&mut q_host, K, d);
+
+        // Temporary GPU staging buffers (dropped on return)
+        let q_bf16 = alloc_tagged(backend, MemTag::Activations, (K * d * 2) as u64)?;
+        let y_f32 = alloc_tagged(backend, MemTag::Activations, u64::from(chunk) * (K as u64) * 4)?;
+        let y_bf16 = alloc_tagged(backend, MemTag::Activations, u64::from(chunk) * (K as u64) * 2)?;
+        let b_f32 = alloc_tagged(backend, MemTag::Activations, (K * d * 4) as u64)?;
+        let g_f32 = alloc_tagged(backend, MemTag::Activations, (K * K * 4) as u64)?;
+
+        let mut q_u16 = vec![0u16; K * d];
+        let upload_q = |host_f32: &[f32], buf_u16: &mut [u16], dst: &DeviceBuffer| -> CoreResult<()> {
+            for (dst_u, &v) in buf_u16.iter_mut().zip(host_f32) {
+                *dst_u = f32_to_bf16_u16(v);
+            }
+            backend.copy_h2d(dst.view(), bytemuck::cast_slice(buf_u16))
+        };
+
+        // 2 power iterations of B = (W^T W) Q^T -> QR(B)
+        for _iter in 0..2 {
+            upload_q(&q_host, &mut q_u16, &q_bf16)?;
+            let mut r0 = 0u32;
+            while r0 < vocab {
+                let nr = chunk.min(vocab - r0);
+                let w_off = u64::from(r0) * u64::from(dim) * 2;
+                let w_len = u64::from(nr) * u64::from(dim) * 2;
+                let w_chunk = lm_head_bf16.slice(w_off, w_len)?;
+                let y_f = y_f32.slice(0, u64::from(nr) * (K as u64) * 4)?;
+                let y_b = y_bf16.slice(0, u64::from(nr) * (K as u64) * 2)?;
+
+                // Y[nr, K] = W_chunk[nr, D] @ Q[K, D]^T
+                blas.gemm(&GemmDesc {
+                    op_a: GemmOp::Transposed,
+                    op_b: GemmOp::AsStored,
+                    m: K as u32,
+                    n: nr,
+                    k: dim,
+                    lda: dim,
+                    ldb: dim,
+                    ldc: K as u32,
+                    a: q_bf16.view(),
+                    b: w_chunk,
+                    c: y_f,
+                    alpha: 1.0,
+                    beta: 0.0,
+                    dtype: GemmDType::BF16,
+                    reduction: GemmReduction::Fastest,
+                })?;
+                ops::f32_to_bf16(backend.as_ref(), nr * (K as u32), y_f, y_b)?;
+
+                // B[K, D] += Y[nr, K]^T @ W_chunk[nr, D]
+                blas.gemm(&GemmDesc {
+                    op_a: GemmOp::AsStored,
+                    op_b: GemmOp::Transposed,
+                    m: dim,
+                    n: K as u32,
+                    k: nr,
+                    lda: dim,
+                    ldb: K as u32,
+                    ldc: dim,
+                    a: w_chunk,
+                    b: y_b,
+                    c: b_f32.view(),
+                    alpha: 1.0,
+                    beta: if r0 == 0 { 0.0 } else { 1.0 },
+                    dtype: GemmDType::BF16,
+                    reduction: GemmReduction::Fastest,
+                })?;
+                r0 += nr;
+            }
+            backend.copy_d2h(b_f32.view(), bytemuck::cast_slice_mut(&mut q_host))?;
+            mgs_orthonormalize(&mut q_host, K, d);
+        }
+
+        // Small Gram matrix G[K, K] = Q (W^T W) Q^T = sum_chunks Y_chunk^T @ Y_chunk
+        upload_q(&q_host, &mut q_u16, &q_bf16)?;
+        let mut r0 = 0u32;
+        while r0 < vocab {
+            let nr = chunk.min(vocab - r0);
+            let w_chunk = lm_head_bf16.slice(
+                u64::from(r0) * u64::from(dim) * 2,
+                u64::from(nr) * u64::from(dim) * 2,
+            )?;
+            let y_f = y_f32.slice(0, u64::from(nr) * (K as u64) * 4)?;
+            let y_b = y_bf16.slice(0, u64::from(nr) * (K as u64) * 2)?;
+            blas.gemm(&GemmDesc {
+                op_a: GemmOp::Transposed,
+                op_b: GemmOp::AsStored,
+                m: K as u32,
+                n: nr,
+                k: dim,
+                lda: dim,
+                ldb: dim,
+                ldc: K as u32,
+                a: q_bf16.view(),
+                b: w_chunk,
+                c: y_f,
+                alpha: 1.0,
+                beta: 0.0,
+                dtype: GemmDType::BF16,
+                reduction: GemmReduction::Fastest,
+            })?;
+            ops::f32_to_bf16(backend.as_ref(), nr * (K as u32), y_f, y_b)?;
+            blas.gemm(&GemmDesc {
+                op_a: GemmOp::AsStored,
+                op_b: GemmOp::Transposed,
+                m: K as u32,
+                n: K as u32,
+                k: nr,
+                lda: K as u32,
+                ldb: K as u32,
+                ldc: K as u32,
+                a: y_b,
+                b: y_b,
+                c: g_f32.view(),
+                alpha: 1.0,
+                beta: if r0 == 0 { 0.0 } else { 1.0 },
+                dtype: GemmDType::BF16,
+                reduction: GemmReduction::Fastest,
+            })?;
+            r0 += nr;
+        }
+        let mut g_host_f32 = vec![0.0f32; K * K];
+        backend.copy_d2h(g_f32.view(), bytemuck::cast_slice_mut(&mut g_host_f32))?;
+
+        // Symmetrize G in f64 and run cyclic Jacobi eigendecomposition (K = 272 -> ~25 ms)
+        let mut a = vec![0.0f64; K * K];
+        for i in 0..K {
+            for j in 0..K {
+                a[i * K + j] = 0.5 * (f64::from(g_host_f32[i * K + j]) + f64::from(g_host_f32[j * K + i]));
+            }
+        }
+        let mut eigvecs = vec![0.0f64; K * K];
+        for i in 0..K {
+            eigvecs[i * K + i] = 1.0;
+        }
+        for _sweep in 0..12 {
+            let mut max_off = 0.0f64;
+            for p in 0..K {
+                for q in (p + 1)..K {
+                    let apq = a[p * K + q];
+                    let abs_apq = apq.abs();
+                    if abs_apq > max_off {
+                        max_off = abs_apq;
+                    }
+                    if abs_apq < 1e-13 {
+                        continue;
+                    }
+                    let app = a[p * K + p];
+                    let aqq = a[q * K + q];
+                    let tau = (aqq - app) / (2.0 * apq);
+                    let t = if tau >= 0.0 {
+                        1.0 / (tau + (1.0 + tau * tau).sqrt())
+                    } else {
+                        -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                    };
+                    let c = 1.0 / (1.0 + t * t).sqrt();
+                    let s = t * c;
+                    a[p * K + p] = app - t * apq;
+                    a[q * K + q] = aqq + t * apq;
+                    a[p * K + q] = 0.0;
+                    a[q * K + p] = 0.0;
+                    for r in 0..K {
+                        if r != p && r != q {
+                            let arp = a[r * K + p];
+                            let arq = a[r * K + q];
+                            let nrp = c * arp - s * arq;
+                            let nrq = s * arp + c * arq;
+                            a[r * K + p] = nrp;
+                            a[p * K + r] = nrp;
+                            a[r * K + q] = nrq;
+                            a[q * K + r] = nrq;
+                        }
+                    }
+                    for r in 0..K {
+                        let vrp = eigvecs[r * K + p];
+                        let vrq = eigvecs[r * K + q];
+                        eigvecs[r * K + p] = c * vrp - s * vrq;
+                        eigvecs[r * K + q] = s * vrp + c * vrq;
+                    }
+                }
+            }
+            if max_off < 1e-11 {
+                break;
+            }
+        }
+
+        let mut order: Vec<usize> = (0..K).collect();
+        order.sort_by(|&i, &j| {
+            a[j * K + j]
+                .partial_cmp(&a[i * K + i])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        // V_r[RANK, D] = E_top[RANK, K] @ Q[K, D]
+        let mut vr_u16 = vec![0u16; RANK * d];
+        for (row_out, &eig_col) in order.iter().take(RANK).enumerate() {
+            let mut acc = vec![0.0f64; d];
+            for k_i in 0..K {
+                let coeff = eigvecs[k_i * K + eig_col];
+                let q_row = &q_host[k_i * d..(k_i + 1) * d];
+                for c in 0..d {
+                    acc[c] += coeff * f64::from(q_row[c]);
+                }
+            }
+            let dst = &mut vr_u16[row_out * d..(row_out + 1) * d];
+            for c in 0..d {
+                dst[c] = f32_to_bf16_u16(acc[c] as f32);
+            }
+        }
+
+        let v_r = alloc_tagged(backend, tag, (RANK * d * 2) as u64)?;
+        backend.copy_h2d(v_r.view(), bytemuck::cast_slice(&vr_u16))?;
+
+        let strided_tiles = vocab.is_multiple_of(1024);
+        let num_tiles = vocab.div_ceil(1024);
+        let u_r_fp8 = alloc_tagged(backend, tag, (v_usize * RANK) as u64)?;
+        let u_r_scale = alloc_tagged(backend, tag, (v_usize * 4) as u64)?;
+
+        // Project U_r[V, RANK] = W[V, D] @ V_r[RANK, D]^T in chunks and pack strided-tile FP8 on GPU!
+        let mut r0 = 0u32;
+        while r0 < vocab {
+            let nr = chunk.min(vocab - r0);
+            let w_chunk = lm_head_bf16.slice(
+                u64::from(r0) * u64::from(dim) * 2,
+                u64::from(nr) * u64::from(dim) * 2,
+            )?;
+            let u_chunk = y_f32.slice(0, u64::from(nr) * (RANK as u64) * 4)?;
+            blas.gemm(&GemmDesc {
+                op_a: GemmOp::Transposed,
+                op_b: GemmOp::AsStored,
+                m: RANK as u32,
+                n: nr,
+                k: dim,
+                lda: dim,
+                ldb: dim,
+                ldc: RANK as u32,
+                a: v_r.view(),
+                b: w_chunk,
+                c: u_chunk,
+                alpha: 1.0,
+                beta: 0.0,
+                dtype: GemmDType::BF16,
+                reduction: GemmReduction::Fastest,
+            })?;
+            ops::pca_pack_u_fp8(
+                backend.as_ref(),
+                ops::PcaPackUArgs {
+                    row0: r0,
+                    nr,
+                    rank: RANK as u32,
+                    num_tiles,
+                    strided_tiles: u32::from(strided_tiles),
+                },
+                u_chunk,
+                u_r_fp8.view(),
+                u_r_scale.view(),
+            )?;
+            r0 += nr;
+        }
+        backend.sync()?;
+
+        let mib = (v_r.len() + u_r_fp8.len() + u_r_scale.len()) as f64 / (1024.0 * 1024.0);
+        tracing::info!(
+            rank = RANK,
+            vocab,
+            dim,
+            num_tiles,
+            strided_tiles,
+            mib = format_args!("{mib:.2}"),
+            build_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
+            "built PCA-256 fast MTP draft LM head on GPU"
+        );
+        Ok(Some(Self {
+            vocab_size: vocab,
+            dim,
+            rank: RANK as u32,
+            num_tiles,
+            strided_tiles,
+            v_r,
+            u_r_fp8,
+            u_r_scale,
+        }))
+    }
+}
+
 /// All device-resident weights for the NemoChonk text trunk.
 #[derive(Debug)]
 pub struct NemoChonkWeights {
+    /// Optional lossless 12-bit LM head shadow for sampled verify passes.
     pub(crate) decode_head: Option<ops::DecodeProjection>,
+    /// Optional MXFP8 LM head shadow for decode and sampled verify passes.
+    pub(crate) mx8_head: Option<ops::Mxfp8Weight>,
     /// Token embedding table (`BF16 [vocab_size, dim]`).
     pub tok_embeddings: DeviceBuffer,
     /// Folded transformer blocks (`0..cfg.blocks.len()`).
@@ -699,19 +1164,244 @@ pub struct NemoChonkWeights {
     pub output: Option<DeviceBuffer>,
     /// Optional 4-bit / 1-bit LM head screening shadows packed on device at load.
     pub lm_shadows: Option<LmHeadShadows>,
+    /// Optional rank-256 PCA fast MTP draft LM head built on GPU at load.
+    pub(crate) pca_draft_head: Option<PcaDraftHead>,
 }
 
 impl NemoChonkWeights {
-    pub(crate) fn pack_decode(
+    pub(crate) fn pack_decode_with_dir(
         &mut self,
         backend: &Arc<dyn Backend>,
-        dim: u32,
+        dir: &ConsolidatedDir,
+        cfg: &NemoChonkConfig,
         packing: ops::DecodePacking,
     ) -> CoreResult<()> {
-        use ops::{DecodePacking, DecodeProjection};
+        use ops::{DecodePacking, DecodeProjection, Mxfp8Weight};
         if packing == DecodePacking::Original {
             return Ok(());
         }
+        if packing == DecodePacking::Mxfp8 {
+            let caps = FastCaps::probe(backend.as_ref());
+            if !caps.mxfp8_linear || !cfg.dim.is_multiple_of(32) {
+                return Ok(());
+            }
+            // Full-trunk MXFP8 shadows are ~4.0 GiB total. Require comfortable headroom
+            // for vision, KV pool, and scratch allocations.
+            let est_bytes = 4_600_000_000u64;
+            if backend
+                .memory_info()
+                .is_none_or(|m| m.free < est_bytes + (8 << 30))
+            {
+                return Ok(());
+            }
+            let d = cfg.dim;
+            let d64 = u64::from(d);
+            let blocks_k = d64 / 32;
+            let mut quant_count = 0u32;
+            let mut ckpt_scale_count = 0u32;
+            for (spec, blk) in cfg.blocks.iter().zip(&mut self.blocks) {
+                let mp = format!("layers.{}", spec.mixer_sublayer);
+                match &mut blk.mixer {
+                    MixerWeights::Gdp(g) => {
+                        let gdp = &cfg.gdp;
+                        let q_dim = gdp.n_qk_heads * gdp.qk_head_dim;
+                        let k_dim = gdp.n_qk_heads * gdp.num_householder * gdp.qk_head_dim;
+                        let v_dim = gdp.n_v_heads * gdp.num_householder * gdp.v_head_dim;
+                        let v_out = gdp.n_v_heads * gdp.v_head_dim;
+                        let mx_rows = q_dim + k_dim + v_dim + v_out;
+                        let w_slice = g.w_in.slice(0, u64::from(mx_rows) * d64 * 2)?;
+                        g.mx8_in = Some(Mxfp8Weight::quantize(
+                            backend,
+                            MemTag::WeightsRecurrent,
+                            w_slice,
+                            None,
+                            d,
+                            mx_rows,
+                        )?);
+                        g.mx8_wo = Some(Mxfp8Weight::quantize(
+                            backend,
+                            MemTag::WeightsRecurrent,
+                            g.wo.view(),
+                            None,
+                            v_out,
+                            d,
+                        )?);
+                        quant_count += 2;
+                    }
+                    MixerWeights::SparseMqa(mqa) => {
+                        let dsa = cfg.dsa.as_ref().expect("SparseMqa block has dsa config");
+                        let q_dim = cfg.n_heads * cfg.head_dim;
+                        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+                        let mx_rows = q_dim + 2 * kv_dim;
+                        let q_in_names = [
+                            format!("{mp}.attention.wq.qscale_weight"),
+                            format!("{mp}.attention.wk.qscale_weight"),
+                            format!("{mp}.attention.wv.qscale_weight"),
+                        ];
+                        let qs_in = dir.try_upload_stacked_qscale(
+                            backend,
+                            &[
+                                (&q_in_names[0], [u64::from(q_dim), blocks_k]),
+                                (&q_in_names[1], [u64::from(kv_dim), blocks_k]),
+                                (&q_in_names[2], [u64::from(kv_dim), blocks_k]),
+                            ],
+                        )?;
+                        if qs_in.is_some() {
+                            ckpt_scale_count += 1;
+                        }
+                        let w_slice = mqa.w_in.slice(0, u64::from(mx_rows) * d64 * 2)?;
+                        mqa.mx8_in = Some(Mxfp8Weight::quantize(
+                            backend,
+                            MemTag::WeightsAttention,
+                            w_slice,
+                            qs_in.as_ref().map(DeviceBuffer::view),
+                            d,
+                            mx_rows,
+                        )?);
+
+                        let wo_qs_name = format!("{mp}.attention.wo.qscale_weight");
+                        let qs_wo = dir.try_upload_stacked_qscale(
+                            backend,
+                            &[(&wo_qs_name, [d64, u64::from(q_dim) / 32])],
+                        )?;
+                        if qs_wo.is_some() {
+                            ckpt_scale_count += 1;
+                        }
+                        mqa.mx8_wo = Some(Mxfp8Weight::quantize(
+                            backend,
+                            MemTag::WeightsAttention,
+                            mqa.wo.view(),
+                            qs_wo.as_ref().map(DeviceBuffer::view),
+                            q_dim,
+                            d,
+                        )?);
+
+                        let wqb_rows = dsa.n_heads * dsa.head_dim;
+                        let wqb_qs_name = format!("{mp}.attention.indexer.wq_b.qscale_weight");
+                        let qs_wqb = dir.try_upload_stacked_qscale(
+                            backend,
+                            &[(&wqb_qs_name, [u64::from(wqb_rows), blocks_k])],
+                        )?;
+                        if qs_wqb.is_some() {
+                            ckpt_scale_count += 1;
+                        }
+                        mqa.indexer.mx8_wq_b = Some(Mxfp8Weight::quantize(
+                            backend,
+                            MemTag::WeightsAttention,
+                            mqa.indexer.wq_b.view(),
+                            qs_wqb.as_ref().map(DeviceBuffer::view),
+                            d,
+                            wqb_rows,
+                        )?);
+                        quant_count += 3;
+                    }
+                }
+                match &mut blk.ffn {
+                    FfnWeights::None => {}
+                    FfnWeights::Dense { weights: fw, .. } => {
+                        let ffn_sub = spec.ffn_sublayer.unwrap_or(spec.mixer_sublayer);
+                        let fp = format!("layers.{ffn_sub}");
+                        let h = cfg.hidden_dim;
+                        let w1_qs_name = format!("{fp}.ffn.ffn.w1.qscale_weight");
+                        let qs_w1 = dir.try_upload_stacked_qscale(
+                            backend,
+                            &[(&w1_qs_name, [u64::from(h), blocks_k])],
+                        )?;
+                        if qs_w1.is_some() {
+                            ckpt_scale_count += 1;
+                        }
+                        fw.mx8_w1 = Some(Mxfp8Weight::quantize(
+                            backend,
+                            MemTag::WeightsOther,
+                            fw.w1.view(),
+                            qs_w1.as_ref().map(DeviceBuffer::view),
+                            d,
+                            h,
+                        )?);
+
+                        let w2_qs_name = format!("{fp}.ffn.ffn.w2.qscale_weight");
+                        let qs_w2 = dir.try_upload_stacked_qscale(
+                            backend,
+                            &[(&w2_qs_name, [d64, u64::from(h) / 32])],
+                        )?;
+                        if qs_w2.is_some() {
+                            ckpt_scale_count += 1;
+                        }
+                        fw.mx8_w2 = Some(Mxfp8Weight::quantize(
+                            backend,
+                            MemTag::WeightsOther,
+                            fw.w2.view(),
+                            qs_w2.as_ref().map(DeviceBuffer::view),
+                            h,
+                            d,
+                        )?);
+                        quant_count += 2;
+                    }
+                    FfnWeights::Moe { weights: mw, .. } => {
+                        let moe = cfg.moe.as_ref().expect("MoE block has moe config");
+                        let eh = moe.expert_hidden_dim;
+                        let fp = if dir.contains(&format!("{mp}.shared_experts.w1.qscale_weight")) {
+                            mp.clone()
+                        } else if let Some(ffn_sub) = spec.ffn_sublayer {
+                            format!("layers.{ffn_sub}")
+                        } else {
+                            mp.clone()
+                        };
+                        let sw1_qs_name = format!("{fp}.shared_experts.w1.qscale_weight");
+                        let qs_sw1 = dir.try_upload_stacked_qscale(
+                            backend,
+                            &[(&sw1_qs_name, [u64::from(eh), blocks_k])],
+                        )?;
+                        if qs_sw1.is_some() {
+                            ckpt_scale_count += 1;
+                        }
+                        mw.mx8_shared_w1 = Some(Mxfp8Weight::quantize(
+                            backend,
+                            MemTag::WeightsExperts,
+                            mw.shared_w1.view(),
+                            qs_sw1.as_ref().map(DeviceBuffer::view),
+                            d,
+                            eh,
+                        )?);
+
+                        let sw2_qs_name = format!("{fp}.shared_experts.w2.qscale_weight");
+                        let qs_sw2 = dir.try_upload_stacked_qscale(
+                            backend,
+                            &[(&sw2_qs_name, [d64, u64::from(eh) / 32])],
+                        )?;
+                        if qs_sw2.is_some() {
+                            ckpt_scale_count += 1;
+                        }
+                        mw.mx8_shared_w2 = Some(Mxfp8Weight::quantize(
+                            backend,
+                            MemTag::WeightsExperts,
+                            mw.shared_w2.view(),
+                            qs_sw2.as_ref().map(DeviceBuffer::view),
+                            eh,
+                            d,
+                        )?);
+                        quant_count += 2;
+                    }
+                }
+            }
+            self.mx8_head = Some(Mxfp8Weight::quantize(
+                backend,
+                MemTag::WeightsHead,
+                self.lm_head(),
+                None,
+                d,
+                cfg.vocab_size,
+            )?);
+            quant_count += 1;
+            backend.sync()?;
+            tracing::info!(
+                matrices = quant_count,
+                ckpt_qscales = ckpt_scale_count,
+                "quantized full dense trunk and target LM head to MXFP8 for decode"
+            );
+            return Ok(());
+        }
+        let dim = cfg.dim;
         let int8 = packing == DecodePacking::Int8;
         let has = |name| {
             backend
@@ -887,6 +1577,8 @@ fn load_block(
             let w_in_slices = compute_bf16_slices([q_dim, k_dim, v_dim, v_out, nh, nb], d);
             MixerWeights::Gdp(Box::new(GdpWeights {
                 decode_in: None,
+                mx8_in: None,
+                mx8_wo: None,
                 w_in,
                 w_in_slices,
                 q_conv1d: dir.upload(
@@ -986,6 +1678,7 @@ fn load_block(
                     StDType::Bf16,
                     &[idx_h * idx_d, d],
                 )?,
+                mx8_wq_b: None,
                 k_norm_w: dir.upload(
                     backend,
                     mixer_tag,
@@ -1010,6 +1703,7 @@ fn load_block(
             };
             MixerWeights::SparseMqa(Box::new(SparseMqaWeights {
                 w_in,
+                mx8_in: None,
                 w_in_slices,
                 wo: dir.upload(
                     backend,
@@ -1018,6 +1712,7 @@ fn load_block(
                     StDType::Bf16,
                     &[d, q_dim],
                 )?,
+                mx8_wo: None,
                 indexer,
             }))
         }
@@ -1057,7 +1752,12 @@ fn load_block(
             FfnWeights::Dense {
                 conn,
                 norm,
-                weights: DenseFfnWeights { w1, w2 },
+                weights: DenseFfnWeights {
+                    w1,
+                    mx8_w1: None,
+                    w2,
+                    mx8_w2: None,
+                },
             }
         }
         FfnKind::Moe => {
@@ -1223,7 +1923,9 @@ fn load_block(
                     routed_expert_norm,
                     up_proj,
                     shared_w1,
+                    mx8_shared_w1: None,
                     shared_w2,
+                    mx8_shared_w2: None,
                     bank,
                 }),
             }
@@ -1340,6 +2042,15 @@ pub(crate) fn load_weights_with_scratch(
         None
     };
 
+    let pca_draft_head = if caps.pca_block_verify {
+        let lm_view = output
+            .as_ref()
+            .map_or_else(|| tok_embeddings.view(), DeviceBuffer::view);
+        PcaDraftHead::build_on_gpu(backend, lm_view, cfg.vocab_size, cfg.dim)?
+    } else {
+        None
+    };
+
     let mut blocks = Vec::with_capacity(cfg.blocks.len());
     let mut total_dead: u64 = 0;
     let mut total_neurons: u64 = 0;
@@ -1369,12 +2080,14 @@ pub(crate) fn load_weights_with_scratch(
 
     Ok(NemoChonkWeights {
         decode_head: None,
+        mx8_head: None,
         tok_embeddings,
         blocks,
         final_read_logit,
         final_norm,
         output,
         lm_shadows,
+        pca_draft_head,
     })
 }
 

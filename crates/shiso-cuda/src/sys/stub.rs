@@ -104,11 +104,30 @@ pub(crate) fn integrated(_device: CuDevice) -> SysResult<bool> {
     Err(SysError::no_driver("cuDeviceGetAttribute"))
 }
 
+/// Queries the context's supported stream priority range `(least, greatest)`.
+///
+/// # Errors
+///
+/// Always, on this target.
+pub(crate) fn stream_priority_range() -> SysResult<(i32, i32)> {
+    Err(SysError::no_driver("cuCtxGetStreamPriorityRange"))
+}
+
+/// Opens a non-blocking stream at `priority`.
+///
+/// # Errors
+///
+/// Always, on this target.
+pub(crate) fn stream_create_with_priority(_priority: i32) -> SysResult<CuStream> {
+    Err(SysError::no_driver("cuStreamCreateWithPriority"))
+}
+
 /// Opens a stream.
 ///
 /// # Errors
 ///
 /// Always, on this target.
+#[allow(dead_code)]
 pub(crate) fn stream_create() -> SysResult<CuStream> {
     Err(SysError::no_driver("cuStreamCreate"))
 }

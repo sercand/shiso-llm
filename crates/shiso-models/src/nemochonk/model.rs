@@ -27,8 +27,199 @@
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
+
+/// Optional step-level profiler enabled via `SHISO_NC_STEP_PROF=1` (outer phases,
+/// preserving CUDA graphs) or `SHISO_NC_STEP_PROF=2` (adds eager per-block + LM breakdown).
+fn step_prof_level() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        std::env::var("SHISO_NC_STEP_PROF")
+            .ok()
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(0)
+    })
+}
+
+#[derive(Debug, Default)]
+struct StepProf {
+    key: (&'static str, usize, bool),
+    steps: u64,
+    total_accepted: u64,
+    total_drafted: u64,
+    draft_ms: f64,
+    verify_gpu_ms: f64,
+    readback_ms: f64,
+    host_choose_ms: f64,
+    gdp_rollback_ms: f64,
+    mtp_absorb_ms: f64,
+    page_sync_ms: f64,
+    blk_gdp_only_ms: f64,
+    blk_gdp_dense_ms: f64,
+    blk_gdp_moe_ms: f64,
+    blk_mqa_moe_ms: f64,
+    lm_head_ms: f64,
+    wall_ms: f64,
+    verify_done_at: Option<Instant>,
+    last_step_end: Option<Instant>,
+    cur_draft_ms: f64,
+    cur_verify_gpu_ms: f64,
+    cur_readback_ms: f64,
+    cur_host_choose_ms: f64,
+    cur_gdp_rollback_ms: f64,
+    cur_mtp_absorb_ms: f64,
+    cur_page_sync_ms: f64,
+    cur_blk_gdp_only_ms: f64,
+    cur_blk_gdp_dense_ms: f64,
+    cur_blk_gdp_moe_ms: f64,
+    cur_blk_mqa_moe_ms: f64,
+    cur_lm_head_ms: f64,
+    cur_key: (&'static str, usize, bool),
+    cur_drafted: u64,
+}
+
+impl StepProf {
+    fn begin_step(&mut self, tag: &'static str, batch: usize, graphed: bool) {
+        let k = (tag, batch, graphed);
+        if self.steps > 0 && self.key != k {
+            self.flush();
+        }
+        self.cur_key = k;
+        self.cur_draft_ms = 0.0;
+        self.cur_verify_gpu_ms = 0.0;
+        self.cur_readback_ms = 0.0;
+        self.cur_host_choose_ms = 0.0;
+        self.cur_gdp_rollback_ms = 0.0;
+        self.cur_mtp_absorb_ms = 0.0;
+        self.cur_page_sync_ms = 0.0;
+        self.cur_blk_gdp_only_ms = 0.0;
+        self.cur_blk_gdp_dense_ms = 0.0;
+        self.cur_blk_gdp_moe_ms = 0.0;
+        self.cur_blk_mqa_moe_ms = 0.0;
+        self.cur_lm_head_ms = 0.0;
+        self.cur_drafted = 0;
+        self.verify_done_at = None;
+    }
+
+    fn finish_step(&mut self, accepted: u64, drafted: u64) {
+        let now = Instant::now();
+        if let Some(prev) = self.last_step_end {
+            let dt = now.duration_since(prev).as_secs_f64() * 1000.0;
+            if dt < 1000.0 {
+                self.wall_ms += dt;
+            }
+        }
+        self.last_step_end = Some(now);
+        self.key = self.cur_key;
+        self.steps += 1;
+        self.total_accepted += accepted;
+        self.total_drafted += drafted;
+        self.draft_ms += self.cur_draft_ms;
+        self.verify_gpu_ms += self.cur_verify_gpu_ms;
+        self.readback_ms += self.cur_readback_ms;
+        self.host_choose_ms += self.cur_host_choose_ms;
+        self.gdp_rollback_ms += self.cur_gdp_rollback_ms;
+        self.mtp_absorb_ms += self.cur_mtp_absorb_ms;
+        self.page_sync_ms += self.cur_page_sync_ms;
+        self.blk_gdp_only_ms += self.cur_blk_gdp_only_ms;
+        self.blk_gdp_dense_ms += self.cur_blk_gdp_dense_ms;
+        self.blk_gdp_moe_ms += self.cur_blk_gdp_moe_ms;
+        self.blk_mqa_moe_ms += self.cur_blk_mqa_moe_ms;
+        self.lm_head_ms += self.cur_lm_head_ms;
+        if self.steps >= 50 {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.steps == 0 {
+            return;
+        }
+        let n = self.steps as f64;
+        let (tag, batch, graphed) = self.key;
+        let sum_ms = (self.draft_ms
+            + self.verify_gpu_ms
+            + self.readback_ms
+            + self.host_choose_ms
+            + self.gdp_rollback_ms
+            + self.mtp_absorb_ms
+            + self.page_sync_ms)
+            / n;
+        let tok_per_step = (self.steps * batch as u64 + self.total_accepted) as f64 / n;
+        let accept_pct = if self.total_drafted > 0 {
+            100.0 * self.total_accepted as f64 / self.total_drafted as f64
+        } else {
+            0.0
+        };
+        if step_prof_level() >= 2 {
+            tracing::info!(
+                tag,
+                batch,
+                graphed,
+                steps = self.steps,
+                sum_ms = format_args!("{sum_ms:.2}"),
+                wall_ms = format_args!("{:.2}", self.wall_ms / n),
+                draft_ms = format_args!("{:.2}", self.draft_ms / n),
+                verify_gpu_ms = format_args!("{:.2}", self.verify_gpu_ms / n),
+                readback_ms = format_args!("{:.2}", self.readback_ms / n),
+                host_choose_ms = format_args!("{:.2}", self.host_choose_ms / n),
+                gdp_rb_ms = format_args!("{:.2}", self.gdp_rollback_ms / n),
+                mtp_abs_ms = format_args!("{:.2}", self.mtp_absorb_ms / n),
+                page_sync_ms = format_args!("{:.2}", self.page_sync_ms / n),
+                blk_gdp_only_ms = format_args!("{:.2}", self.blk_gdp_only_ms / n),
+                blk_gdp_dense_ms = format_args!("{:.2}", self.blk_gdp_dense_ms / n),
+                blk_gdp_moe_ms = format_args!("{:.2}", self.blk_gdp_moe_ms / n),
+                blk_mqa_moe_ms = format_args!("{:.2}", self.blk_mqa_moe_ms / n),
+                lm_head_ms = format_args!("{:.2}", self.lm_head_ms / n),
+                accept_pct = format_args!("{accept_pct:.1}"),
+                tok_per_step = format_args!("{tok_per_step:.2}"),
+                "NC_STEP_PROF"
+            );
+        } else {
+            tracing::info!(
+                tag,
+                batch,
+                graphed,
+                steps = self.steps,
+                sum_ms = format_args!("{sum_ms:.2}"),
+                wall_ms = format_args!("{:.2}", self.wall_ms / n),
+                draft_ms = format_args!("{:.2}", self.draft_ms / n),
+                verify_gpu_ms = format_args!("{:.2}", self.verify_gpu_ms / n),
+                readback_ms = format_args!("{:.2}", self.readback_ms / n),
+                host_choose_ms = format_args!("{:.2}", self.host_choose_ms / n),
+                gdp_rb_ms = format_args!("{:.2}", self.gdp_rollback_ms / n),
+                mtp_abs_ms = format_args!("{:.2}", self.mtp_absorb_ms / n),
+                page_sync_ms = format_args!("{:.2}", self.page_sync_ms / n),
+                accept_pct = format_args!("{accept_pct:.1}"),
+                tok_per_step = format_args!("{tok_per_step:.2}"),
+                "NC_STEP_PROF"
+            );
+        }
+        self.steps = 0;
+        self.total_accepted = 0;
+        self.total_drafted = 0;
+        self.draft_ms = 0.0;
+        self.verify_gpu_ms = 0.0;
+        self.readback_ms = 0.0;
+        self.host_choose_ms = 0.0;
+        self.gdp_rollback_ms = 0.0;
+        self.mtp_absorb_ms = 0.0;
+        self.page_sync_ms = 0.0;
+        self.blk_gdp_only_ms = 0.0;
+        self.blk_gdp_dense_ms = 0.0;
+        self.blk_gdp_moe_ms = 0.0;
+        self.blk_mqa_moe_ms = 0.0;
+        self.lm_head_ms = 0.0;
+        self.wall_ms = 0.0;
+    }
+}
+
+impl Drop for StepProf {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
 
 use bytemuck::cast_slice;
 use shiso_core::media::MediaKey;
@@ -49,25 +240,30 @@ use super::ckpt::{
     SessionMediaKey, build_cache_tokens, cache_err, open_kv_cache,
 };
 use super::config::{BlockSpec, NemoChonkConfig};
-use super::mtp::{DraftBlockDesc, DraftBlocksBatchDesc, MtpSettleEntry, NemoChonkMtpDrafter};
+use super::mtp::{
+    DraftBlockDesc, DraftBlocksBatchDesc, DraftPcaWindowDesc, MtpSettleEntry, NemoChonkMtpDrafter,
+};
 use super::ops::{
     self, ARGMAX_STAGE1_BLOCKS, AbliterateProjectArgs, AbliterateProjectViews, ArgmaxArgs,
     BatchRowMeta, BatchSessMeta, EmbedF32Args, EmbedWideArgs, FP8_MQA_KV_ROW_BYTES, FastCaps,
-    GatedNormArgs, GdpConvArgs, GdpConvQkvBatchArgs, GdpConvQkvBatchViews, GdpConvQkvPrefillViews,
-    GdpConvQkvSnapArgs, GdpConvQkvSnapViews, GdpPrefillPrepArgs, GdpPrefillPrepViews,
-    GdpPrefillScanArgs, GdpPrefillScanBatchArgs, GdpPrefillScanBatchViews, GdpPrefillScanViews,
-    GdpRecBatchArgs, GdpRecBatchViews, GdpRecSnapArgs, GdpRecurrenceArgs, GdpRecurrenceViews,
-    IDX_TOPK_MULTIBLOCK_MIN_SEQ, IdxKCacheArgs, IdxQQuantArgs, IdxScoresArgs, IdxScoresBatchArgs,
-    IdxTopkArgs, IdxTopkBatchArgs, IdxTopkMbViews, KvWriteBatchArgs, KvWriteDposArgs,
+    GatedNormArgs, GdpB1Ctrl, GdpConvArgs, GdpConvB1Args, GdpConvB1BatchViews, GdpConvB1Views,
+    GdpConvQkvBatchArgs, GdpConvQkvBatchViews, GdpConvQkvPrefillViews, GdpConvQkvSnapArgs,
+    GdpConvQkvSnapViews, GdpPrefillPrepArgs, GdpPrefillPrepViews, GdpPrefillScanArgs,
+    GdpPrefillScanBatchArgs, GdpPrefillScanBatchViews, GdpPrefillScanViews, GdpRecB1Args,
+    GdpRecB1BatchViews, GdpRecB1Views, GdpRecBatchArgs, GdpRecBatchViews, GdpRecSnapArgs,
+    GdpRecurrenceArgs, GdpRecurrenceViews, IDX_TOPK_MULTIBLOCK_MIN_SEQ, IdxDposArgs,
+    IdxKCacheArgs, IdxQQuantArgs, IdxScoresArgs, IdxScoresBatchArgs, IdxTopkArgs,
+    IdxTopkBatchArgs, IdxTopkMbViews, KvWriteBatchArgs, KvWriteDposArgs,
     LM_XPACK_STRIDE_U32, LinearArgs, LinearRelu2Args, LinearSplit2Args, LinearSplit4Args,
     LinearSplit6Args, LinearWideWriteArgs, LinearWideWriteViews, LmHeadQ4GreedyViews, LmScreenArgs,
     MOE_PREFILL_GROUP_ROWS, MOE_W1W2_K_SPLITS_MAX, MQA_SPLITK_SPLITS, MoeGroupedViews, MoePlanArgs,
     MoePlanPrefillArgs, MoeReduceSplitArgs, MoeRouteArgs, MoeW1Args, MoeW1CompactArgs,
     MoeW1CompactViews, MoeW1TcArgs, MoeW1TcViews, MoeW1W2FusedArgs, MoeW1W2FusedViews, MoeW2Args,
     MoeW2SparseArgs, MoeW2SparseViews, MoeW2TcArgs, MoeW2TcViews, MqaAttnArgs, MqaAttnBatchArgs,
-    MqaAttnSplitkArgs, MqaKvWriteArgs, MqaSharedKvArgs, MqaSplitkViews, NormArgs,
-    Q4_BATCH_MAX_ROWS, Split4Views, Split6Views, SuppressArgs, TARGET_Q4_SURVIVOR_CAP,
-    V8_BATCH_MAX_ROWS, WideReadArgs, WideWriteViews,
+    MqaAttnSplitkArgs, MqaKvWriteArgs, MqaSharedKvArgs, MqaSplitkViews, NormArgs, PV_TILES,
+    ParallelVerifyViews, PvArgs, PvLaneDesc, PvRowDesc, Q4_BATCH_MAX_ROWS, Split4Views,
+    Split6Views, SuppressArgs, TARGET_Q4_SURVIVOR_CAP, V8_BATCH_MAX_ROWS, WideReadArgs,
+    WideWriteViews,
 };
 use super::stream::LoadScratch;
 use super::weights::{
@@ -84,8 +280,30 @@ struct PassWindow<'a> {
     kv_cap: u32,
     caps: FastCaps,
     use_pos_dev: bool,
+    graph_dsa_dpos: bool,
+    use_gdp_b1: bool,
+    gdp_b1_depth: u32,
     ablat: Option<&'a RuntimeAbliteration>,
 }
+
+/// Computes `(conv_total, layer_floats)` for Unified Anchored Deferred B1 GDP buffers.
+const fn gdp_b1_layout(cfg: &NemoChonkConfig) -> (u32, u32) {
+    let g = &cfg.gdp;
+    let q_dim = g.n_qk_heads * g.qk_head_dim;
+    let k_dim = q_dim * g.num_householder;
+    let v_dim = g.n_v_heads * g.v_head_dim * g.num_householder;
+    let conv_total = q_dim + k_dim + v_dim;
+    let ssm_floats = g.n_v_heads
+        + g.n_v_heads * g.num_householder * g.qk_head_dim
+        + g.n_v_heads * g.num_householder * g.v_head_dim;
+    (conv_total, conv_total + ssm_floats)
+}
+
+/// Fixed device control slot capacity for `Scratch::gdp_b1_ctrl` (never reallocates).
+const GDP_B1_CTRL_CAP: u32 = 64;
+
+/// Maximum context length graphed via `idx_scores_and_topk_dpos` (single-block radix top-k).
+const GRAPH_DSA_DPOS_MAX_SEQ: u32 = 65_536;
 
 /// Output mode for [`NemoChonkModel::forward_already_embedded`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -225,6 +443,12 @@ struct SessionState {
     media: bool,
     /// Validated content-keyed media path when `kv_set_media_key` was called.
     media_key: Option<SessionMediaKey>,
+    /// Ping-pong Anchored Deferred B1 buffer for zero-copy GDP rollback across all 32 GDP layers.
+    gdp_b1_buf: Option<DeviceBuffer>,
+    /// Number of accepted speculative draft rows (`0..=draft_depth`) awaiting in-register replay.
+    gdp_pending_tau: u32,
+    /// Active ping-pong bank (`0` or `1`) holding `gdp_pending_tau` B1 records to replay.
+    gdp_read_bank: u32,
 }
 
 impl SessionState {
@@ -354,6 +578,8 @@ struct BatchedPassCtx<'a> {
     max_seq_len: u32,
     save_snaps: bool,
     snap_depth: u32,
+    use_gdp_b1: bool,
+    gdp_b1_depth: u32,
     caps: FastCaps,
     sessions: &'a [SessionId],
     row_meta_host: &'a [BatchRowMeta],
@@ -534,10 +760,54 @@ struct Scratch {
     batch_sess_cap: u32,
     batch_row_cap: u32,
     batch_ptrs: Option<DeviceBuffer>,
+    batch_b1_ptrs: Option<DeviceBuffer>,
     batch_sess_meta: Option<DeviceBuffer>,
     batch_row_meta: Option<DeviceBuffer>,
+    /// Fixed device-resident Anchored Deferred B1 control structs (`[GDP_B1_CTRL_CAP]`).
+    gdp_b1_ctrl: DeviceBuffer,
     /// Optional per-row abliteration mask (`U8 [batch_row_cap]`) for mixed batches.
     ablat_row_mask: Option<DeviceBuffer>,
+    /// Lazily allocated scratch for 3-kernel FP64 Optimal Block Verification.
+    pv_scratch: Option<ParallelVerifyScratch>,
+}
+
+#[derive(Debug)]
+struct ParallelVerifyScratch {
+    cap_rows: u32,
+    cap_lanes: u32,
+    row_descs: DeviceBuffer,
+    lane_descs: DeviceBuffer,
+    tile_max: DeviceBuffer,
+    tile_argmax: DeviceBuffer,
+    tile_z_in: DeviceBuffer,
+    tile_z_out: DeviceBuffer,
+    tile_best_key: DeviceBuffer,
+    tile_best_id: DeviceBuffer,
+    out_accepted: DeviceBuffer,
+    out_next_tok: DeviceBuffer,
+}
+
+impl ParallelVerifyScratch {
+    fn alloc(backend: &Arc<dyn Backend>, cap_rows: u32, cap_lanes: u32) -> CoreResult<Self> {
+        let act = MemTag::Activations;
+        let r = u64::from(cap_rows.max(16));
+        let l = u64::from(cap_lanes.max(4));
+        let tiles = u64::from(PV_TILES);
+        Ok(Self {
+            cap_rows: cap_rows.max(16),
+            cap_lanes: cap_lanes.max(4),
+            row_descs: alloc_tagged(backend, act, r * (size_of::<PvRowDesc>() as u64))?,
+            lane_descs: alloc_tagged(backend, act, l * (size_of::<PvLaneDesc>() as u64))?,
+            tile_max: alloc_tagged(backend, act, r * tiles * 4)?,
+            tile_argmax: alloc_tagged(backend, act, r * tiles * 4)?,
+            tile_z_in: alloc_tagged(backend, act, r * tiles * 8)?,
+            tile_z_out: alloc_tagged(backend, act, r * tiles * 8)?,
+            tile_best_key: alloc_tagged(backend, act, r * tiles * 8)?,
+            tile_best_id: alloc_tagged(backend, act, r * tiles * 4)?,
+            out_accepted: alloc_tagged(backend, act, l * 4)?,
+            out_next_tok: alloc_tagged(backend, act, l * 4)?,
+        })
+    }
 }
 
 impl Scratch {
@@ -682,10 +952,30 @@ impl Scratch {
             batch_sess_cap: 0,
             batch_row_cap: 0,
             batch_ptrs: None,
+            batch_b1_ptrs: None,
             batch_sess_meta: None,
             batch_row_meta: None,
+            gdp_b1_ctrl: alloc_zeroed(
+                backend,
+                act,
+                u64::from(GDP_B1_CTRL_CAP) * (size_of::<GdpB1Ctrl>() as u64),
+            )?,
             ablat_row_mask: None,
+            pv_scratch: None,
         })
+    }
+
+    fn ensure_pv_cap(&mut self, backend: &Arc<dyn Backend>, rows: u32, lanes: u32) -> CoreResult<()> {
+        if self
+            .pv_scratch
+            .as_ref()
+            .is_none_or(|s| s.cap_rows < rows || s.cap_lanes < lanes)
+        {
+            let cr = rows.next_power_of_two().max(16);
+            let cl = lanes.next_power_of_two().max(4);
+            self.pv_scratch = Some(ParallelVerifyScratch::alloc(backend, cr, cl)?);
+        }
+        Ok(())
     }
 
     fn ensure_argmax_cap(&mut self, backend: &Arc<dyn Backend>, rows: u32) -> CoreResult<bool> {
@@ -767,8 +1057,9 @@ impl Scratch {
         cfg: &NemoChonkConfig,
         n_sessions: u32,
         total_rows: u32,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<bool> {
         let act = MemTag::Activations;
+        let mut grew = false;
         if n_sessions > self.batch_sess_cap {
             let cap = n_sessions.next_power_of_two().max(4);
             let ptr_slots = (cfg.num_gdp_blocks * 4 + cfg.num_mqa_blocks * 2) as u64;
@@ -777,12 +1068,18 @@ impl Scratch {
                 act,
                 (ptr_slots * u64::from(cap) * shiso_core::DEVICE_POINTER_BYTES).max(8),
             )?);
+            self.batch_b1_ptrs = Some(alloc_tagged(
+                backend,
+                act,
+                (u64::from(cap) * shiso_core::DEVICE_POINTER_BYTES).max(8),
+            )?);
             self.batch_sess_meta = Some(alloc_tagged(
                 backend,
                 act,
                 u64::from(cap) * (size_of::<BatchSessMeta>() as u64),
             )?);
             self.batch_sess_cap = cap;
+            grew = true;
         }
         if total_rows > self.batch_row_cap {
             let cap = total_rows.next_power_of_two().max(16);
@@ -792,8 +1089,9 @@ impl Scratch {
                 u64::from(cap) * (size_of::<BatchRowMeta>() as u64),
             )?);
             self.batch_row_cap = cap;
+            grew = true;
         }
-        Ok(())
+        Ok(grew)
     }
 
     fn ensure_ablat_mask(&mut self, backend: &Arc<dyn Backend>, rows: u32) -> CoreResult<()> {
@@ -808,12 +1106,13 @@ impl Scratch {
         Ok(())
     }
 
-    fn ensure_idx_scores(&mut self, backend: &Arc<dyn Backend>, bytes: u64) -> CoreResult<()> {
+    fn ensure_idx_scores(&mut self, backend: &Arc<dyn Backend>, bytes: u64) -> CoreResult<bool> {
         let need = bytes.max(4);
         if self.idx_scores.as_ref().is_none_or(|b| b.len() < need) {
             self.idx_scores = Some(alloc_tagged(backend, MemTag::IndexerScratch, need)?);
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn ensure_idx_mb(&mut self, backend: &Arc<dyn Backend>, rows: u32) -> CoreResult<()> {
@@ -968,6 +1267,8 @@ pub struct NemoChonkModel {
     staging_ckpt: Vec<u8>,
     /// Reusable host staging buffer for prompt-end frontier logits rows.
     staging_logits: Vec<u8>,
+    /// Optional env-gated (`SHISO_NC_STEP_PROF=1|2`) per-phase step profiler.
+    step_prof: StepProf,
 }
 
 impl NemoChonkModel {
@@ -1150,7 +1451,7 @@ impl NemoChonkModel {
         st_dir.configure(&backend, &config, spec_k > 0, policy)?;
         let mut load_scratch = LoadScratch::default();
         let mut weights = load_weights_with_scratch(&backend, &st_dir, &config, &mut load_scratch)?;
-        let (mtp, gdp_snaps) = if spec_k > 0 {
+        let (mut mtp, gdp_snaps) = if spec_k > 0 {
             let drafter = NemoChonkMtpDrafter::load_with_scratch(
                 Arc::clone(&backend),
                 &st_dir,
@@ -1164,7 +1465,6 @@ impl NemoChonkModel {
         };
         drop(load_scratch);
         backend.finish_imports();
-        drop(st_dir);
 
         let caps = FastCaps::probe(backend.as_ref());
         let has_streaming_bank = weights
@@ -1175,9 +1475,18 @@ impl NemoChonkModel {
             .blocks
             .iter()
             .any(|b| matches!(&b.ffn, FfnWeights::Moe { weights: m, .. } if m.bank.compacted().is_some()));
-        if !has_streaming_bank || packing == ops::DecodePacking::Int8 {
-            weights.pack_decode(&backend, config.dim, packing)?;
+        if !has_streaming_bank
+            || matches!(
+                packing,
+                ops::DecodePacking::Int8 | ops::DecodePacking::Mxfp8
+            )
+        {
+            weights.pack_decode_with_dir(&backend, &st_dir, &config, packing)?;
+            if let Some(drafter) = &mut mtp {
+                drafter.pack_decode_mxfp8(&st_dir, packing)?;
+            }
         }
+        drop(st_dir);
         let context_capacity = ctx.min(config.max_position_embeddings);
         let info = ModelInfo {
             context_capacity,
@@ -1209,6 +1518,7 @@ impl NemoChonkModel {
             caps,
             checkpoint_fingerprint,
             int8_decode: packing == ops::DecodePacking::Int8,
+            mxfp8_decode: weights.mx8_head.is_some(),
             backend_numerics: backend.numerics_id(),
         };
         let scratch = Scratch::alloc_for(&backend, &config, 16)?;
@@ -1281,6 +1591,7 @@ impl NemoChonkModel {
             clock_origin: Instant::now(),
             staging_ckpt: Vec::new(),
             staging_logits: Vec::new(),
+            step_prof: StepProf::default(),
         })
     }
 
@@ -1354,6 +1665,89 @@ impl NemoChonkModel {
         if let Some(g) = self.backend.as_graph() {
             g.invalidate_all();
         }
+    }
+
+    fn supports_gdp_b1(&self) -> bool {
+        let g = &self.config.gdp;
+        self.draft_depth > 0
+            && self.caps.gdp_b1_replay
+            && g.qk_head_dim == 128
+            && g.conv_kernel_size == 4
+            && g.n_qk_heads == g.n_v_heads
+    }
+
+    /// Canonically flushes any deferred B1 speculative GDP state (`gdp_pending_tau > 0`)
+    /// into `sess.gdp[*].{q_conv, k_conv, v_conv, state}` before prefill, decode_batch,
+    /// or checkpoint serialization.
+    fn flush_gdp_b1(&mut self, session: SessionId) -> CoreResult<()> {
+        let (pending_tau, read_bank) = {
+            let sess = self
+                .sessions
+                .get(&session)
+                .ok_or(CoreError::UnknownSession(session))?;
+            if sess.gdp_pending_tau == 0 || sess.gdp_b1_buf.is_none() {
+                return Ok(());
+            }
+            (sess.gdp_pending_tau, sess.gdp_read_bank)
+        };
+        let g = &self.config.gdp;
+        let q_dim = g.n_qk_heads * g.qk_head_dim;
+        let k_dim = q_dim * g.num_householder;
+        let v_dim = g.n_v_heads * g.v_head_dim * g.num_householder;
+        let (conv_total, layer_floats) = gdp_b1_layout(&self.config);
+        let num_gdp = self.config.num_gdp_blocks as u32;
+        let max_depth = self.draft_depth;
+        {
+            let sess = self
+                .sessions
+                .get(&session)
+                .ok_or(CoreError::UnknownSession(session))?;
+            let b1_buf = sess.gdp_b1_buf.as_ref().expect("checked above").view();
+            for (gdp_idx, live) in sess.gdp.iter().enumerate() {
+                ops::gdp_flush_conv_b1(
+                    self.backend.as_ref(),
+                    GdpConvB1Args {
+                        rows: pending_tau,
+                        q_channels: q_dim,
+                        k_channels: k_dim,
+                        v_channels: v_dim,
+                        kernel_size: read_bank,
+                        gdp_idx: gdp_idx as u32,
+                        num_gdp_blocks: num_gdp,
+                        max_depth,
+                        layer_floats,
+                    },
+                    live.q_conv.view(),
+                    live.k_conv.view(),
+                    live.v_conv.view(),
+                    b1_buf,
+                )?;
+                ops::gdp_flush_ssm_b1(
+                    self.backend.as_ref(),
+                    GdpRecB1Args {
+                        rows: pending_tau,
+                        n_heads: g.n_v_heads,
+                        qk_dim: g.qk_head_dim,
+                        v_dim: g.v_head_dim,
+                        num_householder: g.num_householder,
+                        gdp_idx: gdp_idx as u32,
+                        num_gdp_blocks: num_gdp,
+                        max_depth,
+                        conv_total,
+                        layer_floats,
+                        eps: 1e-6,
+                        q_scale: (g.qk_head_dim as f32).powf(-0.5),
+                    },
+                    read_bank,
+                    live.state.view(),
+                    b1_buf,
+                )?;
+            }
+        }
+        if let Some(sess_mut) = self.sessions.get_mut(&session) {
+            sess_mut.gdp_pending_tau = 0;
+        }
+        Ok(())
     }
 
     fn ensure_scratch(&mut self, rows: u32) -> CoreResult<()> {
@@ -1465,19 +1859,44 @@ impl NemoChonkModel {
             self.scratch.tokens.slice(0, u64::from(rows) * 4)?,
             cast_slice(&raw_ids),
         )?;
+        self.forward_tokens_loaded(session, rows, mode)
+    }
+
+    fn forward_tokens_loaded(
+        &mut self,
+        session: SessionId,
+        rows: u32,
+        mode: ForwardMode,
+    ) -> CoreResult<()> {
 
         // Check if this fixed-shape decode / verify pass can run as a captured device graph.
-        let pos0 = self
-            .sessions
-            .get(&session)
-            .ok_or(CoreError::UnknownSession(session))?
-            .pos;
+        let (pos0, has_b1_buf, pending_tau, read_bank) = {
+            let s = self
+                .sessions
+                .get(&session)
+                .ok_or(CoreError::UnknownSession(session))?;
+            (s.pos, s.gdp_b1_buf.is_some(), s.gdp_pending_tau, s.gdp_read_bank)
+        };
+        let use_gdp_b1 = matches!(mode, ForwardMode::VerifyAllRows { .. })
+            && self.supports_gdp_b1()
+            && has_b1_buf;
+        if !use_gdp_b1 {
+            self.flush_gdp_b1(session)?;
+        }
         let required = pos0.saturating_add(rows);
         let fits_topk = self
             .config
             .dsa
             .as_ref()
             .is_none_or(|dsa| required <= dsa.topk);
+        let graph_dsa_dpos = !fits_topk
+            && self.caps.idx_dpos
+            && self
+                .config
+                .dsa
+                .as_ref()
+                .is_some_and(|dsa| dsa.head_dim == 128)
+            && required <= GRAPH_DSA_DPOS_MAX_SEQ;
         let use_q4_verify = matches!(
             mode,
             ForwardMode::VerifyAllRows {
@@ -1486,13 +1905,14 @@ impl NemoChonkModel {
         ) && rows <= 4
             && self.caps.lm_head_screen
             && self.weights.lm_shadows.is_some();
-        let graph_kind: Option<u64> = if !self.has_streaming_bank
+        let graph_kind: Option<u64> = if step_prof_level() < 2
+            && !self.has_streaming_bank
             && self.caps.mqa_sharedkv
             && self.caps.gdp_fused_snap
             && self.config.n_heads == 16
             && self.config.head_dim == 256
             && rows <= 4
-            && fits_topk
+            && (fits_topk || graph_dsa_dpos)
             && self.backend.as_graph().is_some()
         {
             match mode {
@@ -1511,6 +1931,12 @@ impl NemoChonkModel {
 
         if let Some(kind) = graph_kind {
             let kv_cap = self.ensure_session_kv(session, required)?;
+            if graph_dsa_dpos {
+                let score_bytes = u64::from(rows) * u64::from(kv_cap) * 4;
+                if self.scratch.ensure_idx_scores(&self.backend, score_bytes)? {
+                    self.invalidate_graphs();
+                }
+            }
             if matches!(mode, ForwardMode::VerifyAllRows { .. }) {
                 if rows > self.scratch.verify_cap {
                     self.invalidate_graphs();
@@ -1521,11 +1947,27 @@ impl NemoChonkModel {
             let pos_raw = [pos0];
             self.backend
                 .copy_h2d(self.scratch.pos_dev.slice(0, 4)?, cast_slice(&pos_raw))?;
+            if use_gdp_b1 {
+                let ctl = [GdpB1Ctrl {
+                    pending_tau,
+                    read_bank,
+                }];
+                self.backend.copy_h2d(
+                    self.scratch
+                        .gdp_b1_ctrl
+                        .slice(0, size_of::<GdpB1Ctrl>() as u64)?,
+                    cast_slice(&ctl),
+                )?;
+            }
             let has_sup = u64::from(self.suppressed.as_ref().is_some_and(|(_, n)| *n > 0));
             let ablat_bit = u64::from(self.session_abliterates(session));
+            let dpos_bit = u64::from(graph_dsa_dpos);
+            let b1_bit = u64::from(use_gdp_b1);
             let key = GraphKey::new(
                 ((session.get().get() & 0xFFFF_FFFF_FFFF) << 16)
                     | (kind << 12)
+                    | (b1_bit << 11)
+                    | (dpos_bit << 10)
                     | (ablat_bit << 9)
                     | (has_sup << 8)
                     | u64::from(rows),
@@ -1534,7 +1976,16 @@ impl NemoChonkModel {
             let graphs = backend_arc.as_graph().expect("checked above");
             if !graphs.replay(key)? {
                 let guard = graphs.capture(key)?;
-                self.enqueue_graphed_pass(session, rows, pos0, kv_cap, mode, use_q4_verify)?;
+                self.enqueue_graphed_pass(
+                    session,
+                    rows,
+                    pos0,
+                    kv_cap,
+                    mode,
+                    use_q4_verify,
+                    graph_dsa_dpos,
+                    use_gdp_b1,
+                )?;
                 guard.finish()?;
                 let _ = graphs.replay(key)?;
             }
@@ -1581,6 +2032,10 @@ impl NemoChonkModel {
         self.forward_already_embedded(session, rows, mode)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal CUDA graph capture helper forwards pass parameters"
+    )]
     fn enqueue_graphed_pass(
         &self,
         session: SessionId,
@@ -1589,6 +2044,8 @@ impl NemoChonkModel {
         kv_cap: u32,
         mode: ForwardMode,
         use_q4_verify: bool,
+        graph_dsa_dpos: bool,
+        use_gdp_b1: bool,
     ) -> CoreResult<()> {
         let d = self.config.dim;
         let num_streams = self.config.wide_residual.num_residuals;
@@ -1612,7 +2069,7 @@ impl NemoChonkModel {
             .get(&session)
             .ok_or(CoreError::UnknownSession(session))?;
         let capture_snaps = matches!(mode, ForwardMode::VerifyAllRows { .. });
-        let snaps_ref = if capture_snaps {
+        let snaps_ref = if capture_snaps && !use_gdp_b1 {
             self.gdp_snaps.as_ref()
         } else {
             None
@@ -1627,6 +2084,9 @@ impl NemoChonkModel {
             kv_cap,
             caps: self.caps,
             use_pos_dev: true,
+            graph_dsa_dpos,
+            use_gdp_b1,
+            gdp_b1_depth: self.draft_depth,
             ablat: ablat_ref,
         };
         for (spec, blk) in self.config.blocks.iter().zip(&self.weights.blocks) {
@@ -1659,7 +2119,7 @@ impl NemoChonkModel {
                     self.weights.final_norm.view(),
                     self.scratch.final_hidden_all.view(),
                 )?;
-                fast_linear(
+                fast_linear_opt_mx8(
                     self.backend.as_ref(),
                     self.caps,
                     LinearArgs {
@@ -1670,6 +2130,7 @@ impl NemoChonkModel {
                     self.scratch.final_hidden_all.slice(0, row_bytes)?,
                     self.scratch.x_bf16.view(),
                     self.weights.lm_head(),
+                    self.weights.mx8_head.as_ref(),
                     self.scratch.logits.view(),
                 )?;
                 if let Some((sup_buf, n_sup)) = &self.suppressed
@@ -1777,6 +2238,21 @@ impl NemoChonkModel {
         let vocab = self.config.vocab_size;
         let x = self.scratch.final_hidden_all.view();
         if rows <= V8_BATCH_MAX_ROWS
+            && let Some(mx8) = &self.weights.mx8_head
+        {
+            return ops::linear_mxfp8(
+                self.backend.as_ref(),
+                LinearArgs {
+                    rows,
+                    in_dim: d,
+                    out_dim: vocab,
+                },
+                x,
+                mx8,
+                out,
+            );
+        }
+        if rows <= V8_BATCH_MAX_ROWS
             && let Some(pack) = &self.weights.decode_head
         {
             return ops::decode_split6(
@@ -1849,11 +2325,30 @@ impl NemoChonkModel {
         rows: u32,
         mode: ForwardMode,
     ) -> CoreResult<()> {
-        let pos0 = self
-            .sessions
-            .get(&session)
-            .ok_or(CoreError::UnknownSession(session))?
-            .pos;
+        let (pos0, has_b1_buf, pending_tau, read_bank) = {
+            let s = self
+                .sessions
+                .get(&session)
+                .ok_or(CoreError::UnknownSession(session))?;
+            (s.pos, s.gdp_b1_buf.is_some(), s.gdp_pending_tau, s.gdp_read_bank)
+        };
+        let use_gdp_b1 = matches!(mode, ForwardMode::VerifyAllRows { .. })
+            && self.supports_gdp_b1()
+            && has_b1_buf;
+        if use_gdp_b1 {
+            let ctl = [GdpB1Ctrl {
+                pending_tau,
+                read_bank,
+            }];
+            self.backend.copy_h2d(
+                self.scratch
+                    .gdp_b1_ctrl
+                    .slice(0, size_of::<GdpB1Ctrl>() as u64)?,
+                cast_slice(&ctl),
+            )?;
+        } else {
+            self.flush_gdp_b1(session)?;
+        }
         let required = pos0.saturating_add(rows);
         let kv_cap = self.ensure_session_kv(session, required)?;
 
@@ -1862,8 +2357,12 @@ impl NemoChonkModel {
         {
             let chunk_cap = rows.min(idx_score_chunk_rows(required));
             let score_stride = u64::from(required);
-            self.scratch
-                .ensure_idx_scores(&self.backend, u64::from(chunk_cap) * score_stride * 4)?;
+            if self
+                .scratch
+                .ensure_idx_scores(&self.backend, u64::from(chunk_cap) * score_stride * 4)?
+            {
+                self.invalidate_graphs();
+            }
             if required > IDX_TOPK_MULTIBLOCK_MIN_SEQ {
                 self.scratch.ensure_idx_mb(&self.backend, chunk_cap)?;
             }
@@ -1886,7 +2385,7 @@ impl NemoChonkModel {
             .sessions
             .get(&session)
             .ok_or(CoreError::UnknownSession(session))?;
-        let snaps_ref = if capture_snaps {
+        let snaps_ref = if capture_snaps && !use_gdp_b1 {
             self.gdp_snaps.as_ref()
         } else {
             None
@@ -1901,9 +2400,19 @@ impl NemoChonkModel {
             kv_cap,
             caps: self.caps,
             use_pos_dev: false,
+            graph_dsa_dpos: false,
+            use_gdp_b1,
+            gdp_b1_depth: self.draft_depth,
             ablat: ablat_ref,
         };
+        let prof_blocks = step_prof_level() >= 2 && matches!(mode, ForwardMode::VerifyAllRows { .. });
         for (spec, blk) in self.config.blocks.iter().zip(&self.weights.blocks) {
+            let tb = if prof_blocks {
+                self.backend.sync()?;
+                Some(Instant::now())
+            } else {
+                None
+            };
             run_block(
                 self.backend.as_ref(),
                 &self.config,
@@ -1914,6 +2423,24 @@ impl NemoChonkModel {
                 snaps_ref,
                 pass,
             )?;
+            if let Some(t0) = tb {
+                self.backend.sync()?;
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                match (&blk.mixer, &blk.ffn) {
+                    (MixerWeights::Gdp(_), FfnWeights::None) => {
+                        self.step_prof.cur_blk_gdp_only_ms += dt;
+                    }
+                    (MixerWeights::Gdp(_), FfnWeights::Dense { .. }) => {
+                        self.step_prof.cur_blk_gdp_dense_ms += dt;
+                    }
+                    (MixerWeights::Gdp(_), FfnWeights::Moe { .. }) => {
+                        self.step_prof.cur_blk_gdp_moe_ms += dt;
+                    }
+                    (MixerWeights::SparseMqa(_), _) => {
+                        self.step_prof.cur_blk_mqa_moe_ms += dt;
+                    }
+                }
+            }
         }
 
         // Advance session position.
@@ -1991,7 +2518,7 @@ impl NemoChonkModel {
                     )?;
                     self.scratch.final_hidden_all.slice(0, row_bytes)?
                 };
-                fast_linear(
+                fast_linear_opt_mx8(
                     self.backend.as_ref(),
                     self.caps,
                     LinearArgs {
@@ -2002,6 +2529,7 @@ impl NemoChonkModel {
                     last_hidden_view,
                     self.scratch.x_bf16.view(),
                     self.weights.lm_head(),
+                    self.weights.mx8_head.as_ref(),
                     self.scratch.logits.view(),
                 )?;
                 if let Some((sup_buf, n_sup)) = &self.suppressed
@@ -2021,6 +2549,12 @@ impl NemoChonkModel {
                 self.run_argmax(1, self.scratch.logits.view(), self.scratch.picks.view())?;
             }
             ForwardMode::VerifyAllRows { mask_suppressed } => {
+                let t_lm = if prof_blocks {
+                    self.backend.sync()?;
+                    Some(Instant::now())
+                } else {
+                    None
+                };
                 ops::wide_read_rmsnorm_bf16(
                     self.backend.as_ref(),
                     WideReadArgs {
@@ -2101,6 +2635,10 @@ impl NemoChonkModel {
                         self.run_argmax(rows, verify_logits.view(), verify_picks.view())?;
                     }
                 }
+                if let Some(t0) = t_lm {
+                    self.backend.sync()?;
+                    self.step_prof.cur_lm_head_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                }
             }
         }
         Ok(())
@@ -2124,12 +2662,20 @@ impl NemoChonkModel {
                 got: u64::from(accepted),
             });
         }
+        let prof = step_prof_level() >= 1;
+        let t_rb = prof.then(Instant::now);
+        let use_b1 = self.supports_gdp_b1();
         let sess = self
             .sessions
             .get_mut(&session)
             .ok_or(CoreError::UnknownSession(session))?;
         sess.pos = pos0 + 1 + accepted;
-        if kept < drafts.len() {
+        if use_b1 && sess.gdp_b1_buf.is_some() {
+            // Unified Anchored Deferred B1: ZERO rollback copies!
+            // Next verify step replays `accepted` rows in registers from `gdp_read_bank ^ 1`.
+            sess.gdp_pending_tau = accepted;
+            sess.gdp_read_bank ^= 1;
+        } else if kept < drafts.len() {
             let snaps = self.gdp_snaps.as_ref().ok_or(CoreError::Unsupported {
                 what: "GDP rollback snapshots not allocated",
                 backend: "nemochonk",
@@ -2138,6 +2684,11 @@ impl NemoChonkModel {
                 blk_snap.restore_slot(self.backend.as_ref(), kept, live)?;
             }
         }
+        if let Some(t0) = t_rb {
+            self.backend.sync()?;
+            self.step_prof.cur_gdp_rollback_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        let t_abs = prof.then(Instant::now);
         if let Some(mtp) = &mut self.mtp {
             mtp.settle_after_verify(
                 session,
@@ -2147,11 +2698,20 @@ impl NemoChonkModel {
                 self.weights.tok_embeddings.view(),
             )?;
         }
+        if let Some(t0) = t_abs {
+            self.backend.sync()?;
+            self.step_prof.cur_mtp_absorb_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        let t_pg = prof.then(Instant::now);
         let mut committed = Vec::with_capacity(1 + kept);
         committed.push(first);
         committed.extend_from_slice(&drafts[..kept]);
         self.append_session_tokens(session, &committed)?;
         self.commit_session_span(session, CommitBoundary::Step, LogitsSource::None)?;
+        if let Some(t0) = t_pg {
+            self.backend.sync()?;
+            self.step_prof.cur_page_sync_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
         Ok(())
     }
 
@@ -2176,8 +2736,8 @@ impl NemoChonkModel {
     }
 
     /// Packs all 32 GDP + 8 MQA per-session pointer tables into `scratch.batch_ptrs`
-    /// in a single `PointerPack::pack_pointers` call.
-    fn pack_trunk_ptrs(&self, sessions: &[SessionId]) -> CoreResult<()> {
+    /// (and optional B1 buffers into `scratch.batch_b1_ptrs`) in single `PointerPack` calls.
+    fn pack_trunk_ptrs(&self, sessions: &[SessionId], pack_b1: bool) -> CoreResult<()> {
         let pack = self.backend.as_pointers().ok_or(CoreError::Unsupported {
             what: "PointerPack for batched trunk",
             backend: "nemochonk",
@@ -2240,7 +2800,31 @@ impl NemoChonkModel {
             .as_ref()
             .expect("allocated by ensure_batch_meta");
         let want_bytes = (views.len() as u64) * shiso_core::DEVICE_POINTER_BYTES;
-        pack.pack_pointers(ptrs_buf.slice(0, want_bytes)?, &views)
+        pack.pack_pointers(ptrs_buf.slice(0, want_bytes)?, &views)?;
+
+        if pack_b1 {
+            let mut b1_views = Vec::with_capacity(n_sess);
+            for &sid in sessions {
+                let s = self
+                    .sessions
+                    .get(&sid)
+                    .ok_or(CoreError::UnknownSession(sid))?;
+                b1_views.push(
+                    s.gdp_b1_buf
+                        .as_ref()
+                        .expect("checked before pack_b1")
+                        .view(),
+                );
+            }
+            let b1_ptrs_buf = self
+                .scratch
+                .batch_b1_ptrs
+                .as_ref()
+                .expect("allocated by ensure_batch_meta");
+            let b1_bytes = (b1_views.len() as u64) * shiso_core::DEVICE_POINTER_BYTES;
+            pack.pack_pointers(b1_ptrs_buf.slice(0, b1_bytes)?, &b1_views)?;
+        }
+        Ok(())
     }
 
     /// Executes a true cross-session batched forward pass across `spans` (`(session, tokens)`),
@@ -2253,20 +2837,41 @@ impl NemoChonkModel {
         if spans.is_empty() {
             return Ok(());
         }
-        let n_sessions = u32::try_from(spans.len()).map_err(|_| CoreError::InvalidValue {
+        let mut session_lens = Vec::with_capacity(spans.len());
+        let mut raw_ids = Vec::new();
+        for &(sid, toks) in spans {
+            let r = u32::try_from(toks.len()).map_err(|_| CoreError::InvalidValue {
+                key: "tokens",
+                value: "span exceeds u32".to_owned(),
+            })?;
+            session_lens.push((sid, r));
+            for &tok in toks {
+                raw_ids.push(tok.get());
+            }
+        }
+        self.forward_blocks_batched_core(&session_lens, Some(&raw_ids), None, mode)
+    }
+
+    fn forward_blocks_batched_core(
+        &mut self,
+        session_lens: &[(SessionId, u32)],
+        opt_host_ids: Option<&[u32]>,
+        opt_dev_ids: Option<DeviceView<'_>>,
+        mode: BatchedForwardMode,
+    ) -> CoreResult<()> {
+        if session_lens.is_empty() {
+            return Ok(());
+        }
+        let n_sessions = u32::try_from(session_lens.len()).map_err(|_| CoreError::InvalidValue {
             key: "spans",
             value: "session count exceeds u32".to_owned(),
         })?;
 
         // 1. Validate every session and check context overflow before mutating any state.
         let mut total_rows = 0u32;
-        let mut sessions = Vec::with_capacity(spans.len());
-        let mut pos0s = Vec::with_capacity(spans.len());
-        for &(sid, toks) in spans {
-            let r = u32::try_from(toks.len()).map_err(|_| CoreError::InvalidValue {
-                key: "tokens",
-                value: "span exceeds u32".to_owned(),
-            })?;
+        let mut sessions = Vec::with_capacity(session_lens.len());
+        let mut pos0s = Vec::with_capacity(session_lens.len());
+        for &(sid, r) in session_lens {
             if r == 0 {
                 return Err(CoreError::InvalidValue {
                     key: "tokens",
@@ -2291,21 +2896,19 @@ impl NemoChonkModel {
         }
 
         // 2. Grow per-session KV caches upfront so packed pointers remain valid across the pass.
-        let mut kv_caps = Vec::with_capacity(spans.len());
+        let mut kv_caps = Vec::with_capacity(session_lens.len());
         let mut max_seq_len = 0u32;
-        for (idx, &(sid, toks)) in spans.iter().enumerate() {
-            let req = pos0s[idx] + (toks.len() as u32);
+        for (idx, &(sid, r)) in session_lens.iter().enumerate() {
+            let req = pos0s[idx] + r;
             max_seq_len = max_seq_len.max(req);
             kv_caps.push(self.ensure_session_kv(sid, req)?);
         }
 
-        // 3. Build host metadata + flat token IDs and ensure all device scratch buffers.
-        let mut sess_meta_host = Vec::with_capacity(spans.len());
+        // 3. Build host metadata and ensure all device scratch buffers.
+        let mut sess_meta_host = Vec::with_capacity(session_lens.len());
         let mut row_meta_host = Vec::with_capacity(total_rows as usize);
-        let mut raw_ids = Vec::with_capacity(total_rows as usize);
         let mut row_cursor = 0u32;
-        for (s_idx, &(_sid, toks)) in spans.iter().enumerate() {
-            let len = toks.len() as u32;
+        for (s_idx, &(_sid, len)) in session_lens.iter().enumerate() {
             let pos0 = pos0s[s_idx];
             let kv_cap = kv_caps[s_idx];
             sess_meta_host.push(BatchSessMeta {
@@ -2314,21 +2917,24 @@ impl NemoChonkModel {
                 pos0,
                 kv_cap,
             });
-            for (r, &tok) in toks.iter().enumerate() {
-                raw_ids.push(tok.get());
+            for r in 0..len {
                 row_meta_host.push(BatchRowMeta {
                     sess_idx: s_idx as u32,
-                    pos: pos0 + (r as u32),
+                    pos: pos0 + r,
                     kv_cap,
-                    row_in_sess: r as u32,
+                    row_in_sess: r,
                 });
             }
             row_cursor += len;
         }
 
         self.ensure_scratch(total_rows)?;
-        self.scratch
-            .ensure_batch_meta(&self.backend, &self.config, n_sessions, total_rows)?;
+        if self
+            .scratch
+            .ensure_batch_meta(&self.backend, &self.config, n_sessions, total_rows)?
+        {
+            self.invalidate_graphs();
+        }
         let fused_k_splits = fused_moe_k_splits(total_rows);
         if self.scratch.ensure_moe_w2_slots(
             &self.backend,
@@ -2343,7 +2949,9 @@ impl NemoChonkModel {
         {
             let chunk_cap = total_rows.min(idx_score_chunk_rows(max_seq_len));
             let score_bytes = u64::from(chunk_cap) * u64::from(max_seq_len) * 4;
-            self.scratch.ensure_idx_scores(&self.backend, score_bytes)?;
+            if self.scratch.ensure_idx_scores(&self.backend, score_bytes)? {
+                self.invalidate_graphs();
+            }
             if max_seq_len > IDX_TOPK_MULTIBLOCK_MIN_SEQ {
                 self.scratch.ensure_idx_mb(&self.backend, 1)?;
             }
@@ -2397,7 +3005,18 @@ impl NemoChonkModel {
             mode,
             BatchedForwardMode::VerifyGreedyQ4 | BatchedForwardMode::VerifyLogits { .. }
         );
-        let snap_depth = if save_snaps {
+        let use_gdp_b1 = save_snaps
+            && self.supports_gdp_b1()
+            && n_sessions <= GDP_B1_CTRL_CAP
+            && sessions
+                .iter()
+                .all(|sid| self.sessions.get(sid).is_some_and(|s| s.gdp_b1_buf.is_some()));
+        if !use_gdp_b1 {
+            for &sid in &sessions {
+                self.flush_gdp_b1(sid)?;
+            }
+        }
+        let snap_depth = if save_snaps && !use_gdp_b1 {
             let (grew, depth) = {
                 let snaps = self.gdp_snaps.as_mut().ok_or(CoreError::Unsupported {
                     what: "GDP rollback snapshots not allocated",
@@ -2414,11 +3033,17 @@ impl NemoChonkModel {
             0
         };
 
-        // 4. Upload flat tokens, session/row metadata, and pack pointer tables once.
-        self.backend.copy_h2d(
-            self.scratch.tokens.slice(0, u64::from(total_rows) * 4)?,
-            cast_slice(&raw_ids),
-        )?;
+        // 4. Upload flat tokens (or copy device-resident window), session/row metadata, and pack pointer tables once.
+        let tok_bytes = u64::from(total_rows) * 4;
+        if let Some(dev_ids) = opt_dev_ids {
+            self.backend.copy_d2d(
+                self.scratch.tokens.slice(0, tok_bytes)?,
+                dev_ids.slice(0, tok_bytes)?,
+            )?;
+        } else if let Some(host_ids) = opt_host_ids {
+            self.backend
+                .copy_h2d(self.scratch.tokens.slice(0, tok_bytes)?, cast_slice(host_ids))?;
+        }
         let sess_meta_buf = self
             .scratch
             .batch_sess_meta
@@ -2440,7 +3065,142 @@ impl NemoChonkModel {
             row_meta_buf.slice(0, (row_meta_host.len() * size_of::<BatchRowMeta>()) as u64)?,
             cast_slice(&row_meta_host),
         )?;
-        self.pack_trunk_ptrs(&sessions)?;
+        if use_gdp_b1 {
+            let mut ctrl_host = Vec::with_capacity(sessions.len());
+            for &sid in &sessions {
+                let s = self
+                    .sessions
+                    .get(&sid)
+                    .ok_or(CoreError::UnknownSession(sid))?;
+                ctrl_host.push(GdpB1Ctrl {
+                    pending_tau: s.gdp_pending_tau,
+                    read_bank: s.gdp_read_bank,
+                });
+            }
+            self.backend.copy_h2d(
+                self.scratch
+                    .gdp_b1_ctrl
+                    .slice(0, (ctrl_host.len() * size_of::<GdpB1Ctrl>()) as u64)?,
+                cast_slice(&ctrl_host),
+            )?;
+        }
+        self.pack_trunk_ptrs(&sessions, use_gdp_b1)?;
+
+        // Determine abliteration mode before optional Batched CUDA Graph capture/replay.
+        let (batch_ablat, batch_ablat_masked) = if let Some(rt) = self.runtime_abliteration.as_ref()
+        {
+            let mut any_on = false;
+            let mut all_on = true;
+            for &sid in &sessions {
+                let on = self.sessions.get(&sid).is_some_and(|s| s.abliteration);
+                any_on |= on;
+                all_on &= on;
+            }
+            if !any_on {
+                (None, false)
+            } else if all_on {
+                (Some(rt), false)
+            } else {
+                self.scratch.ensure_ablat_mask(&self.backend, total_rows)?;
+                let mask_host: Vec<u8> = row_meta_host
+                    .iter()
+                    .map(|rm| {
+                        let sid = sessions[rm.sess_idx as usize];
+                        u8::from(self.sessions.get(&sid).is_some_and(|s| s.abliteration))
+                    })
+                    .collect();
+                let mask_buf = self
+                    .scratch
+                    .ablat_row_mask
+                    .as_ref()
+                    .expect("allocated by ensure_ablat_mask");
+                self.backend
+                    .copy_h2d(mask_buf.slice(0, mask_host.len() as u64)?, &mask_host)?;
+                (Some(rt), true)
+            }
+        } else {
+            (None, false)
+        };
+
+        let ctx = BatchedPassCtx {
+            n_sessions,
+            total_rows,
+            max_seq_len,
+            save_snaps,
+            snap_depth,
+            use_gdp_b1,
+            gdp_b1_depth: self.draft_depth,
+            caps: self.caps,
+            sessions: &sessions,
+            row_meta_host: &row_meta_host,
+            ablat: batch_ablat,
+            ablat_masked: batch_ablat_masked,
+        };
+        let snaps_ref = if save_snaps && !use_gdp_b1 {
+            self.gdp_snaps.as_ref()
+        } else {
+            None
+        };
+
+        // Batched CUDA Graph for `C=2..8` verify passes (`<= 2K` dense MQA): all per-session
+        // pointers & metadata are dereferenced from fixed device buffers (`batch_ptrs`,
+        // `batch_b1_ptrs`, `batch_sess_meta`, `batch_row_meta`, `gdp_b1_ctrl`), so one graph
+        // handles any combination of sessions with matching shape!
+        let can_graph_batch = step_prof_level() < 2
+            && !self.has_streaming_bank
+            && self.backend.as_graph().is_some()
+            && n_sessions <= 8
+            && total_rows <= 32
+            && self.config.n_heads == 16
+            && self.config.head_dim == 256
+            && self
+                .config
+                .dsa
+                .as_ref()
+                .is_none_or(|dsa| max_seq_len <= dsa.topk)
+            && !batch_ablat_masked
+            && matches!(
+                mode,
+                BatchedForwardMode::VerifyGreedyQ4 | BatchedForwardMode::VerifyLogits { .. }
+            );
+        if can_graph_batch {
+            let mode_tag: u64 = match mode {
+                BatchedForwardMode::VerifyGreedyQ4 => 1,
+                BatchedForwardMode::VerifyLogits {
+                    mask_suppressed: true,
+                } => 2,
+                BatchedForwardMode::VerifyLogits {
+                    mask_suppressed: false,
+                } => 3,
+                _ => 0,
+            };
+            let has_sup = u64::from(self.suppressed.as_ref().is_some_and(|(_, n)| *n > 0));
+            let ablat_bit = u64::from(batch_ablat.is_some());
+            let b1_bit = u64::from(use_gdp_b1);
+            let key = GraphKey::new(
+                (1u64 << 61)
+                    | (u64::from(n_sessions) << 24)
+                    | (u64::from(total_rows) << 16)
+                    | (mode_tag << 12)
+                    | (b1_bit << 11)
+                    | (ablat_bit << 9)
+                    | (has_sup << 8),
+            );
+            let backend_arc = Arc::clone(&self.backend);
+            let graphs = backend_arc.as_graph().expect("checked above");
+            if !graphs.replay(key)? {
+                let guard = graphs.capture(key)?;
+                self.enqueue_batched_verify_graph(mode, snaps_ref, ctx)?;
+                guard.finish()?;
+                let _ = graphs.replay(key)?;
+            }
+            for (idx, &(sid, len)) in session_lens.iter().enumerate() {
+                if let Some(sess) = self.sessions.get_mut(&sid) {
+                    sess.pos = pos0s[idx] + len;
+                }
+            }
+            return Ok(());
+        }
 
         // 5. Embed all tokens across all sessions.
         let d = self.config.dim;
@@ -2486,57 +3246,6 @@ impl NemoChonkModel {
         }
 
         // 6. Execute all 40 folded hybrid blocks across all `total_rows`.
-        let (batch_ablat, batch_ablat_masked) = if let Some(rt) = self.runtime_abliteration.as_ref()
-        {
-            let mut any_on = false;
-            let mut all_on = true;
-            for &sid in &sessions {
-                let on = self.sessions.get(&sid).is_some_and(|s| s.abliteration);
-                any_on |= on;
-                all_on &= on;
-            }
-            if !any_on {
-                (None, false)
-            } else if all_on {
-                (Some(rt), false)
-            } else {
-                self.scratch.ensure_ablat_mask(&self.backend, total_rows)?;
-                let mask_host: Vec<u8> = row_meta_host
-                    .iter()
-                    .map(|rm| {
-                        let sid = sessions[rm.sess_idx as usize];
-                        u8::from(self.sessions.get(&sid).is_some_and(|s| s.abliteration))
-                    })
-                    .collect();
-                let mask_buf = self
-                    .scratch
-                    .ablat_row_mask
-                    .as_ref()
-                    .expect("allocated by ensure_ablat_mask");
-                self.backend
-                    .copy_h2d(mask_buf.slice(0, mask_host.len() as u64)?, &mask_host)?;
-                (Some(rt), true)
-            }
-        } else {
-            (None, false)
-        };
-        let ctx = BatchedPassCtx {
-            n_sessions,
-            total_rows,
-            max_seq_len,
-            save_snaps,
-            snap_depth,
-            caps: self.caps,
-            sessions: &sessions,
-            row_meta_host: &row_meta_host,
-            ablat: batch_ablat,
-            ablat_masked: batch_ablat_masked,
-        };
-        let snaps_ref = if save_snaps {
-            self.gdp_snaps.as_ref()
-        } else {
-            None
-        };
         for (spec, blk) in self.config.blocks.iter().zip(&self.weights.blocks) {
             run_block_batched(
                 self.backend.as_ref(),
@@ -2551,9 +3260,9 @@ impl NemoChonkModel {
         }
 
         // 7. Advance every session's position.
-        for (idx, &(sid, toks)) in spans.iter().enumerate() {
+        for (idx, &(sid, len)) in session_lens.iter().enumerate() {
             if let Some(sess) = self.sessions.get_mut(&sid) {
-                sess.pos = pos0s[idx] + (toks.len() as u32);
+                sess.pos = pos0s[idx] + len;
             }
         }
 
@@ -2584,7 +3293,7 @@ impl NemoChonkModel {
             BatchedForwardMode::Prefill { .. } => {
                 if let Some(mtp) = &mut self.mtp {
                     let row_bytes = u64::from(d) * 4;
-                    for (sm, &(sid, _)) in sess_meta_host.iter().zip(spans.iter()) {
+                    for (sm, &(sid, _)) in sess_meta_host.iter().zip(session_lens.iter()) {
                         let off = u64::from(sm.row_start) * row_bytes;
                         let len = u64::from(sm.row_len) * row_bytes;
                         mtp.absorb_after_target_pass(
@@ -2729,6 +3438,147 @@ impl NemoChonkModel {
         Ok(())
     }
 
+    /// Capturable batched verify pass (`embed -> 40 blocks -> final readout -> verify LM head`).
+    fn enqueue_batched_verify_graph(
+        &self,
+        mode: BatchedForwardMode,
+        snaps_ref: Option<&GdpVerifySnapshots>,
+        ctx: BatchedPassCtx<'_>,
+    ) -> CoreResult<()> {
+        let d = self.config.dim;
+        let num_streams = self.config.wide_residual.num_residuals;
+        let eps = self.config.norm_eps;
+        let total_rows = ctx.total_rows;
+        ops::embed_wide_bf16(
+            self.backend.as_ref(),
+            EmbedWideArgs {
+                rows: total_rows,
+                hidden: d,
+                num_streams,
+            },
+            self.scratch.tokens.view(),
+            self.weights.tok_embeddings.view(),
+            self.scratch.streams.view(),
+        )?;
+        for (spec, blk) in self.config.blocks.iter().zip(&self.weights.blocks) {
+            run_block_batched(
+                self.backend.as_ref(),
+                &self.config,
+                spec,
+                blk,
+                &self.sessions,
+                &self.scratch,
+                snaps_ref,
+                ctx,
+            )?;
+        }
+        ops::wide_read_rmsnorm_bf16(
+            self.backend.as_ref(),
+            WideReadArgs {
+                rows: total_rows,
+                hidden: d,
+                num_streams,
+                eps,
+            },
+            self.scratch.streams.view(),
+            self.weights.final_read_logit.view(),
+            self.weights.final_norm.view(),
+            self.scratch.final_hidden_all.view(),
+        )?;
+        match mode {
+            BatchedForwardMode::VerifyGreedyQ4 => {
+                let shadows = self
+                    .weights
+                    .lm_shadows
+                    .as_ref()
+                    .ok_or(CoreError::Unsupported {
+                        what: "Q4 LM head shadows not built",
+                        backend: "nemochonk",
+                    })?;
+                let verify_picks = self
+                    .scratch
+                    .verify_picks
+                    .as_ref()
+                    .expect("allocated by ensure_verify_cap");
+                let (mask_view, has_sup) = match &self.suppressed_mask {
+                    Some(m) => (m.view(), 1u32),
+                    None => (self.scratch.dummy_mask.view(), 0u32),
+                };
+                let row_bytes = u64::from(d) * 4;
+                let mut done = 0u32;
+                while done < total_rows {
+                    let cr = (total_rows - done).min(Q4_BATCH_MAX_ROWS);
+                    let x_slice = self
+                        .scratch
+                        .final_hidden_all
+                        .slice(u64::from(done) * row_bytes, u64::from(cr) * row_bytes)?;
+                    let picks_slice = verify_picks.slice(u64::from(done) * 4, u64::from(cr) * 4)?;
+                    ops::lm_head_q4_greedy_batch(
+                        self.backend.as_ref(),
+                        LmScreenArgs {
+                            rows: cr,
+                            vocab: self.config.vocab_size,
+                            in_dim: d,
+                            has_suppressed: has_sup,
+                        },
+                        TARGET_Q4_SURVIVOR_CAP,
+                        &LmHeadQ4GreedyViews {
+                            x: x_slice,
+                            w_bf16: self.weights.lm_head(),
+                            q4: shadows.q4.view(),
+                            s4: shadows.s4.view(),
+                            err_norm: shadows.err_norm.view(),
+                            suppressed_mask: mask_view,
+                            norm_x: self.scratch.lm_norm_x.view(),
+                            best_lb_ord: self.scratch.lm_best_lb_ord.view(),
+                            best_approx_pair: self.scratch.lm_best_approx_pair.view(),
+                            ub: self.scratch.lm_ub.view(),
+                            survivors: self.scratch.lm_survivors.view(),
+                            surv_count: self.scratch.lm_surv_count.view(),
+                            part_val: self.scratch.argmax_part_val.view(),
+                            part_idx: self.scratch.argmax_part_idx.view(),
+                            picks: picks_slice,
+                        },
+                    )?;
+                    done += cr;
+                }
+            }
+            BatchedForwardMode::VerifyLogits { mask_suppressed } => {
+                let verify_logits = self
+                    .scratch
+                    .verify_logits
+                    .as_ref()
+                    .expect("allocated by ensure_verify_cap");
+                let verify_picks = self
+                    .scratch
+                    .verify_picks
+                    .as_ref()
+                    .expect("allocated by ensure_verify_cap");
+                self.verify_head(total_rows, verify_logits.view())?;
+                if mask_suppressed
+                    && let Some((sup_buf, n_sup)) = &self.suppressed
+                    && *n_sup > 0
+                {
+                    ops::suppress_logits_f32(
+                        self.backend.as_ref(),
+                        SuppressArgs {
+                            rows: total_rows,
+                            vocab: self.config.vocab_size,
+                            n_suppressed: *n_sup,
+                        },
+                        sup_buf.view(),
+                        verify_logits.view(),
+                    )?;
+                }
+                if mask_suppressed {
+                    self.run_argmax(total_rows, verify_logits.view(), verify_picks.view())?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Reads `total_rows` raw greedy verify picks from `scratch.verify_picks` without
     /// resolving `-2` Q4 survivor-cap overflows yet.
     fn read_verify_picks_raw(&self, total_rows: usize) -> CoreResult<Vec<i32>> {
@@ -2829,6 +3679,9 @@ impl NemoChonkModel {
             }
         }
 
+        let prof = step_prof_level() >= 1;
+        let t_rb = prof.then(Instant::now);
+        let use_b1 = self.supports_gdp_b1();
         let snaps = self.gdp_snaps.as_ref();
         for (s_idx, (entry, &accepted)) in entries.iter().zip(accepted_counts).enumerate() {
             let kept = accepted as usize;
@@ -2837,7 +3690,11 @@ impl NemoChonkModel {
                 .get_mut(&entry.session)
                 .ok_or(CoreError::UnknownSession(entry.session))?;
             sess.pos = entry.pos0 + 1 + accepted;
-            if kept < entry.drafts.len() {
+            if use_b1 && sess.gdp_b1_buf.is_some() {
+                // Unified Anchored Deferred B1: ZERO rollback copies!
+                sess.gdp_pending_tau = accepted;
+                sess.gdp_read_bank ^= 1;
+            } else if kept < entry.drafts.len() {
                 let snaps = snaps.ok_or(CoreError::Unsupported {
                     what: "GDP rollback snapshots not allocated",
                     backend: "nemochonk",
@@ -2848,7 +3705,12 @@ impl NemoChonkModel {
                 }
             }
         }
+        if let Some(t0) = t_rb {
+            self.backend.sync()?;
+            self.step_prof.cur_gdp_rollback_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
 
+        let t_abs = prof.then(Instant::now);
         if let Some(mtp) = &mut self.mtp {
             let settle_entries: Vec<MtpSettleEntry<'_>> = entries
                 .iter()
@@ -2866,6 +3728,11 @@ impl NemoChonkModel {
                 self.weights.tok_embeddings.view(),
             )?;
         }
+        if let Some(t0) = t_abs {
+            self.backend.sync()?;
+            self.step_prof.cur_mtp_absorb_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        let t_pg = prof.then(Instant::now);
         for (entry, &accepted) in entries.iter().zip(accepted_counts) {
             let kept = accepted as usize;
             let mut committed = Vec::with_capacity(1 + kept);
@@ -2873,6 +3740,10 @@ impl NemoChonkModel {
             committed.extend_from_slice(&entry.drafts[..kept]);
             self.append_session_tokens(entry.session, &committed)?;
             self.commit_session_span(entry.session, CommitBoundary::Step, LogitsSource::None)?;
+        }
+        if let Some(t0) = t_pg {
+            self.backend.sync()?;
+            self.step_prof.cur_page_sync_ms += t0.elapsed().as_secs_f64() * 1000.0;
         }
         Ok(())
     }
@@ -2909,10 +3780,59 @@ fn fast_linear(
     w: DeviceView<'_>,
     out: DeviceView<'_>,
 ) -> CoreResult<()> {
-    if args.rows <= v8_row_limit(caps) && caps.linear_v8 {
+    fast_linear_opt_mx8(backend, caps, args, x, x_bf16, w, None, out)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "optional MXFP8 shadow dispatch mirrors fast_linear"
+)]
+fn fast_linear_opt_mx8(
+    backend: &dyn Backend,
+    caps: FastCaps,
+    args: LinearArgs,
+    x: DeviceView<'_>,
+    x_bf16: DeviceView<'_>,
+    w: DeviceView<'_>,
+    mx8: Option<&ops::Mxfp8Weight>,
+    out: DeviceView<'_>,
+) -> CoreResult<()> {
+    if args.rows <= v8_row_limit(caps)
+        && let Some(mw) = mx8
+    {
+        ops::linear_mxfp8(backend, args, x, mw, out)
+    } else if args.rows <= v8_row_limit(caps) && caps.linear_v8 {
         ops::linear_bf16_v8(backend, args, x, w, out)
     } else {
         ops::linear_bf16(backend, args, x, x_bf16, w, out)
+    }
+}
+
+fn fast_relu2_opt_mx8(
+    backend: &dyn Backend,
+    args: LinearRelu2Args,
+    x: DeviceView<'_>,
+    w: DeviceView<'_>,
+    mx8: Option<&ops::Mxfp8Weight>,
+    out: DeviceView<'_>,
+) -> CoreResult<()> {
+    if let Some(mw) = mx8 {
+        ops::linear_mxfp8_relu2(backend, args, x, mw, out)
+    } else {
+        ops::linear_bf16_v8_relu2(backend, args, x, w, out)
+    }
+}
+
+fn fast_wide_write_opt_mx8(
+    backend: &dyn Backend,
+    args: LinearWideWriteArgs,
+    mx8: Option<&ops::Mxfp8Weight>,
+    views: &LinearWideWriteViews<'_>,
+) -> CoreResult<()> {
+    if let Some(mw) = mx8 {
+        ops::linear_mxfp8_wide_write(backend, args, mw, views)
+    } else {
+        ops::linear_bf16_v8_wide_write(backend, args, views)
     }
 }
 
@@ -3007,7 +3927,9 @@ fn run_block(
                 backend,
                 cfg,
                 gdp_w,
+                gdp_idx,
                 &sess.gdp[gdp_idx],
+                sess.gdp_b1_buf.as_ref().map(DeviceBuffer::view),
                 gdp_snaps.map(|s| &s.blocks[gdp_idx]),
                 scratch,
                 pass,
@@ -3090,7 +4012,7 @@ fn run_block(
                 scratch.normed.view(),
             )?;
             if rows <= v8_lim && caps.fused_mega && blk_ablat.is_none() {
-                ops::linear_bf16_v8_relu2(
+                fast_relu2_opt_mx8(
                     backend,
                     LinearRelu2Args {
                         rows,
@@ -3100,9 +4022,10 @@ fn run_block(
                     },
                     scratch.normed.view(),
                     dense_w.w1.view(),
+                    dense_w.mx8_w1.as_ref(),
                     scratch.ffn_hidden.view(),
                 )?;
-                ops::linear_bf16_v8_wide_write(
+                fast_wide_write_opt_mx8(
                     backend,
                     LinearWideWriteArgs {
                         rows,
@@ -3112,6 +4035,7 @@ fn run_block(
                         has_extra: 0,
                         max_forget,
                     },
+                    dense_w.mx8_w2.as_ref(),
                     &LinearWideWriteViews {
                         x: scratch.ffn_hidden.view(),
                         w: dense_w.w2.view(),
@@ -3122,7 +4046,7 @@ fn run_block(
                     },
                 )?;
             } else {
-                fast_linear(
+                fast_linear_opt_mx8(
                     backend,
                     caps,
                     LinearArgs {
@@ -3133,6 +4057,7 @@ fn run_block(
                     scratch.normed.view(),
                     scratch.x_bf16.view(),
                     dense_w.w1.view(),
+                    dense_w.mx8_w1.as_ref(),
                     scratch.ffn_hidden.view(),
                 )?;
                 ops::clamped_relu2_f32(
@@ -3142,7 +4067,7 @@ fn run_block(
                     scratch.ffn_hidden.view(),
                     scratch.ffn_hidden.view(),
                 )?;
-                fast_linear(
+                fast_linear_opt_mx8(
                     backend,
                     caps,
                     LinearArgs {
@@ -3153,6 +4078,7 @@ fn run_block(
                     scratch.ffn_hidden.view(),
                     scratch.x_bf16.view(),
                     dense_w.w2.view(),
+                    dense_w.mx8_w2.as_ref(),
                     scratch.ffn_out.view(),
                 )?;
                 if let Some((ab_w, ab_rank)) = blk_ablat {
@@ -3214,7 +4140,7 @@ fn run_block(
                 let eh = moe.expert_hidden_dim;
                 let ld = moe.expert_latent_dim;
                 // Shared expert on main stream while side stream finishes routed experts.
-                ops::linear_bf16_v8_relu2(
+                fast_relu2_opt_mx8(
                     backend,
                     LinearRelu2Args {
                         rows,
@@ -3224,9 +4150,10 @@ fn run_block(
                     },
                     scratch.normed.view(),
                     moe_w.shared_w1.view(),
+                    moe_w.mx8_shared_w1.as_ref(),
                     scratch.ffn_hidden.view(),
                 )?;
-                fast_linear(
+                fast_linear_opt_mx8(
                     backend,
                     caps,
                     LinearArgs {
@@ -3237,6 +4164,7 @@ fn run_block(
                     scratch.ffn_hidden.view(),
                     scratch.x_bf16.view(),
                     moe_w.shared_w2.view(),
+                    moe_w.mx8_shared_w2.as_ref(),
                     scratch.ffn_out.view(),
                 )?;
                 backend.join()?;
@@ -3367,7 +4295,9 @@ fn run_gdp(
     backend: &dyn Backend,
     cfg: &NemoChonkConfig,
     w: &GdpWeights,
+    gdp_idx: usize,
     st: &GdpSessionState,
+    b1_buf: Option<DeviceView<'_>>,
     snap_target: Option<&GdpBlockSnaps>,
     scratch: &Scratch,
     pass: PassWindow<'_>,
@@ -3385,30 +4315,43 @@ fn run_gdp(
     let nb = nh * g.num_householder;
 
     if rows <= v8_row_limit(caps) && caps.linear_v8 {
-        ops::decode_split6(
-            backend,
-            LinearSplit6Args {
-                rows,
-                in_dim: d,
-                d0: q_dim,
-                d1: k_dim,
-                d2: v_dim,
-                d3: v_out,
-                d4: nh,
-                d5: nb,
-            },
-            scratch.normed.view(),
-            w.w_in.view(),
-            w.decode_in.as_ref(),
-            &Split6Views {
-                o0: scratch.gdp_q_raw.view(),
-                o1: scratch.gdp_k_raw.view(),
-                o2: scratch.gdp_v_raw.view(),
-                o3: scratch.gdp_gate.view(),
-                o4: scratch.gdp_decay.view(),
-                o5: scratch.gdp_beta.view(),
-            },
-        )?;
+        let split6_args = LinearSplit6Args {
+            rows,
+            in_dim: d,
+            d0: q_dim,
+            d1: k_dim,
+            d2: v_dim,
+            d3: v_out,
+            d4: nh,
+            d5: nb,
+        };
+        let split6_views = Split6Views {
+            o0: scratch.gdp_q_raw.view(),
+            o1: scratch.gdp_k_raw.view(),
+            o2: scratch.gdp_v_raw.view(),
+            o3: scratch.gdp_gate.view(),
+            o4: scratch.gdp_decay.view(),
+            o5: scratch.gdp_beta.view(),
+        };
+        if let Some(mx8) = &w.mx8_in {
+            ops::linear_mxfp8_split6(
+                backend,
+                split6_args,
+                scratch.normed.view(),
+                mx8,
+                w.w_in.view(),
+                &split6_views,
+            )?;
+        } else {
+            ops::decode_split6(
+                backend,
+                split6_args,
+                scratch.normed.view(),
+                w.w_in.view(),
+                w.decode_in.as_ref(),
+                &split6_views,
+            )?;
+        }
     } else {
         let can_precast = rows >= ops::BLAS_MIN_ROWS && backend.as_blas().is_some();
         let mut precast_ok = false;
@@ -3660,7 +4603,72 @@ fn run_gdp(
     }
 
     let save_snaps = u32::from(snap_target.is_some() && rows > 1);
-    if caps.prefill_fast
+    if pass.use_gdp_b1
+        && let Some(b1) = b1_buf
+    {
+        let (conv_total, layer_floats) = gdp_b1_layout(cfg);
+        let num_gdp = cfg.num_gdp_blocks as u32;
+        ops::gdp_conv1d_silu_qkv_b1(
+            backend,
+            GdpConvB1Args {
+                rows,
+                q_channels: q_dim,
+                k_channels: k_dim,
+                v_channels: v_dim,
+                kernel_size: g.conv_kernel_size,
+                gdp_idx: gdp_idx as u32,
+                num_gdp_blocks: num_gdp,
+                max_depth: pass.gdp_b1_depth,
+                layer_floats,
+            },
+            &GdpConvB1Views {
+                ctrl: scratch.gdp_b1_ctrl.view(),
+                q_src: scratch.gdp_q_raw.view(),
+                k_src: scratch.gdp_k_raw.view(),
+                v_src: scratch.gdp_v_raw.view(),
+                q_w: w.q_conv1d.view(),
+                k_w: w.k_conv1d.view(),
+                v_w: w.v_conv1d.view(),
+                q_state: st.q_conv.view(),
+                k_state: st.k_conv.view(),
+                v_state: st.v_conv.view(),
+                q_dst: scratch.gdp_q.view(),
+                k_dst: scratch.gdp_k.view(),
+                v_dst: scratch.gdp_v.view(),
+                b1_buf: b1,
+            },
+        )?;
+        ops::gdp_recurrence_b1(
+            backend,
+            GdpRecB1Args {
+                rows,
+                n_heads: g.n_v_heads,
+                qk_dim: g.qk_head_dim,
+                v_dim: g.v_head_dim,
+                num_householder: g.num_householder,
+                gdp_idx: gdp_idx as u32,
+                num_gdp_blocks: num_gdp,
+                max_depth: pass.gdp_b1_depth,
+                conv_total,
+                layer_floats,
+                eps: 1e-6,
+                q_scale: (g.qk_head_dim as f32).powf(-0.5),
+            },
+            &GdpRecB1Views {
+                ctrl: scratch.gdp_b1_ctrl.view(),
+                q: scratch.gdp_q.view(),
+                k: scratch.gdp_k.view(),
+                v: scratch.gdp_v.view(),
+                decay_in: scratch.gdp_decay.view(),
+                beta_in: scratch.gdp_beta.view(),
+                a_log: w.a_log.view(),
+                dt_bias: w.dt_bias.view(),
+                state: st.state.view(),
+                b1_buf: b1,
+                out: scratch.gdp_rec_out.view(),
+            },
+        )?;
+    } else if caps.prefill_fast
         && save_snaps == 0
         && rows > v8_row_limit(caps)
         && g.qk_head_dim == 128
@@ -3945,7 +4953,7 @@ fn run_gdp(
     )?;
 
     if let Some(conn) = fused_ww {
-        ops::linear_bf16_v8_wide_write(
+        fast_wide_write_opt_mx8(
             backend,
             LinearWideWriteArgs {
                 rows,
@@ -3955,6 +4963,7 @@ fn run_gdp(
                 has_extra: 0,
                 max_forget: cfg.wide_residual.max_forget,
             },
+            w.mx8_wo.as_ref(),
             &LinearWideWriteViews {
                 x: scratch.gdp_norm_out.view(),
                 w: w.wo.view(),
@@ -3965,7 +4974,7 @@ fn run_gdp(
             },
         )
     } else {
-        fast_linear(
+        fast_linear_opt_mx8(
             backend,
             caps,
             LinearArgs {
@@ -3976,6 +4985,7 @@ fn run_gdp(
             scratch.gdp_norm_out.view(),
             scratch.x_bf16.view(),
             w.wo.view(),
+            w.mx8_wo.as_ref(),
             scratch.mixer_out.view(),
         )
     }
@@ -3996,6 +5006,9 @@ fn run_sparse_mqa(
         kv_cap,
         caps,
         use_pos_dev,
+        graph_dsa_dpos,
+        use_gdp_b1: _,
+        gdp_b1_depth: _,
         ablat: _,
     } = pass;
     let dsa = cfg.dsa.as_ref().ok_or_else(|| CoreError::ConfigMissing {
@@ -4007,25 +5020,38 @@ fn run_sparse_mqa(
 
     // 1. Project Q, K, V, and indexer K (fused 4-way launch on decode; shared BF16 cast on prefill).
     if rows <= v8_row_limit(caps) && caps.linear_v8 {
-        ops::linear_bf16_split4(
-            backend,
-            LinearSplit4Args {
-                rows,
-                in_dim: d,
-                d0: q_dim,
-                d1: kv_dim,
-                d2: kv_dim,
-                d3: dsa.head_dim,
-            },
-            scratch.normed.view(),
-            w.w_in.view(),
-            &Split4Views {
-                o0: scratch.mqa_q.view(),
-                o1: scratch.mqa_k.view(),
-                o2: scratch.mqa_v.view(),
-                o3: scratch.idx_k.view(),
-            },
-        )?;
+        let split4_args = LinearSplit4Args {
+            rows,
+            in_dim: d,
+            d0: q_dim,
+            d1: kv_dim,
+            d2: kv_dim,
+            d3: dsa.head_dim,
+        };
+        let split4_views = Split4Views {
+            o0: scratch.mqa_q.view(),
+            o1: scratch.mqa_k.view(),
+            o2: scratch.mqa_v.view(),
+            o3: scratch.idx_k.view(),
+        };
+        if let Some(mx8) = &w.mx8_in {
+            ops::linear_mxfp8_split4(
+                backend,
+                split4_args,
+                scratch.normed.view(),
+                mx8,
+                w.w_in.view(),
+                &split4_views,
+            )?;
+        } else {
+            ops::linear_bf16_split4(
+                backend,
+                split4_args,
+                scratch.normed.view(),
+                w.w_in.view(),
+                &split4_views,
+            )?;
+        }
     } else {
         let mut precast_ok = false;
         if rows >= ops::BLAS_MIN_ROWS && backend.as_blas().is_some() {
@@ -4198,7 +5224,85 @@ fn run_sparse_mqa(
     // 3. Score + top-k select only when at least one row has `seq_len > topk`.
     // Sub-chunked to `IDX_SCORE_CHUNK_ROWS` rows so `idx_scores` never exceeds 128 MiB at 1M context.
     let seq_len_max = pos0 + rows;
-    if !use_pos_dev && seq_len_max > dsa.topk {
+    if use_pos_dev && graph_dsa_dpos {
+        let scores = scratch
+            .idx_scores
+            .as_ref()
+            .ok_or_else(|| CoreError::InvalidValue {
+                key: "idx_scores",
+                value: "indexer score scratch was not allocated for graphed dpos".to_owned(),
+            })?;
+        ops::layernorm_bf16(
+            backend,
+            NormArgs {
+                rows,
+                dim: d,
+                eps: dsa.norm_eps,
+            },
+            scratch.normed.view(),
+            w.indexer.q_input_norm_w.view(),
+            w.indexer.q_input_norm_b.view(),
+            scratch.idx_q_in.view(),
+        )?;
+        fast_linear_opt_mx8(
+            backend,
+            caps,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: dsa.n_heads * dsa.head_dim,
+            },
+            scratch.idx_q_in.view(),
+            scratch.x_bf16.view(),
+            w.indexer.wq_b.view(),
+            w.indexer.mx8_wq_b.as_ref(),
+            scratch.idx_q.view(),
+        )?;
+        fast_linear(
+            backend,
+            caps,
+            LinearArgs {
+                rows,
+                in_dim: d,
+                out_dim: dsa.n_heads,
+            },
+            scratch.normed.view(),
+            scratch.x_bf16.view(),
+            w.indexer.weights_proj.view(),
+            scratch.idx_w_raw.view(),
+        )?;
+        let weights_scale = (dsa.head_dim as f32).powf(-0.5) * (dsa.n_heads as f32).powf(-0.5);
+        ops::idx_q_quant(
+            backend,
+            IdxQQuantArgs {
+                rows,
+                n_heads: dsa.n_heads,
+                head_dim: dsa.head_dim,
+                weights_scale,
+                amax_floor: DSA_IDX_AMAX_FLOOR,
+            },
+            scratch.idx_q.view(),
+            scratch.idx_w_raw.view(),
+            scratch.idx_q_fp8.view(),
+            scratch.idx_w_scaled.view(),
+        )?;
+        ops::idx_scores_and_topk_dpos(
+            backend,
+            IdxDposArgs {
+                rows,
+                n_heads: dsa.n_heads,
+                head_dim: dsa.head_dim,
+                topk: dsa.topk,
+                score_stride: kv_cap,
+            },
+            scratch.pos_dev.view(),
+            scratch.idx_q_fp8.view(),
+            scratch.idx_w_scaled.view(),
+            st.idx_k_cache.view(),
+            scores.view(),
+            scratch.idx_topk.view(),
+        )?;
+    } else if !use_pos_dev && seq_len_max > dsa.topk {
         let scores = scratch
             .idx_scores
             .as_ref()
@@ -4218,7 +5322,7 @@ fn run_sparse_mqa(
             w.indexer.q_input_norm_b.view(),
             scratch.idx_q_in.view(),
         )?;
-        fast_linear(
+        fast_linear_opt_mx8(
             backend,
             caps,
             LinearArgs {
@@ -4229,6 +5333,7 @@ fn run_sparse_mqa(
             scratch.idx_q_in.view(),
             scratch.x_bf16.view(),
             w.indexer.wq_b.view(),
+            w.indexer.mx8_wq_b.as_ref(),
             scratch.idx_q.view(),
         )?;
         fast_linear(
@@ -4419,7 +5524,7 @@ fn run_sparse_mqa(
         )?;
     }
     if let Some(conn) = fused_ww {
-        ops::linear_bf16_v8_wide_write(
+        fast_wide_write_opt_mx8(
             backend,
             LinearWideWriteArgs {
                 rows,
@@ -4429,6 +5534,7 @@ fn run_sparse_mqa(
                 has_extra: 0,
                 max_forget: cfg.wide_residual.max_forget,
             },
+            w.mx8_wo.as_ref(),
             &LinearWideWriteViews {
                 x: scratch.mqa_attn_out.view(),
                 w: w.wo.view(),
@@ -4439,7 +5545,7 @@ fn run_sparse_mqa(
             },
         )
     } else {
-        fast_linear(
+        fast_linear_opt_mx8(
             backend,
             caps,
             LinearArgs {
@@ -4450,6 +5556,7 @@ fn run_sparse_mqa(
             scratch.mqa_attn_out.view(),
             scratch.x_bf16.view(),
             w.wo.view(),
+            w.mx8_wo.as_ref(),
             scratch.mixer_out.view(),
         )
     }
@@ -4574,7 +5681,7 @@ fn run_shortcut_moe(
     let ld = moe.expert_latent_dim;
 
     // 1. Shared expert on post-mixer `scratch.normed` -> `scratch.ffn_out`.
-    fast_linear(
+    fast_linear_opt_mx8(
         backend,
         caps,
         LinearArgs {
@@ -4585,6 +5692,7 @@ fn run_shortcut_moe(
         scratch.normed.view(),
         scratch.x_bf16.view(),
         w.shared_w1.view(),
+        w.mx8_shared_w1.as_ref(),
         scratch.ffn_hidden.view(),
     )?;
     ops::clamped_relu2_f32(
@@ -4594,7 +5702,7 @@ fn run_shortcut_moe(
         scratch.ffn_hidden.view(),
         scratch.ffn_hidden.view(),
     )?;
-    fast_linear(
+    fast_linear_opt_mx8(
         backend,
         caps,
         LinearArgs {
@@ -4605,6 +5713,7 @@ fn run_shortcut_moe(
         scratch.ffn_hidden.view(),
         scratch.x_bf16.view(),
         w.shared_w2.view(),
+        w.mx8_shared_w2.as_ref(),
         scratch.ffn_out.view(),
     )?;
 
@@ -5291,7 +6400,7 @@ fn run_block_batched(
                 scratch.normed.view(),
             )?;
             if rows <= v8_lim && caps.fused_mega && blk_ablat.is_none() {
-                ops::linear_bf16_v8_relu2(
+                fast_relu2_opt_mx8(
                     backend,
                     LinearRelu2Args {
                         rows,
@@ -5301,9 +6410,10 @@ fn run_block_batched(
                     },
                     scratch.normed.view(),
                     dense_w.w1.view(),
+                    dense_w.mx8_w1.as_ref(),
                     scratch.ffn_hidden.view(),
                 )?;
-                ops::linear_bf16_v8_wide_write(
+                fast_wide_write_opt_mx8(
                     backend,
                     LinearWideWriteArgs {
                         rows,
@@ -5313,6 +6423,7 @@ fn run_block_batched(
                         has_extra: 0,
                         max_forget,
                     },
+                    dense_w.mx8_w2.as_ref(),
                     &LinearWideWriteViews {
                         x: scratch.ffn_hidden.view(),
                         w: dense_w.w2.view(),
@@ -5323,7 +6434,7 @@ fn run_block_batched(
                     },
                 )?;
             } else {
-                fast_linear(
+                fast_linear_opt_mx8(
                     backend,
                     caps,
                     LinearArgs {
@@ -5334,6 +6445,7 @@ fn run_block_batched(
                     scratch.normed.view(),
                     scratch.x_bf16.view(),
                     dense_w.w1.view(),
+                    dense_w.mx8_w1.as_ref(),
                     scratch.ffn_hidden.view(),
                 )?;
                 ops::clamped_relu2_f32(
@@ -5343,7 +6455,7 @@ fn run_block_batched(
                     scratch.ffn_hidden.view(),
                     scratch.ffn_hidden.view(),
                 )?;
-                fast_linear(
+                fast_linear_opt_mx8(
                     backend,
                     caps,
                     LinearArgs {
@@ -5354,6 +6466,7 @@ fn run_block_batched(
                     scratch.ffn_hidden.view(),
                     scratch.x_bf16.view(),
                     dense_w.w2.view(),
+                    dense_w.mx8_w2.as_ref(),
                     scratch.ffn_out.view(),
                 )?;
                 if let Some((ab_w, ab_rank)) = blk_ablat {
@@ -5414,7 +6527,7 @@ fn run_block_batched(
                 let eh = moe.expert_hidden_dim;
                 let ld = moe.expert_latent_dim;
                 if rows <= v8_lim && caps.fused_mega {
-                    ops::linear_bf16_v8_relu2(
+                    fast_relu2_opt_mx8(
                         backend,
                         LinearRelu2Args {
                             rows,
@@ -5424,10 +6537,11 @@ fn run_block_batched(
                         },
                         scratch.normed.view(),
                         moe_w.shared_w1.view(),
+                        moe_w.mx8_shared_w1.as_ref(),
                         scratch.ffn_hidden.view(),
                     )?;
                 } else {
-                    fast_linear(
+                    fast_linear_opt_mx8(
                         backend,
                         caps,
                         LinearArgs {
@@ -5438,6 +6552,7 @@ fn run_block_batched(
                         scratch.normed.view(),
                         scratch.x_bf16.view(),
                         moe_w.shared_w1.view(),
+                        moe_w.mx8_shared_w1.as_ref(),
                         scratch.ffn_hidden.view(),
                     )?;
                     ops::clamped_relu2_f32(
@@ -5448,7 +6563,7 @@ fn run_block_batched(
                         scratch.ffn_hidden.view(),
                     )?;
                 }
-                fast_linear(
+                fast_linear_opt_mx8(
                     backend,
                     caps,
                     LinearArgs {
@@ -5459,6 +6574,7 @@ fn run_block_batched(
                     scratch.ffn_hidden.view(),
                     scratch.x_bf16.view(),
                     moe_w.shared_w2.view(),
+                    moe_w.mx8_shared_w2.as_ref(),
                     scratch.ffn_out.view(),
                 )?;
                 backend.join()?;
@@ -5610,30 +6726,43 @@ fn run_gdp_batched(
     let nb = nh * g.num_householder;
 
     if rows <= v8_row_limit(caps) && caps.linear_v8 {
-        ops::decode_split6(
-            backend,
-            LinearSplit6Args {
-                rows,
-                in_dim: d,
-                d0: q_dim,
-                d1: k_dim,
-                d2: v_dim,
-                d3: v_out,
-                d4: nh,
-                d5: nb,
-            },
-            scratch.normed.view(),
-            w.w_in.view(),
-            w.decode_in.as_ref(),
-            &Split6Views {
-                o0: scratch.gdp_q_raw.view(),
-                o1: scratch.gdp_k_raw.view(),
-                o2: scratch.gdp_v_raw.view(),
-                o3: scratch.gdp_gate.view(),
-                o4: scratch.gdp_decay.view(),
-                o5: scratch.gdp_beta.view(),
-            },
-        )?;
+        let split6_args = LinearSplit6Args {
+            rows,
+            in_dim: d,
+            d0: q_dim,
+            d1: k_dim,
+            d2: v_dim,
+            d3: v_out,
+            d4: nh,
+            d5: nb,
+        };
+        let split6_views = Split6Views {
+            o0: scratch.gdp_q_raw.view(),
+            o1: scratch.gdp_k_raw.view(),
+            o2: scratch.gdp_v_raw.view(),
+            o3: scratch.gdp_gate.view(),
+            o4: scratch.gdp_decay.view(),
+            o5: scratch.gdp_beta.view(),
+        };
+        if let Some(mx8) = &w.mx8_in {
+            ops::linear_mxfp8_split6(
+                backend,
+                split6_args,
+                scratch.normed.view(),
+                mx8,
+                w.w_in.view(),
+                &split6_views,
+            )?;
+        } else {
+            ops::decode_split6(
+                backend,
+                split6_args,
+                scratch.normed.view(),
+                w.w_in.view(),
+                w.decode_in.as_ref(),
+                &split6_views,
+            )?;
+        }
     } else {
         let mut precast_ok = false;
         if rows >= ops::BLAS_MIN_ROWS && backend.as_blas().is_some() {
@@ -5857,110 +6986,64 @@ fn run_gdp_batched(
         .expect("allocated by ensure_batch_meta")
         .view();
 
-    let save_snaps = u32::from(ctx.save_snaps && snap_target.is_some());
-    let (q_snaps, k_snaps, v_snaps, state_snaps) = match snap_target {
-        Some(s) if save_snaps != 0 => (
-            s.q_conv.view(),
-            s.k_conv.view(),
-            s.v_conv.view(),
-            s.state.view(),
-        ),
-        _ => (
-            scratch.gdp_q.view(),
-            scratch.gdp_k.view(),
-            scratch.gdp_v.view(),
-            scratch.gdp_rec_out.view(),
-        ),
-    };
-
-    ops::gdp_conv1d_silu_qkv_batch(
-        backend,
-        GdpConvQkvBatchArgs {
-            n_sessions: ctx.n_sessions,
-            q_channels: q_dim,
-            k_channels: k_dim,
-            v_channels: v_dim,
-            kernel_size: g.conv_kernel_size,
-            save_snaps,
-            snap_depth: ctx.snap_depth,
-        },
-        &GdpConvQkvBatchViews {
-            sess_meta,
-            q_src: scratch.gdp_q_raw.view(),
-            k_src: scratch.gdp_k_raw.view(),
-            v_src: scratch.gdp_v_raw.view(),
-            q_w: w.q_conv1d.view(),
-            k_w: w.k_conv1d.view(),
-            v_w: w.v_conv1d.view(),
-            q_state_ptrs,
-            k_state_ptrs,
-            v_state_ptrs,
-            q_dst: scratch.gdp_q.view(),
-            k_dst: scratch.gdp_k.view(),
-            v_dst: scratch.gdp_v.view(),
-            q_snaps,
-            k_snaps,
-            v_snaps,
-        },
-    )?;
-
-    if caps.prefill_fast
-        && save_snaps == 0
-        && rows > v8_row_limit(caps)
-        && g.qk_head_dim == 128
-        && g.num_householder == 3
-    {
-        ops::gdp_prefill_prep(
+    if ctx.use_gdp_b1 {
+        let (conv_total, layer_floats) = gdp_b1_layout(cfg);
+        let num_gdp = cfg.num_gdp_blocks as u32;
+        let b1_buf_ptrs = scratch
+            .batch_b1_ptrs
+            .as_ref()
+            .expect("allocated by ensure_batch_meta")
+            .slice(0, ptr_stride)?;
+        ops::gdp_conv1d_silu_qkv_b1_batch(
             backend,
-            GdpPrefillPrepArgs {
-                rows,
-                n_heads: g.n_v_heads,
-                eps: 1e-6,
-                q_scale: (g.qk_head_dim as f32).powf(-0.5),
+            GdpConvB1Args {
+                rows: ctx.n_sessions,
+                q_channels: q_dim,
+                k_channels: k_dim,
+                v_channels: v_dim,
+                kernel_size: g.conv_kernel_size,
+                gdp_idx: gdp_idx as u32,
+                num_gdp_blocks: num_gdp,
+                max_depth: ctx.gdp_b1_depth,
+                layer_floats,
             },
-            &GdpPrefillPrepViews {
-                q: scratch.gdp_q.view(),
-                k: scratch.gdp_k.view(),
-                decay_in: scratch.gdp_decay.view(),
-                beta_in: scratch.gdp_beta.view(),
-                a_log: w.a_log.view(),
-                dt_bias: w.dt_bias.view(),
-                gram_out: scratch.gdp_gram.view(),
-            },
-        )?;
-        ops::gdp_prefill_scan_batch(
-            backend,
-            GdpPrefillScanBatchArgs {
-                n_sessions: ctx.n_sessions,
-                n_heads: g.n_v_heads,
-                v_dim: g.v_head_dim,
-            },
-            &GdpPrefillScanBatchViews {
+            &GdpConvB1BatchViews {
                 sess_meta,
-                q: scratch.gdp_q.view(),
-                k: scratch.gdp_k.view(),
-                v: scratch.gdp_v.view(),
-                gram: scratch.gdp_gram.view(),
-                state_ptrs,
-                out: scratch.gdp_rec_out.view(),
+                ctrl: scratch.gdp_b1_ctrl.view(),
+                q_src: scratch.gdp_q_raw.view(),
+                k_src: scratch.gdp_k_raw.view(),
+                v_src: scratch.gdp_v_raw.view(),
+                q_w: w.q_conv1d.view(),
+                k_w: w.k_conv1d.view(),
+                v_w: w.v_conv1d.view(),
+                q_state_ptrs,
+                k_state_ptrs,
+                v_state_ptrs,
+                b1_buf_ptrs,
+                q_dst: scratch.gdp_q.view(),
+                k_dst: scratch.gdp_k.view(),
+                v_dst: scratch.gdp_v.view(),
             },
         )?;
-    } else {
-        ops::gdp_recurrence_batch(
+        ops::gdp_recurrence_b1_batch(
             backend,
-            GdpRecBatchArgs {
-                n_sessions: ctx.n_sessions,
+            GdpRecB1Args {
+                rows: ctx.n_sessions,
                 n_heads: g.n_v_heads,
                 qk_dim: g.qk_head_dim,
                 v_dim: g.v_head_dim,
                 num_householder: g.num_householder,
-                save_snaps,
-                snap_depth: ctx.snap_depth,
+                gdp_idx: gdp_idx as u32,
+                num_gdp_blocks: num_gdp,
+                max_depth: ctx.gdp_b1_depth,
+                conv_total,
+                layer_floats,
                 eps: 1e-6,
                 q_scale: (g.qk_head_dim as f32).powf(-0.5),
             },
-            &GdpRecBatchViews {
+            &GdpRecB1BatchViews {
                 sess_meta,
+                ctrl: scratch.gdp_b1_ctrl.view(),
                 q: scratch.gdp_q.view(),
                 k: scratch.gdp_k.view(),
                 v: scratch.gdp_v.view(),
@@ -5969,10 +7052,128 @@ fn run_gdp_batched(
                 a_log: w.a_log.view(),
                 dt_bias: w.dt_bias.view(),
                 state_ptrs,
-                state_snaps,
+                b1_buf_ptrs,
                 out: scratch.gdp_rec_out.view(),
             },
         )?;
+    } else {
+        let save_snaps = u32::from(ctx.save_snaps && snap_target.is_some());
+        let (q_snaps, k_snaps, v_snaps, state_snaps) = match snap_target {
+            Some(s) if save_snaps != 0 => (
+                s.q_conv.view(),
+                s.k_conv.view(),
+                s.v_conv.view(),
+                s.state.view(),
+            ),
+            _ => (
+                scratch.gdp_q.view(),
+                scratch.gdp_k.view(),
+                scratch.gdp_v.view(),
+                scratch.gdp_rec_out.view(),
+            ),
+        };
+
+        ops::gdp_conv1d_silu_qkv_batch(
+            backend,
+            GdpConvQkvBatchArgs {
+                n_sessions: ctx.n_sessions,
+                q_channels: q_dim,
+                k_channels: k_dim,
+                v_channels: v_dim,
+                kernel_size: g.conv_kernel_size,
+                save_snaps,
+                snap_depth: ctx.snap_depth,
+            },
+            &GdpConvQkvBatchViews {
+                sess_meta,
+                q_src: scratch.gdp_q_raw.view(),
+                k_src: scratch.gdp_k_raw.view(),
+                v_src: scratch.gdp_v_raw.view(),
+                q_w: w.q_conv1d.view(),
+                k_w: w.k_conv1d.view(),
+                v_w: w.v_conv1d.view(),
+                q_state_ptrs,
+                k_state_ptrs,
+                v_state_ptrs,
+                q_dst: scratch.gdp_q.view(),
+                k_dst: scratch.gdp_k.view(),
+                v_dst: scratch.gdp_v.view(),
+                q_snaps,
+                k_snaps,
+                v_snaps,
+            },
+        )?;
+
+        if caps.prefill_fast
+            && save_snaps == 0
+            && rows > v8_row_limit(caps)
+            && g.qk_head_dim == 128
+            && g.num_householder == 3
+        {
+            ops::gdp_prefill_prep(
+                backend,
+                GdpPrefillPrepArgs {
+                    rows,
+                    n_heads: g.n_v_heads,
+                    eps: 1e-6,
+                    q_scale: (g.qk_head_dim as f32).powf(-0.5),
+                },
+                &GdpPrefillPrepViews {
+                    q: scratch.gdp_q.view(),
+                    k: scratch.gdp_k.view(),
+                    decay_in: scratch.gdp_decay.view(),
+                    beta_in: scratch.gdp_beta.view(),
+                    a_log: w.a_log.view(),
+                    dt_bias: w.dt_bias.view(),
+                    gram_out: scratch.gdp_gram.view(),
+                },
+            )?;
+            ops::gdp_prefill_scan_batch(
+                backend,
+                GdpPrefillScanBatchArgs {
+                    n_sessions: ctx.n_sessions,
+                    n_heads: g.n_v_heads,
+                    v_dim: g.v_head_dim,
+                },
+                &GdpPrefillScanBatchViews {
+                    sess_meta,
+                    q: scratch.gdp_q.view(),
+                    k: scratch.gdp_k.view(),
+                    v: scratch.gdp_v.view(),
+                    gram: scratch.gdp_gram.view(),
+                    state_ptrs,
+                    out: scratch.gdp_rec_out.view(),
+                },
+            )?;
+        } else {
+            ops::gdp_recurrence_batch(
+                backend,
+                GdpRecBatchArgs {
+                    n_sessions: ctx.n_sessions,
+                    n_heads: g.n_v_heads,
+                    qk_dim: g.qk_head_dim,
+                    v_dim: g.v_head_dim,
+                    num_householder: g.num_householder,
+                    save_snaps,
+                    snap_depth: ctx.snap_depth,
+                    eps: 1e-6,
+                    q_scale: (g.qk_head_dim as f32).powf(-0.5),
+                },
+                &GdpRecBatchViews {
+                    sess_meta,
+                    q: scratch.gdp_q.view(),
+                    k: scratch.gdp_k.view(),
+                    v: scratch.gdp_v.view(),
+                    decay_in: scratch.gdp_decay.view(),
+                    beta_in: scratch.gdp_beta.view(),
+                    a_log: w.a_log.view(),
+                    dt_bias: w.dt_bias.view(),
+                    state_ptrs,
+                    state_snaps,
+                    out: scratch.gdp_rec_out.view(),
+                },
+            )?;
+        }
     }
 
     ops::gdp_gated_rmsnorm_bf16(
@@ -5990,7 +7191,7 @@ fn run_gdp_batched(
     )?;
 
     if let Some(conn) = fused_ww {
-        ops::linear_bf16_v8_wide_write(
+        fast_wide_write_opt_mx8(
             backend,
             LinearWideWriteArgs {
                 rows,
@@ -6000,6 +7201,7 @@ fn run_gdp_batched(
                 has_extra: 0,
                 max_forget: cfg.wide_residual.max_forget,
             },
+            w.mx8_wo.as_ref(),
             &LinearWideWriteViews {
                 x: scratch.gdp_norm_out.view(),
                 w: w.wo.view(),
@@ -6010,7 +7212,7 @@ fn run_gdp_batched(
             },
         )
     } else {
-        fast_linear(
+        fast_linear_opt_mx8(
             backend,
             caps,
             LinearArgs {
@@ -6021,6 +7223,7 @@ fn run_gdp_batched(
             scratch.gdp_norm_out.view(),
             scratch.x_bf16.view(),
             w.wo.view(),
+            w.mx8_wo.as_ref(),
             scratch.mixer_out.view(),
         )
     }
@@ -6050,25 +7253,38 @@ fn run_sparse_mqa_batched(
     let kv_dim = cfg.n_kv_heads * cfg.head_dim;
 
     if rows <= v8_row_limit(caps) && caps.linear_v8 {
-        ops::linear_bf16_split4(
-            backend,
-            LinearSplit4Args {
-                rows,
-                in_dim: d,
-                d0: q_dim,
-                d1: kv_dim,
-                d2: kv_dim,
-                d3: dsa.head_dim,
-            },
-            scratch.normed.view(),
-            w.w_in.view(),
-            &Split4Views {
-                o0: scratch.mqa_q.view(),
-                o1: scratch.mqa_k.view(),
-                o2: scratch.mqa_v.view(),
-                o3: scratch.idx_k.view(),
-            },
-        )?;
+        let split4_args = LinearSplit4Args {
+            rows,
+            in_dim: d,
+            d0: q_dim,
+            d1: kv_dim,
+            d2: kv_dim,
+            d3: dsa.head_dim,
+        };
+        let split4_views = Split4Views {
+            o0: scratch.mqa_q.view(),
+            o1: scratch.mqa_k.view(),
+            o2: scratch.mqa_v.view(),
+            o3: scratch.idx_k.view(),
+        };
+        if let Some(mx8) = &w.mx8_in {
+            ops::linear_mxfp8_split4(
+                backend,
+                split4_args,
+                scratch.normed.view(),
+                mx8,
+                w.w_in.view(),
+                &split4_views,
+            )?;
+        } else {
+            ops::linear_bf16_split4(
+                backend,
+                split4_args,
+                scratch.normed.view(),
+                w.w_in.view(),
+                &split4_views,
+            )?;
+        }
     } else {
         let mut precast_ok = false;
         if rows >= ops::BLAS_MIN_ROWS && backend.as_blas().is_some() {
@@ -6236,7 +7452,7 @@ fn run_sparse_mqa_batched(
             w.indexer.q_input_norm_b.view(),
             scratch.idx_q_in.view(),
         )?;
-        fast_linear(
+        fast_linear_opt_mx8(
             backend,
             caps,
             LinearArgs {
@@ -6247,6 +7463,7 @@ fn run_sparse_mqa_batched(
             scratch.idx_q_in.view(),
             scratch.x_bf16.view(),
             w.indexer.wq_b.view(),
+            w.indexer.mx8_wq_b.as_ref(),
             scratch.idx_q.view(),
         )?;
         fast_linear(
@@ -6466,7 +7683,7 @@ fn run_sparse_mqa_batched(
     }
 
     if let Some(conn) = fused_ww {
-        ops::linear_bf16_v8_wide_write(
+        fast_wide_write_opt_mx8(
             backend,
             LinearWideWriteArgs {
                 rows,
@@ -6476,6 +7693,7 @@ fn run_sparse_mqa_batched(
                 has_extra: 0,
                 max_forget: cfg.wide_residual.max_forget,
             },
+            w.mx8_wo.as_ref(),
             &LinearWideWriteViews {
                 x: scratch.mqa_attn_out.view(),
                 w: w.wo.view(),
@@ -6486,7 +7704,7 @@ fn run_sparse_mqa_batched(
             },
         )
     } else {
-        fast_linear(
+        fast_linear_opt_mx8(
             backend,
             caps,
             LinearArgs {
@@ -6497,6 +7715,7 @@ fn run_sparse_mqa_batched(
             scratch.mqa_attn_out.view(),
             scratch.x_bf16.view(),
             w.wo.view(),
+            w.mx8_wo.as_ref(),
             scratch.mixer_out.view(),
         )
     }
@@ -7130,6 +8349,7 @@ impl NemoChonkModel {
     /// Snapshots `session`'s 32 GDP recurrent blocks (+ MTP `pending_h` when
     /// active) into `self.staging_ckpt`.
     fn snapshot_session_blob(&mut self, session: SessionId) -> CoreResult<()> {
+        self.flush_gdp_b1(session)?;
         let blob = self.blob_layout;
         let total = usize::try_from(blob.ckpt_bytes).unwrap_or(usize::MAX);
         self.staging_ckpt.resize(total, 0);
@@ -7183,8 +8403,10 @@ impl NemoChonkModel {
         }
         let sess = self
             .sessions
-            .get(&session)
+            .get_mut(&session)
             .ok_or(CoreError::UnknownSession(session))?;
+        sess.gdp_pending_tau = 0;
+        sess.gdp_read_bank = 0;
         let mut off = 0usize;
         let q_len = usize::try_from(blob.q_bytes).unwrap_or(0);
         let k_len = usize::try_from(blob.k_bytes).unwrap_or(0);
@@ -7376,6 +8598,21 @@ impl Model for NemoChonkModel {
             .runtime_abliteration
             .as_ref()
             .is_some_and(|rt| rt.always);
+        let gdp_b1_buf = if self.supports_gdp_b1() {
+            let (_, layer_floats) = gdp_b1_layout(&self.config);
+            let bytes = 2u64
+                * u64::from(self.draft_depth)
+                * (self.config.num_gdp_blocks as u64)
+                * u64::from(layer_floats)
+                * 4;
+            Some(alloc_zeroed(
+                &self.backend,
+                MemTag::RecurrentRollback,
+                bytes,
+            )?)
+        } else {
+            None
+        };
         let frontier = self.cache.cold_frontier();
         self.sessions.insert(
             id,
@@ -7395,6 +8632,9 @@ impl Model for NemoChonkModel {
                 scoring: false,
                 media: false,
                 media_key: None,
+                gdp_b1_buf,
+                gdp_pending_tau: 0,
+                gdp_read_bank: 0,
             },
         );
         Ok(id)
@@ -7756,6 +8996,17 @@ impl Speculating for NemoChonkModel {
             });
         }
 
+        let prof = step_prof_level() >= 1;
+        if prof {
+            let fits_topk = self
+                .config
+                .dsa
+                .as_ref()
+                .is_none_or(|dsa| pos0 + depth + 1 <= dsa.topk);
+            self.step_prof
+                .begin_step("speculate_greedy", 1, fits_topk && step_prof_level() < 2);
+        }
+        let t_draft = prof.then(Instant::now);
         let suppressed_view: Option<(DeviceView<'_>, u32)> =
             self.suppressed.as_ref().map(|(buf, n)| (buf.view(), *n));
         let suppressed_mask_view = self.suppressed_mask.as_ref().map(DeviceBuffer::view);
@@ -7770,16 +9021,22 @@ impl Speculating for NemoChonkModel {
                 depth,
                 tok_embeddings: self.weights.tok_embeddings.view(),
                 lm_head: self.weights.lm_head(),
+                lm_mx8: self.weights.mx8_head.as_ref(),
                 lm_shadows: self.weights.lm_shadows.as_ref(),
+                pca_head: self.weights.pca_draft_head.as_ref(),
                 suppressed: suppressed_view,
                 suppressed_mask: suppressed_mask_view,
             })?;
+        if let Some(t0) = t_draft {
+            self.step_prof.cur_draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
 
         let mut block = Vec::with_capacity(1 + drafts.len());
         block.push(first);
         block.extend_from_slice(&drafts);
         let block_len = block.len();
 
+        let t_ver = prof.then(Instant::now);
         self.forward_tokens(
             session,
             &block,
@@ -7795,11 +9052,18 @@ impl Speculating for NemoChonkModel {
             .as_ref()
             .expect("allocated by forward_already_embedded");
         let mut pick_bytes = vec![0u8; block_len * 4];
-        self.backend.sync()?;
+        if let Some(t0) = t_ver {
+            self.backend.sync()?;
+            self.step_prof.cur_verify_gpu_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        let t_rb = prof.then(Instant::now);
         self.backend.copy_d2h(
             verify_picks.slice(0, (block_len * 4) as u64)?,
             &mut pick_bytes,
         )?;
+        if let Some(t0) = t_rb {
+            self.step_prof.cur_readback_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
         let mut picks: Vec<i32> = cast_slice(&pick_bytes).to_vec();
 
         // Rare exact fallback if Q4 Cauchy-Schwarz survivor cap overflowed (`pick == -2`).
@@ -7868,6 +9132,10 @@ impl Speculating for NemoChonkModel {
         }
 
         self.commit_verified_prefix(session, pos0, first, &drafts, accepted)?;
+        if prof {
+            self.step_prof
+                .finish_step(u64::from(accepted), drafts.len() as u64);
+        }
         Ok(Speculated {
             produced,
             drafted: drafts.len() as u32,
@@ -7900,6 +9168,22 @@ impl Speculating for NemoChonkModel {
                 cap: max_kv_cap,
             });
         }
+        let prof = step_prof_level() >= 1;
+        if prof {
+            let fits_topk = self
+                .config
+                .dsa
+                .as_ref()
+                .is_none_or(|dsa| pos0 + depth + 1 <= dsa.topk);
+            let tag = if hint.sampling.is_greedy() {
+                "verify_greedy"
+            } else {
+                "verify_samp_logits"
+            };
+            self.step_prof
+                .begin_step(tag, 1, fits_topk && step_prof_level() < 2);
+        }
+        let t_draft = prof.then(Instant::now);
         let suppressed_view: Option<(DeviceView<'_>, u32)> =
             self.suppressed.as_ref().map(|(buf, n)| (buf.view(), *n));
         let suppressed_mask_view = self.suppressed_mask.as_ref().map(DeviceBuffer::view);
@@ -7914,10 +9198,15 @@ impl Speculating for NemoChonkModel {
                     depth,
                     tok_embeddings: self.weights.tok_embeddings.view(),
                     lm_head: self.weights.lm_head(),
+                    lm_mx8: self.weights.mx8_head.as_ref(),
                     lm_shadows: self.weights.lm_shadows.as_ref(),
+                    pca_head: self.weights.pca_draft_head.as_ref(),
                     suppressed: suppressed_view,
                     suppressed_mask: suppressed_mask_view,
                 })?;
+        if let Some(t0) = t_draft {
+            self.step_prof.cur_draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
         // Honor caller-supplied scaffold proposal prefix where provided.
         for (dst, &prop) in drafts.iter_mut().zip(proposal.iter()) {
             *dst = prop;
@@ -7936,6 +9225,7 @@ impl Speculating for NemoChonkModel {
             && self.caps.lm_head_screen
             && self.weights.lm_shadows.is_some()
         {
+            let t_ver = prof.then(Instant::now);
             self.forward_tokens(
                 session,
                 &block,
@@ -7949,11 +9239,18 @@ impl Speculating for NemoChonkModel {
                 .as_ref()
                 .expect("allocated by forward_tokens");
             let mut pick_bytes = vec![0u8; block_len * 4];
-            self.backend.sync()?;
+            if let Some(t0) = t_ver {
+                self.backend.sync()?;
+                self.step_prof.cur_verify_gpu_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            }
+            let t_rb = prof.then(Instant::now);
             self.backend.copy_d2h(
                 verify_picks.slice(0, (block_len * 4) as u64)?,
                 &mut pick_bytes,
             )?;
+            if let Some(t0) = t_rb {
+                self.step_prof.cur_readback_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            }
             let mut picks: Vec<i32> = cast_slice(&pick_bytes).to_vec();
 
             // Rare exact fallback if Q4 Cauchy-Schwarz survivor cap overflowed (`pick == -2`).
@@ -8019,6 +9316,10 @@ impl Speculating for NemoChonkModel {
                 first,
                 drafts: drafts.clone(),
             });
+            if prof {
+                self.step_prof.cur_drafted = drafts.len() as u64;
+                self.step_prof.verify_done_at = Some(Instant::now());
+            }
             return Ok(Some(VerifiedBlock {
                 drafts,
                 logits: Vec::new(),
@@ -8028,6 +9329,7 @@ impl Speculating for NemoChonkModel {
         }
 
         // Sampled / non-greedy path: leave logits unmasked for the scheduler's sampler.
+        let t_ver = prof.then(Instant::now);
         self.forward_tokens(
             session,
             &block,
@@ -8044,11 +9346,18 @@ impl Speculating for NemoChonkModel {
             .as_ref()
             .expect("allocated by forward_already_embedded");
         let mut logits = vec![0.0f32; total_floats];
-        self.backend.sync()?;
+        if let Some(t0) = t_ver {
+            self.backend.sync()?;
+            self.step_prof.cur_verify_gpu_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        let t_rb = prof.then(Instant::now);
         self.backend.copy_d2h(
             verify_logits.slice(0, total_bytes)?,
             bytemuck::cast_slice_mut(&mut logits),
         )?;
+        if let Some(t0) = t_rb {
+            self.step_prof.cur_readback_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
 
         self.pending_verify = Some(PendingVerify {
             session,
@@ -8056,6 +9365,10 @@ impl Speculating for NemoChonkModel {
             first,
             drafts: drafts.clone(),
         });
+        if prof {
+            self.step_prof.cur_drafted = drafts.len() as u64;
+            self.step_prof.verify_done_at = Some(Instant::now());
+        }
         Ok(Some(VerifiedBlock {
             drafts,
             logits,
@@ -8077,13 +9390,23 @@ impl Speculating for NemoChonkModel {
         if pending.session != session {
             return Err(CoreError::UnknownSession(session));
         }
+        if step_prof_level() >= 1
+            && let Some(t0) = self.step_prof.verify_done_at.take()
+        {
+            self.step_prof.cur_host_choose_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
         self.commit_verified_prefix(
             session,
             pending.pos0,
             pending.first,
             &pending.drafts,
             accepted,
-        )
+        )?;
+        if step_prof_level() >= 1 {
+            let drafted = pending.drafts.len() as u64;
+            self.step_prof.finish_step(u64::from(accepted), drafted);
+        }
+        Ok(())
     }
 
     fn speculate_batch(&mut self, steps: &[(SessionId, TokenId)]) -> CoreResult<Vec<Speculated>> {
@@ -8138,7 +9461,9 @@ impl Speculating for NemoChonkModel {
                 depth,
                 tok_embeddings: self.weights.tok_embeddings.view(),
                 lm_head: self.weights.lm_head(),
+                lm_mx8: self.weights.mx8_head.as_ref(),
                 lm_shadows: self.weights.lm_shadows.as_ref(),
+                pca_head: self.weights.pca_draft_head.as_ref(),
                 suppressed: suppressed_view,
                 suppressed_mask: suppressed_mask_view,
             })?;
@@ -8258,6 +9583,377 @@ impl Speculating for NemoChonkModel {
         self.verify_sessions(steps, Some(positions))
     }
 
+    fn speculate_sampled_batch(
+        &mut self,
+        steps: &[BlockStep<'_>],
+        positions: &[u32],
+    ) -> CoreResult<Option<Vec<Speculated>>> {
+        if steps.len() != positions.len() {
+            return Err(CoreError::ShapeMismatch {
+                field: "draw positions",
+                expected: steps.len() as u64,
+                got: positions.len() as u64,
+            });
+        }
+        if steps.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let depth = self.draft_depth;
+        if depth == 0
+            || self.mtp.is_none()
+            || !self.caps.pca_block_verify
+            || self.weights.pca_draft_head.is_none()
+        {
+            return Ok(None);
+        }
+        if steps.iter().any(|st| {
+            let p = st.hint.sampling;
+            !st.proposal.is_empty()
+                || p.top_k.is_some()
+                || p.top_p < 1.0
+                || !p.top_p.is_finite()
+                || p.min_p < 0.0
+                || p.min_p >= 1.0
+                || (!p.is_greedy() && !(p.temperature > 0.0 && p.temperature.is_finite()))
+        }) {
+            return Ok(None);
+        }
+        let session_ids: Vec<SessionId> = steps.iter().map(|s| s.session).collect();
+        if steps.len() > 1 && !self.can_batch_sessions(&session_ids) {
+            return Ok(None);
+        }
+        let mut pos0s = Vec::with_capacity(steps.len());
+        for st in steps {
+            let s = self
+                .sessions
+                .get(&st.session)
+                .ok_or(CoreError::UnknownSession(st.session))?;
+            if s.pos >= s.max_kv_cap {
+                return Err(CoreError::ContextOverflow {
+                    session: st.session,
+                    cap: s.max_kv_cap,
+                });
+            }
+            pos0s.push(s.pos);
+        }
+
+        static DRAFT_TEMP_SCALE: OnceLock<f32> = OnceLock::new();
+        let draft_temp_scale = *DRAFT_TEMP_SCALE.get_or_init(|| {
+            std::env::var("SHISO_NC_DRAFT_TEMP_SCALE")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(0.92)
+        });
+        static USE_BLOCK_VERIFY: OnceLock<u32> = OnceLock::new();
+        let use_block_verify = *USE_BLOCK_VERIFY.get_or_init(|| {
+            std::env::var("SHISO_NC_BLOCK_VERIFY")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(1)
+        });
+
+        let prof = step_prof_level() >= 1;
+        if prof {
+            let graphed = if steps.len() == 1 {
+                let req = pos0s[0] + depth + 1;
+                let fits = self
+                    .config
+                    .dsa
+                    .as_ref()
+                    .is_none_or(|dsa| req <= dsa.topk);
+                fits || (self.caps.idx_dpos && req <= GRAPH_DSA_DPOS_MAX_SEQ)
+            } else {
+                let max_req = pos0s.iter().copied().max().unwrap_or(0) + depth + 1;
+                steps.len() <= 8
+                    && self
+                        .config
+                        .dsa
+                        .as_ref()
+                        .is_none_or(|dsa| max_req <= dsa.topk)
+            };
+            self.step_prof.begin_step(
+                "gpu_block_verify",
+                steps.len(),
+                graphed && step_prof_level() < 2,
+            );
+        }
+
+        // 1. GPU-chained PCA-256 drafting directly into `verify_window` + `SparseDraftArena` (ZERO sync!).
+        let t_draft = prof.then(Instant::now);
+        let suppressed_mask_view = self.suppressed_mask.as_ref().map(DeviceBuffer::view);
+        let pca_head = self.weights.pca_draft_head.as_ref().expect("checked above");
+        let eff_depth = self
+            .mtp
+            .as_mut()
+            .expect("checked above")
+            .draft_pca_to_window(&DraftPcaWindowDesc {
+                steps,
+                positions,
+                depth,
+                draft_temp_scale,
+                tok_embeddings: self.weights.tok_embeddings.view(),
+                lm_head: self.weights.lm_head(),
+                lm_mx8: self.weights.mx8_head.as_ref(),
+                pca_head,
+                suppressed_mask: suppressed_mask_view,
+            })?;
+        if eff_depth == 0 {
+            return Ok(None);
+        }
+        if let Some(t0) = t_draft {
+            // Note: draft is async on GPU so t_draft measures enqueue time unless synced;
+            // we keep it async so draft + verify run back-to-back with ZERO host stall!
+            self.step_prof.cur_draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
+
+        let b_usize = steps.len();
+        let b_u32 = b_usize as u32;
+        let stride = eff_depth + 1;
+        let total_rows = b_u32 * stride;
+
+        // 2. Target trunk verify directly from `verify_window` on GPU (ZERO sync!).
+        let t_ver = prof.then(Instant::now);
+        // Copy device window into `self.scratch.tokens` so borrow of `self.mtp` ends before `forward_*`.
+        self.ensure_scratch(total_rows)?;
+        {
+            let win_view = self.mtp.as_ref().expect("checked").pca_verify_window_view()?;
+            self.backend.copy_d2d(
+                self.scratch.tokens.slice(0, u64::from(total_rows) * 4)?,
+                win_view.slice(0, u64::from(total_rows) * 4)?,
+            )?;
+        }
+        if b_usize == 1 {
+            self.forward_tokens_loaded(
+                steps[0].session,
+                stride,
+                ForwardMode::VerifyAllRows {
+                    mask_suppressed: false,
+                },
+            )?;
+        } else {
+            let session_lens: Vec<(SessionId, u32)> =
+                steps.iter().map(|st| (st.session, stride)).collect();
+            self.forward_blocks_batched_core(
+                &session_lens,
+                None,
+                None,
+                BatchedForwardMode::VerifyLogits {
+                    mask_suppressed: false,
+                },
+            )?;
+        }
+
+        // 3. Suppress control tokens & run 3-kernel FP64 Optimal Block Verification on GPU!
+        self.scratch.ensure_pv_cap(&self.backend, total_rows, b_u32)?;
+        let verify_logits = self
+            .scratch
+            .verify_logits
+            .as_ref()
+            .expect("allocated by verify forward")
+            .view();
+        if let Some((sup_buf, n_sup)) = &self.suppressed
+            && *n_sup > 0
+        {
+            ops::suppress_logits_f32(
+                self.backend.as_ref(),
+                SuppressArgs {
+                    rows: total_rows,
+                    vocab: self.config.vocab_size,
+                    n_suppressed: *n_sup,
+                },
+                sup_buf.view(),
+                verify_logits,
+            )?;
+        }
+
+        let mut row_descs = Vec::with_capacity(total_rows as usize);
+        let mut lane_descs = Vec::with_capacity(b_usize);
+        for (b, st) in steps.iter().enumerate() {
+            let b_idx = b as u32;
+            let p = st.hint.sampling;
+            let greedy = p.is_greedy() || p.temperature <= 1e-6;
+            let row0 = b_idx * stride;
+            let prop_base = b_idx * eff_depth;
+            let rng_step = u64::from(positions[b]);
+            for i in 0..=eff_depth {
+                let is_draft_pos = i < eff_depth;
+                let prop_mode = if is_draft_pos && !greedy { 2u32 } else { 0u32 };
+                let prop_slot = if is_draft_pos && !greedy {
+                    (prop_base + i) as i32
+                } else {
+                    -1
+                };
+                row_descs.push(PvRowDesc {
+                    rng_key: st.hint.key,
+                    rng_step,
+                    temperature: if greedy { 0.0 } else { p.temperature },
+                    min_p: p.min_p,
+                    lane_idx: b_idx,
+                    row_pos: i,
+                    prop_mode,
+                    prop_slot,
+                    draft_win_idx: if is_draft_pos { row0 + i + 1 } else { row0 },
+                    greedy: u32::from(greedy),
+                });
+            }
+            lane_descs.push(PvLaneDesc {
+                rng_key: st.hint.key,
+                rng_step,
+                temperature: if greedy { 0.0 } else { p.temperature },
+                min_p: p.min_p,
+                row0,
+                win_base: row0,
+                k: eff_depth,
+                prop_mode: if greedy { 0 } else { 2 },
+                prop_base,
+                greedy: u32::from(greedy),
+            });
+        }
+        {
+            let pv = self.scratch.pv_scratch.as_ref().expect("ensured above");
+            let arena = self.mtp.as_ref().expect("checked").pca_arena()?;
+            let win_view = self.mtp.as_ref().expect("checked").pca_verify_window_view()?;
+            self.backend.copy_h2d(
+                pv.row_descs
+                    .slice(0, (row_descs.len() * size_of::<PvRowDesc>()) as u64)?,
+                cast_slice(&row_descs),
+            )?;
+            self.backend.copy_h2d(
+                pv.lane_descs
+                    .slice(0, (lane_descs.len() * size_of::<PvLaneDesc>()) as u64)?,
+                cast_slice(&lane_descs),
+            )?;
+            ops::parallel_block_verify(
+                self.backend.as_ref(),
+                total_rows,
+                b_u32,
+                PvArgs {
+                    vocab_size: self.config.vocab_size,
+                    bitset_u32: arena.bitset_u32,
+                    use_block_verify,
+                    _pad: 0,
+                },
+                &ParallelVerifyViews {
+                    logits_f32: verify_logits,
+                    row_descs: pv.row_descs.view(),
+                    lane_descs: pv.lane_descs.view(),
+                    arena_ids: arena.ids.view(),
+                    arena_probs: arena.probs.view(),
+                    arena_counts: arena.counts.view(),
+                    arena_sampled_q: arena.sampled_q.view(),
+                    arena_bitsets: arena.bitsets.view(),
+                    verify_window: win_view,
+                    tile_max: pv.tile_max.view(),
+                    tile_argmax: pv.tile_argmax.view(),
+                    tile_z_in: pv.tile_z_in.view(),
+                    tile_z_out: pv.tile_z_out.view(),
+                    tile_best_key: pv.tile_best_key.view(),
+                    tile_best_id: pv.tile_best_id.view(),
+                    out_accepted: pv.out_accepted.view(),
+                    out_next_tok: pv.out_next_tok.view(),
+                },
+            )?;
+        }
+
+        // 4. SINGLE tiny D2H sync (`24 * B` bytes total: accepted, next_tok, drafted window).
+        if let Some(t0) = t_ver {
+            self.backend.sync()?;
+            self.step_prof.cur_verify_gpu_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        let t_rb = prof.then(Instant::now);
+        let mut raw_acc = vec![0u32; b_usize];
+        let mut raw_next = vec![0u32; b_usize];
+        let mut raw_win = vec![0u32; total_rows as usize];
+        {
+            let pv = self.scratch.pv_scratch.as_ref().expect("ensured above");
+            let win_view = self.mtp.as_ref().expect("checked").pca_verify_window_view()?;
+            self.backend.copy_d2h(
+                pv.out_accepted.slice(0, u64::from(b_u32) * 4)?,
+                bytemuck::cast_slice_mut(&mut raw_acc),
+            )?;
+            self.backend.copy_d2h(
+                pv.out_next_tok.slice(0, u64::from(b_u32) * 4)?,
+                bytemuck::cast_slice_mut(&mut raw_next),
+            )?;
+            self.backend.copy_d2h(
+                win_view.slice(0, u64::from(total_rows) * 4)?,
+                bytemuck::cast_slice_mut(&mut raw_win),
+            )?;
+        }
+        if let Some(t0) = t_rb {
+            self.step_prof.cur_readback_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
+
+        // 5. Reconstruct produced sequences & commit verified prefixes (handling stop tokens).
+        let mut results = Vec::with_capacity(b_usize);
+        let mut entries = Vec::with_capacity(b_usize);
+        let mut accepted_counts = Vec::with_capacity(b_usize);
+        for (b, st) in steps.iter().enumerate() {
+            let base = b * (stride as usize);
+            let mut drafts = Vec::with_capacity(eff_depth as usize);
+            for d in 0..(eff_depth as usize) {
+                let id = raw_win[base + 1 + d];
+                if id >= self.info.vocab {
+                    return Err(CoreError::InvalidValue {
+                        key: "verify_window",
+                        value: format!("out-of-range drafted token {id}"),
+                    });
+                }
+                drafts.push(TokenId::new(id));
+            }
+            let next_id = raw_next[b];
+            if next_id >= self.info.vocab {
+                return Err(CoreError::InvalidValue {
+                    key: "verify_next_tok",
+                    value: format!("out-of-range verified token {next_id}"),
+                });
+            }
+            let next_tok = TokenId::new(next_id);
+            let gpu_acc = raw_acc[b].min(eff_depth);
+            let mut accepted = 0u32;
+            let mut produced = Vec::with_capacity(stride as usize);
+            let mut hit_stop = false;
+            for &dtok in drafts.iter().take(gpu_acc as usize) {
+                produced.push(dtok);
+                if self.info.stop_tokens.contains(dtok) {
+                    hit_stop = true;
+                    break;
+                }
+                accepted += 1;
+            }
+            if !hit_stop {
+                produced.push(next_tok);
+            }
+            results.push(Speculated {
+                produced,
+                drafted: eff_depth,
+                accepted,
+            });
+            entries.push(PendingVerifyBatchEntry {
+                session: st.session,
+                pos0: pos0s[b],
+                row_start: (b as u32) * stride,
+                first: st.first,
+                drafts,
+            });
+            accepted_counts.push(accepted);
+        }
+
+        if b_usize == 1 {
+            let e = &entries[0];
+            self.commit_verified_prefix(e.session, e.pos0, e.first, &e.drafts, accepted_counts[0])?;
+        } else {
+            self.commit_verified_prefixes_batched(&entries, &accepted_counts)?;
+        }
+        if prof {
+            let tot_acc: u64 = accepted_counts.iter().map(|&a| u64::from(a)).sum();
+            self.step_prof
+                .finish_step(tot_acc, u64::from(b_u32 * eff_depth));
+        }
+        Ok(Some(results))
+    }
+
     fn settle_blocks(&mut self, kept: &[KeptDrafts]) -> CoreResult<()> {
         let pending = self
             .pending_verify_batch
@@ -8278,7 +9974,18 @@ impl Speculating for NemoChonkModel {
             });
         }
         let accepted_counts: Vec<u32> = kept.iter().map(|k| k.accepted).collect();
-        self.commit_verified_prefixes_batched(&pending.entries, &accepted_counts)
+        if step_prof_level() >= 1
+            && let Some(t0) = self.step_prof.verify_done_at.take()
+        {
+            self.step_prof.cur_host_choose_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        self.commit_verified_prefixes_batched(&pending.entries, &accepted_counts)?;
+        if step_prof_level() >= 1 {
+            let tot_acc: u64 = accepted_counts.iter().map(|&a| u64::from(a)).sum();
+            let tot_drf: u64 = pending.entries.iter().map(|e| e.drafts.len() as u64).sum();
+            self.step_prof.finish_step(tot_acc, tot_drf);
+        }
+        Ok(())
     }
 }
 
@@ -8335,7 +10042,6 @@ impl NemoChonkModel {
             logits, hint_buf, out,
         )?;
         let mut compact = vec![0u32; rows * STRIDE];
-        self.backend.sync()?;
         self.backend
             .copy_d2h(out, bytemuck::cast_slice_mut(&mut compact))?;
         let mut data = compact.chunks_exact_mut(STRIDE);
@@ -8424,6 +10130,29 @@ impl NemoChonkModel {
             draft_pairs.push((st.session, st.first));
         }
 
+        let prof = step_prof_level() >= 1;
+        let all_greedy_pre = steps.iter().all(|s| s.hint.sampling.is_greedy());
+        if prof {
+            let fits_topk = steps.len() == 1
+                && self
+                    .config
+                    .dsa
+                    .as_ref()
+                    .is_none_or(|dsa| pos0s[0] + depth + 1 <= dsa.topk);
+            let tag = if positions.is_some() {
+                "batch_keyed"
+            } else if all_greedy_pre {
+                "batch_greedy"
+            } else {
+                "batch_samp_logits"
+            };
+            self.step_prof.begin_step(
+                tag,
+                steps.len(),
+                fits_topk && step_prof_level() < 2,
+            );
+        }
+        let t_draft = prof.then(Instant::now);
         let suppressed_view: Option<(DeviceView<'_>, u32)> =
             self.suppressed.as_ref().map(|(buf, n)| (buf.view(), *n));
         let suppressed_mask_view = self.suppressed_mask.as_ref().map(DeviceBuffer::view);
@@ -8437,10 +10166,15 @@ impl NemoChonkModel {
                 depth,
                 tok_embeddings: self.weights.tok_embeddings.view(),
                 lm_head: self.weights.lm_head(),
+                lm_mx8: self.weights.mx8_head.as_ref(),
                 lm_shadows: self.weights.lm_shadows.as_ref(),
+                pca_head: self.weights.pca_draft_head.as_ref(),
                 suppressed: suppressed_view,
                 suppressed_mask: suppressed_mask_view,
             })?;
+        if let Some(t0) = t_draft {
+            self.step_prof.cur_draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        }
 
         // Honor caller-supplied scaffold proposal prefixes per session.
         for (drafts, st) in drafts_per_sess.iter_mut().zip(steps) {
@@ -8470,6 +10204,7 @@ impl NemoChonkModel {
         let all_greedy = steps.iter().all(|s| s.hint.sampling.is_greedy());
         let mut verified_blocks = Vec::with_capacity(steps.len());
 
+        let t_ver = prof.then(Instant::now);
         if let Some(positions) = positions {
             if let [(session, block)] = spans.as_slice() {
                 self.forward_tokens(
@@ -8481,9 +10216,20 @@ impl NemoChonkModel {
             if let Some(compact) = self.keyed_candidates(steps, positions, &drafts_per_sess)? {
                 verified_blocks = compact;
             }
+            if let Some(t0) = t_ver {
+                self.step_prof.cur_verify_gpu_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            }
         } else if all_greedy && self.caps.lm_head_screen && self.weights.lm_shadows.is_some() {
             self.forward_blocks_batched(&spans, BatchedForwardMode::VerifyGreedyQ4)?;
+            if let Some(t0) = t_ver {
+                self.backend.sync()?;
+                self.step_prof.cur_verify_gpu_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            }
+            let t_rb = prof.then(Instant::now);
             let picks = self.read_verify_picks_with_fallback(total_rows)?;
+            if let Some(t0) = t_rb {
+                self.step_prof.cur_readback_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            }
             for (s_idx, drafts) in drafts_per_sess.iter().enumerate() {
                 let start = row_starts[s_idx] as usize;
                 let blk_len = 1 + drafts.len();
@@ -8515,6 +10261,10 @@ impl NemoChonkModel {
                     mask_suppressed: false,
                 },
             )?;
+            if let Some(t0) = t_ver {
+                self.backend.sync()?;
+                self.step_prof.cur_verify_gpu_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            }
         }
         if verified_blocks.is_empty() {
             let verify_logits = self
@@ -8524,7 +10274,7 @@ impl NemoChonkModel {
                 .expect("allocated by forward_blocks_batched");
             // Read directly into each session's block. At four sessions a
             // second copy would move another 16 MiB every verification.
-            self.backend.sync()?;
+            let t_rb = prof.then(Instant::now);
             for (s_idx, drafts) in drafts_per_sess.iter().enumerate() {
                 let start = (row_starts[s_idx] as usize) * vocab;
                 let len = (1 + drafts.len()) * vocab;
@@ -8540,6 +10290,12 @@ impl NemoChonkModel {
                     tops: Vec::new(),
                 });
             }
+            if let Some(t0) = t_rb {
+                self.step_prof.cur_readback_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+        if prof {
+            self.step_prof.verify_done_at = Some(Instant::now());
         }
 
         let entries: Vec<PendingVerifyBatchEntry> = steps

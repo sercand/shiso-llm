@@ -1033,6 +1033,23 @@ impl SeqSlot {
         self.rule == DrawRule::Keyed
     }
 
+    /// Whether this sequence can use the 1-sync GPU-chained PCA-256 + FP64 Optimal
+    /// Block Verification path (`temperature > 0`, `top_k = None`, `top_p >= 1.0`,
+    /// `min_p >= 0`, no active tool-call scaffold / greedy parser override).
+    pub(crate) fn gpu_spec_eligible(&self) -> bool {
+        if self.scaffold.is_some() || self.draws_argmax() {
+            return false;
+        }
+        let p = self.sampling;
+        p.temperature > 0.0
+            && p.temperature.is_finite()
+            && p.top_k.is_none()
+            && p.top_p >= 1.0
+            && p.top_p.is_finite()
+            && p.min_p >= 0.0
+            && p.min_p < 1.0
+    }
+
     /// The half-open range of the prompt this quantum covers.
     ///
     /// A range rather than a slice, so the caller can hold its own clone of the

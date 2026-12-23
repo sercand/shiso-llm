@@ -930,6 +930,25 @@ pub trait Speculating: Model {
         Ok(None)
     }
 
+    /// Drafts, verifies, and commits a batch of sampled (or mixed) sequences on
+    /// device in a single GPU round-trip using exact lossless block verification.
+    ///
+    /// Entry `i` of `positions` is the draw position immediately after
+    /// `steps[i].first`. Returns `Ok(None)` without mutating any session when
+    /// the model cannot handle the requested sampling rules on device, allowing
+    /// the scheduler to fall back to two-phase verification.
+    ///
+    /// # Errors
+    /// As [`Self::speculate_batch`], or a shape error for mismatched positions.
+    fn speculate_sampled_batch(
+        &mut self,
+        steps: &[BlockStep<'_>],
+        positions: &[u32],
+    ) -> CoreResult<Option<Vec<Speculated>>> {
+        let _ = (steps, positions);
+        Ok(None)
+    }
+
     /// Commits, for every session of the blocks
     /// [`Speculating::verify_blocks`] returned, its `first` and as many of its
     /// drafts as `kept` says, in the order the sessions were verified.

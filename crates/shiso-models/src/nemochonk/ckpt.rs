@@ -268,6 +268,7 @@ impl BlobLayout {
 #[derive(Debug, Clone)]
 pub(crate) struct CacheIdentityDesc {
     pub(crate) int8_decode: bool,
+    pub(crate) mxfp8_decode: bool,
     pub(crate) ctx: u32,
     pub(crate) max_pass_rows: u32,
     pub(crate) spec_k: u32,
@@ -311,7 +312,7 @@ impl CacheIdentityDesc {
     /// dtype, and compaction/fast-path kernel selections.
     #[must_use]
     pub(crate) fn disk_numerics(&self) -> String {
-        format!(
+        let mut s = format!(
             "{}|ckpt={}|chunk={}|spec={}|mtp_fp8={}|compact={}|i8={}|pf={}|lv8={}|lm={}",
             self.backend_numerics,
             self.checkpoint_fingerprint,
@@ -323,7 +324,11 @@ impl CacheIdentityDesc {
             u8::from(self.caps.prefill_fast),
             u8::from(self.caps.linear_v8),
             u8::from(self.caps.lm_head_screen),
-        )
+        );
+        if self.mxfp8_decode {
+            s.push_str("|mx8=1");
+        }
+        s
     }
 }
 
@@ -778,6 +783,7 @@ mod tests {
             ctx: 512,
             max_pass_rows: 2048,
             int8_decode: false,
+            mxfp8_decode: false,
             spec_k: 0,
             mtp_fp8_kv: false,
             compact_moe: true,

@@ -702,8 +702,13 @@ fn load_nemochonk(
         DecodePacking::Int8
     } else if args.no_pack_halves {
         DecodePacking::Original
-    } else {
+    } else if std::env::var("SHISO_NEMOCHONK_PACKING")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("lossless"))
+    {
         DecodePacking::Lossless
+    } else {
+        DecodePacking::Mxfp8
     };
     let mut model = NemoChonkModel::load_configured(
         Arc::clone(backend),
