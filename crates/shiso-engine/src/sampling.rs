@@ -908,7 +908,9 @@ pub(crate) fn keyed_uniform(key: u64, position: u32, id: u32) -> f32 {
         reason = "a 24-bit integer is exact in f32"
     )]
     let bits = (x >> 40) as f32;
-    (bits + 0.5) * (1.0 / 16_777_216.0)
+    // The last midpoint rounds to 1.0 in f32, giving that id infinite
+    // Gumbel noise regardless of its logit. Preserve every other draw.
+    ((bits + 0.5) * (1.0 / 16_777_216.0)).min(1.0_f32.next_down())
 }
 
 #[cfg(test)]
@@ -916,6 +918,16 @@ pub(crate) fn keyed_uniform(key: u64, position: u32, id: u32) -> f32 {
 mod keyed_tests {
     use super::keyed_sample_ids;
     use super::scan_top_k;
+
+    #[test]
+    fn largest_uniform_does_not_give_a_remote_token_infinite_noise() {
+        // This draw has all 24 high bits set for token 1.
+        let key = 1_349_171;
+        let position = 45_485;
+        let picked = keyed_sample(&[0.0, -100.0], &SamplingParams::neutral(), key, position);
+        assert_eq!(picked.get(), 0);
+        assert!(super::keyed_uniform(key, position, 1) < 1.0);
+    }
 
     /// Through the identity table the narrowed draw is the whole-row draw,
     /// and through a sparse one it draws the token the whole-row draw would

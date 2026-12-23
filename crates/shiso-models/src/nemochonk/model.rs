@@ -36,7 +36,7 @@ use shiso_core::model::{BlockStep, KeptDrafts, PromptRun};
 use shiso_core::{
     Backend, CoreError, CoreResult, DecodeStep, DeviceBuffer, DeviceView, DraftHint, GraphKey,
     Logits, MediaModel, MemTag, Model, ModelInfo, NO_BATCHED_PROMPT_PASS, SessionId, Speculated,
-    Speculating, TokenId, VerifiedBlock, VisionPrefill, alloc, alloc_tagged,
+    Speculating, TokenId, VerifiedBlock, VisionPrefill, alloc_tagged,
 };
 use shiso_engine::ckpt::{CommitOpts, Frontier, PageId, ResumeInfo, SaveOutcome, source_of};
 use shiso_engine::{
@@ -7526,36 +7526,36 @@ impl MediaModel for NemoChonkModel {
         let d = self.config.dim;
         let num_streams = self.config.wide_residual.num_residuals;
         let row_bytes = u64::from(d) * 4;
-        let embedded = alloc(&self.backend, u64::from(rows) * row_bytes)?;
-        let tokens_dev = alloc(&self.backend, u64::from(rows) * 4)?;
-        let raw_ids: Vec<u32> = tokens.iter().map(|t| t.get()).collect();
-        self.backend
-            .copy_h2d(tokens_dev.view(), cast_slice(&raw_ids))?;
-        ops::embed_f32(
-            self.backend.as_ref(),
-            EmbedF32Args { rows, hidden: d },
-            tokens_dev.view(),
-            self.weights.tok_embeddings.view(),
-            embedded.view(),
-        )?;
-
-        // Splice encoded vision rows into every `[IMG]` position; `[IMG_BREAK]` and
-        // `[IMG_END]` keep their learned embeddings from `tok_embeddings`.
-        for (src_idx, &tok_pos) in pad_positions.iter().enumerate() {
-            let src = media.rows().slice(src_idx as u64 * row_bytes, row_bytes)?;
-            let dst = embedded.slice(tok_pos as u64 * row_bytes, row_bytes)?;
-            self.backend.copy_d2d(dst, src)?;
-        }
-
+        // The embedding grid uses one Y block per token. Bound it by the
+        // same pass size as the transformer, even for very long media prompts.
         self.ensure_scratch(rows.min(MAX_PASS_ROWS))?;
+        let mut pads = pad_positions.into_iter().enumerate().peekable();
         let mut done = 0u32;
         while done < rows {
             let pass = (rows - done).min(MAX_PASS_ROWS);
-            let bytes = u64::from(pass) * row_bytes;
-            self.backend.copy_d2d(
-                self.scratch.embeds_f32.slice(0, bytes)?,
-                embedded.slice(u64::from(done) * row_bytes, bytes)?,
+            let end = (done + pass) as usize;
+            let raw_ids: Vec<u32> = tokens[done as usize..end].iter().map(|t| t.get()).collect();
+            self.backend.copy_h2d(
+                self.scratch.tokens.slice(0, u64::from(pass) * 4)?,
+                cast_slice(&raw_ids),
             )?;
+            ops::embed_f32(
+                self.backend.as_ref(),
+                EmbedF32Args {
+                    rows: pass,
+                    hidden: d,
+                },
+                self.scratch.tokens.view(),
+                self.weights.tok_embeddings.view(),
+                self.scratch.embeds_f32.view(),
+            )?;
+            // Vision indices span passes, but scratch starts at row zero each time.
+            while let Some((src_idx, pos)) = pads.next_if(|&(_, pos)| pos < end) {
+                let src = media.rows().slice(src_idx as u64 * row_bytes, row_bytes)?;
+                let offset = (pos - done as usize) as u64 * row_bytes;
+                self.backend
+                    .copy_d2d(self.scratch.embeds_f32.slice(offset, row_bytes)?, src)?;
+            }
             ops::repeat_wide_streams(
                 self.backend.as_ref(),
                 EmbedWideArgs {
@@ -7574,7 +7574,6 @@ impl MediaModel for NemoChonkModel {
             };
             self.forward_already_embedded(session, pass, mode)?;
         }
-        // Sync before dropping staging buffers read by queued launches.
         self.backend.sync()?;
         self.append_session_tokens(session, tokens)?;
         let logits_bytes = self.info.logits_row_bytes();
