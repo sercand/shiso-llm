@@ -641,6 +641,9 @@ fn load_nemochonk(
     args: &ServeOptions,
     defaults: FamilyDefaults,
 ) -> Result<Loaded, FactoryError> {
+    use crate::options::ExpertResidencyChoice;
+    use shiso_models::nemochonk::Residency;
+
     if !path.is_dir() {
         return Err(FactoryError::Load(CoreError::InvalidValue {
             key: "model",
@@ -650,8 +653,6 @@ fn load_nemochonk(
             ),
         }));
     }
-    use crate::options::ExpertResidencyChoice;
-    use shiso_models::nemochonk::Residency;
     let prefetch = args.expert_prefetch;
     let residency = match args.expert_residency {
         ExpertResidencyChoice::Resident => Residency::Resident,
@@ -665,13 +666,27 @@ fn load_nemochonk(
         },
     };
     let cfg = NemoChonkConfig::from_dir(path).map_err(FactoryError::Load)?;
-    let mut model = NemoChonkModel::load_with_residency(
+    let pool_pages = args
+        .kv_pool_pages()
+        .map_err(|error| {
+            FactoryError::Load(CoreError::InvalidValue {
+                key: "kv_cache_tokens",
+                value: error.to_string(),
+            })
+        })?
+        .unwrap_or(shiso_models::nemochonk::ckpt::DEFAULT_POOL_PAGES);
+    let cache_opts = shiso_models::nemochonk::NemoChonkCacheOpts {
+        pool_pages,
+        ckpt_slots: args.kv_checkpoints,
+    };
+    let mut model = NemoChonkModel::load_with_cache_opts(
         Arc::clone(backend),
         path,
         cfg,
         ctx,
         args.spec_k,
         residency,
+        cache_opts,
     )
     .map_err(FactoryError::Load)?;
     if let Some(edit_path) = args.abliteration_edit.as_deref() {

@@ -50,10 +50,11 @@ use shiso_core::error::{CoreError, CoreResult};
 use shiso_core::ids::{SessionId, TokenId};
 use shiso_core::media::MediaKey;
 use shiso_core::model::{Logits, Model};
-use shiso_kvstore::{
-    CacheStats, CommitOpts, DiskConfig, EntryKey, KvCache, PersistOutcome, PersistRefusal,
-    PumpReport, Reason, ReuseSource,
+pub use shiso_kvstore::{
+    Backing, CacheGeometry, CkptRef, CommitOpts, DiskConfig, Frontier, KvError, PageId, PathLayout,
+    PersistOutcome, ReuseSource, next_admission_pos,
 };
+use shiso_kvstore::{CacheStats, EntryKey, KvCache, PersistRefusal, PumpReport, Reason};
 
 use crate::ckpt_layout::{CkptIdentity, path_layout};
 use crate::kv;
@@ -117,12 +118,7 @@ impl CkptOptions {
     /// [`CoreError::InvalidValue`] for a zero budget, floor or staging size:
     /// each would silently turn the tier into something the operator did not
     /// ask for.
-    pub(crate) fn disk(
-        &self,
-        dir: PathBuf,
-        pool_bytes: u64,
-        numerics: String,
-    ) -> CoreResult<DiskConfig> {
+    pub fn disk(&self, dir: PathBuf, pool_bytes: u64, numerics: String) -> CoreResult<DiskConfig> {
         let budget = match self.budget_mb {
             Some(0) => {
                 return Err(CoreError::InvalidValue {
@@ -439,7 +435,7 @@ pub trait Checkpointed: Model {
 
 /// Maps the cache's resume source onto this crate's vocabulary.
 #[must_use]
-pub(crate) const fn source_of(source: ReuseSource) -> ResumeSource {
+pub const fn source_of(source: ReuseSource) -> ResumeSource {
     match source {
         ReuseSource::Disk => ResumeSource::Disk,
         _ => ResumeSource::Memory,

@@ -18,11 +18,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
-use shiso_core::{Backend, CoreError, CoreResult, DeviceBuffer, MemTag, alloc_tagged};
+use sha2::{Digest as _, Sha256};
+use shiso_core::{
+    Backend, CoreError, CoreResult, DeviceBuffer, MemTag, alloc_tagged, import_tagged,
+    upload_staged_tagged,
+};
 use shiso_modelfile::st_header::{RawTensor, Shard, StDType};
 
 use super::config::{BlockSpec, FfnKind, MixerKind, NemoChonkConfig};
 use super::ops::{self, FastCaps, LmHeadPackViews, LmPackArgs};
+use super::stream::LoadScratch;
 
 /// Optional directional-ablation provenance sidecar shipped beside consolidated
 /// shards in abliterated checkpoints.
@@ -78,10 +83,11 @@ impl AbliterationSidecar {
 
 /// Multi-shard safetensors directory reader.
 pub struct ConsolidatedDir {
-    pub(super) shards: Vec<Shard>,
+    pub(super) shards: Vec<Arc<Shard>>,
     pub(super) pool: Option<Arc<super::stream::Pool>>,
     index: HashMap<String, (usize, StDType, Vec<u64>, [u64; 2])>,
     abliteration_sidecar: Option<AbliterationSidecar>,
+    sidecar_digest: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for ConsolidatedDir {
@@ -91,6 +97,7 @@ impl std::fmt::Debug for ConsolidatedDir {
             .field("pool", &self.pool)
             .field("tensors", &self.index.len())
             .field("abliteration_sidecar", &self.abliteration_sidecar)
+            .field("has_sidecar_digest", &self.sidecar_digest.is_some())
             .finish()
     }
 }
@@ -168,7 +175,10 @@ impl ConsolidatedDir {
             vec![found]
         };
         let mut opened = Self::open_files(&shard_paths)?;
-        opened.abliteration_sidecar = inspect_abliteration_sidecar(dir)?;
+        if let Some((meta, digest)) = inspect_abliteration_sidecar(dir)? {
+            opened.abliteration_sidecar = Some(meta);
+            opened.sidecar_digest = Some(digest);
+        }
         Ok(opened)
     }
 
@@ -190,14 +200,77 @@ impl ConsolidatedDir {
                     })?;
                 index.insert(name, (shard_idx, dtype, rt.shape, rt.data_offsets));
             }
-            shards.push(shard);
+            shards.push(Arc::new(shard));
         }
         Ok(Self {
             shards,
             index,
             pool: None,
             abliteration_sidecar: None,
+            sidecar_digest: None,
         })
+    }
+
+    /// Computes a deterministic fingerprint of this checkpoint directory from
+    /// shard lengths, header metadata, key anchor tensor slices, and any baked
+    /// abliteration sidecar so distinct checkpoints with identical shapes never
+    /// collide in a shared KV cache directory.
+    #[must_use]
+    pub(crate) fn checkpoint_fingerprint(&self, cfg: &NemoChonkConfig) -> String {
+        let mut h = Sha256::new();
+        h.update(b"nemochonk-ckpt-fp-v1");
+        h.update(cfg.dim.to_le_bytes());
+        h.update(cfg.vocab_size.to_le_bytes());
+        h.update(cfg.n_heads.to_le_bytes());
+        h.update(cfg.n_kv_heads.to_le_bytes());
+        h.update(cfg.head_dim.to_le_bytes());
+        h.update(cfg.norm_eps.to_le_bytes());
+        h.update((self.shards.len() as u64).to_le_bytes());
+        for shard in &self.shards {
+            h.update((shard.len() as u64).to_le_bytes());
+            h.update(shard.payload_base().to_le_bytes());
+            // Hash the shard's JSON header bytes (covers every tensor name, shape,
+            // dtype, and offset in the shard without faulting weight payload pages).
+            let hdr_end = usize::try_from(shard.payload_base())
+                .unwrap_or(0)
+                .min(shard.len());
+            let shard_bytes: &[u8] = AsRef::<[u8]>::as_ref(&**shard);
+            h.update(&shard_bytes[..hdr_end]);
+        }
+        // Hash small anchor weight slices (norm + final_norm + first/last block norms
+        // + a tiny prefix of tok_embeddings) so checkpoints with identical layouts
+        // but different weights (e.g. base vs baked abliteration or fine-tune) produce
+        // distinct fingerprints with <1 MiB read.
+        for anchor in [
+            "norm.weight",
+            "wide_residual_readout.read_logit",
+            "tok_embeddings.weight",
+            "layers.0.attention_norm.weight",
+            "layers.14.attention.wo.weight",
+        ] {
+            if let Some(&(shard_idx, _, _, [start, end])) = self.index.get(anchor)
+                && let Ok(bytes) = self.shards[shard_idx].payload(start, end)
+            {
+                let sample = bytes.len().min(4096);
+                h.update(anchor.as_bytes());
+                h.update((bytes.len() as u64).to_le_bytes());
+                h.update(&bytes[..sample]);
+                if bytes.len() > sample {
+                    h.update(&bytes[bytes.len() - sample..]);
+                }
+            }
+        }
+        if let Some(digest) = &self.sidecar_digest {
+            h.update(b"baked-ablat");
+            h.update(digest);
+        }
+        let digest = h.finalize();
+        let mut hex = String::with_capacity(32);
+        for b in &digest[..16] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
     }
 
     /// Returns the validated [`AbliterationSidecar`] summary when
@@ -213,7 +286,9 @@ impl ConsolidatedDir {
         self.index.contains_key(name)
     }
 
-    /// Copies one validated tensor directly to a newly allocated tagged device buffer.
+    /// Imports one validated tensor directly into a tagged device buffer, using
+    /// zero-copy mmap borrowing where the backend supports it and multi-threaded
+    /// pinned import staging on copy-based backends.
     pub(crate) fn upload(
         &self,
         backend: &Arc<dyn Backend>,
@@ -222,10 +297,19 @@ impl ConsolidatedDir {
         expected_dtype: StDType,
         expected_shape: &[u64],
     ) -> CoreResult<DeviceBuffer> {
-        let (_shard_idx, _range, bytes) =
+        let (shard_idx, range, bytes) =
             self.tensor_checked(name, expected_dtype, expected_shape)?;
-        let buf = alloc_tagged(backend, tag, bytes.len().max(4) as u64)?;
-        backend.copy_h2d(buf.view().slice(0, bytes.len() as u64)?, bytes)?;
+        if bytes.len() < 4 {
+            let buf = alloc_tagged(backend, tag, 4)?;
+            backend.copy_h2d(buf.view().slice(0, bytes.len() as u64)?, bytes)?;
+            return Ok(buf);
+        }
+        let shard = Arc::clone(&self.shards[shard_idx]);
+        let host: Arc<dyn shiso_core::HostBytes> = shard;
+        let buf = import_tagged(backend, tag, host, range.clone())?;
+        if backend.imports_copy() && range.len() >= (1 << 20) {
+            self.shards[shard_idx].release_cached(range);
+        }
         Ok(buf)
     }
 
@@ -241,8 +325,9 @@ impl ConsolidatedDir {
     ) -> CoreResult<DeviceBuffer> {
         let mut total: usize = 0;
         let mut slices = Vec::with_capacity(specs.len());
+        let mut ranges = Vec::with_capacity(specs.len());
         for (name, shape) in specs {
-            let (_shard_idx, _range, bytes) = self.tensor_checked(name, StDType::Bf16, shape)?;
+            let (shard_idx, range, bytes) = self.tensor_checked(name, StDType::Bf16, shape)?;
             total = total
                 .checked_add(bytes.len())
                 .ok_or_else(|| CoreError::InvalidValue {
@@ -250,22 +335,21 @@ impl ConsolidatedDir {
                     value: "byte count overflow".to_owned(),
                 })?;
             slices.push(bytes);
+            ranges.push((shard_idx, range));
         }
         stage.clear();
         stage.reserve(total);
         for bytes in slices {
             stage.extend_from_slice(bytes);
         }
-        let total_u64 = total as u64;
-        let buf = alloc_tagged(backend, tag, total_u64.max(4))?;
-        if total_u64 > 0 {
-            backend.copy_h2d(buf.view().slice(0, total_u64)?, stage)?;
+        if backend.imports_copy() && total >= (1 << 20) {
+            self.release_ranges(&ranges);
         }
-        Ok(buf)
+        upload_staged_tagged(backend, tag, stage, 0..total)
     }
 
     /// Packs `desc.count` per-expert tensors into a contiguous device buffer
-    /// using one host staging buffer and one `copy_h2d` transfer instead of
+    /// using one host staging buffer and one staged DMA transfer instead of
     /// `count` tiny synchronous transfers.
     pub(crate) fn upload_stacked_experts(
         &self,
@@ -291,28 +375,62 @@ impl ConsolidatedDir {
         })?;
         stage.clear();
         stage.resize(total, 0);
+        let count_usize = usize::try_from(desc.count).map_err(|_| CoreError::InvalidValue {
+            key: "stacked_experts",
+            value: "expert count exceeds usize".to_owned(),
+        })?;
+        let mut ranges = Vec::with_capacity(count_usize);
         for e in 0..desc.count {
             let name = name_for(e);
-            let (_shard_idx, _range, bytes) = self.tensor_checked(&name, desc.dtype, desc.shape)?;
+            let (shard_idx, range, bytes) = self.tensor_checked(&name, desc.dtype, desc.shape)?;
             let off = usize::try_from(e).map_err(|_| CoreError::InvalidValue {
                 key: "expert_index",
                 value: e.to_string(),
             })? * stride_usize;
             stage[off..off + stride_usize].copy_from_slice(bytes);
+            ranges.push((shard_idx, range));
         }
-        let buf = alloc_tagged(backend, desc.tag, total_u64.max(4))?;
-        backend.copy_h2d(buf.view().slice(0, total_u64)?, stage)?;
-        Ok(buf)
+        if backend.imports_copy() && total >= (1 << 20) {
+            self.release_ranges(&ranges);
+        }
+        upload_staged_tagged(backend, desc.tag, stage, 0..total)
     }
 
-    /// Releases cached OS page-cache pages across every opened shard.
-    ///
-    /// Called periodically during loading rather than per tensor to avoid
-    /// tens of thousands of per-expert `madvise`/`fadvise` TLB shootdowns
-    /// while still keeping unified-memory page cache bounded.
-    pub(crate) fn release_all_cached(&self) {
-        for shard in &self.shards {
-            shard.release_cached(0..shard.len());
+    /// Releases coalesced consumed byte ranges from their owning shards' OS page
+    /// cache so unified-memory hosts stay bounded without evicting unread tensors
+    /// in other shards (e.g. MTP, vision, or later layers).
+    pub(crate) fn release_ranges(&self, ranges: &[(usize, std::ops::Range<usize>)]) {
+        // Coalesce adjacent/nearby ranges (within 64 KiB) to minimize madvise/fadvise syscalls.
+        const COALESCE_GAP: usize = 64 << 10;
+        if ranges.is_empty() {
+            return;
+        }
+        let mut per_shard: Vec<Vec<(usize, usize)>> =
+            (0..self.shards.len()).map(|_| Vec::new()).collect();
+        for (shard_idx, r) in ranges {
+            if let Some(list) = per_shard.get_mut(*shard_idx)
+                && r.start < r.end
+            {
+                list.push((r.start, r.end));
+            }
+        }
+        for (shard_idx, mut spans) in per_shard.into_iter().enumerate() {
+            if spans.is_empty() {
+                continue;
+            }
+            spans.sort_unstable_by_key(|&(s, _)| s);
+            let mut cur_s = spans[0].0;
+            let mut cur_e = spans[0].1;
+            for &(s, e) in &spans[1..] {
+                if s <= cur_e.saturating_add(COALESCE_GAP) {
+                    cur_e = cur_e.max(e);
+                } else {
+                    self.shards[shard_idx].release_cached(cur_s..cur_e);
+                    cur_s = s;
+                    cur_e = e;
+                }
+            }
+            self.shards[shard_idx].release_cached(cur_s..cur_e);
         }
     }
 
@@ -639,7 +757,7 @@ fn load_block(
     cfg: &NemoChonkConfig,
     spec: &BlockSpec,
     caps: FastCaps,
-    stage: &mut Vec<u8>,
+    scratch: &mut LoadScratch,
 ) -> CoreResult<BlockWeights> {
     let d = u64::from(cfg.dim);
     let s = u64::from(cfg.wide_residual.num_residuals);
@@ -676,7 +794,7 @@ fn load_block(
             let beta_name = format!("{mp}.attention.w_beta.weight");
             let w_in = dir.upload_stacked_bf16(
                 backend,
-                stage,
+                &mut scratch.dense,
                 mixer_tag,
                 &[
                     (&query_name, [q_dim, d]),
@@ -756,7 +874,7 @@ fn load_block(
             let idx_key_name = format!("{mp}.attention.indexer.wk.weight");
             let w_in = dir.upload_stacked_bf16(
                 backend,
-                stage,
+                &mut scratch.dense,
                 mixer_tag,
                 &[
                     (&query_name, [q_dim, d]),
@@ -906,7 +1024,7 @@ fn load_block(
             let n_down = format!("{fp}.routed_expert_down_proj.weight");
             let w_gate_down = dir.upload_stacked_bf16(
                 backend,
-                stage,
+                &mut scratch.dense,
                 tag,
                 &[(&n_gate, [ne, d]), (&n_down, [ld, d])],
             )?;
@@ -952,10 +1070,10 @@ fn load_block(
                 && eh.is_multiple_of(32)
                 && ld.is_multiple_of(32);
             let bank = if use_compact {
-                super::stream::Bank::load_compacted(dir, backend, tag, &fp, ne, ld, eh)?
+                super::stream::Bank::load_compacted(dir, backend, scratch, tag, &fp, [ne, ld, eh])?
             } else {
                 // Stack routed experts into contiguous device buffers via one reusable
-                // staging buffer (4 copy_h2d calls per layer instead of 2048).
+                // staging buffer (4 staged DMA calls per layer instead of 2048).
                 super::stream::Bank::load(dir, &fp, || {
                     let w1_stride = eh * (ld / 2);
                     let s1_stride = eh * (ld / 32);
@@ -963,7 +1081,7 @@ fn load_block(
                     let s2_stride = ld * (eh / 32);
                     let experts_w1 = dir.upload_stacked_experts(
                         backend,
-                        stage,
+                        &mut scratch.dense,
                         &ExpertStackDesc {
                             tag,
                             count: ne,
@@ -975,7 +1093,7 @@ fn load_block(
                     )?;
                     let experts_w1_scale = dir.upload_stacked_experts(
                         backend,
-                        stage,
+                        &mut scratch.dense,
                         &ExpertStackDesc {
                             tag,
                             count: ne,
@@ -987,7 +1105,7 @@ fn load_block(
                     )?;
                     let experts_w2 = dir.upload_stacked_experts(
                         backend,
-                        stage,
+                        &mut scratch.dense,
                         &ExpertStackDesc {
                             tag,
                             count: ne,
@@ -999,7 +1117,7 @@ fn load_block(
                     )?;
                     let experts_w2_scale = dir.upload_stacked_experts(
                         backend,
-                        stage,
+                        &mut scratch.dense,
                         &ExpertStackDesc {
                             tag,
                             count: ne,
@@ -1053,6 +1171,20 @@ pub fn load_weights(
     backend: &Arc<dyn Backend>,
     dir: &ConsolidatedDir,
     cfg: &NemoChonkConfig,
+) -> CoreResult<NemoChonkWeights> {
+    let mut scratch = LoadScratch::default();
+    let weights = load_weights_with_scratch(backend, dir, cfg, &mut scratch)?;
+    backend.finish_imports();
+    Ok(weights)
+}
+
+/// Loads all text-trunk weights reusing `scratch` and leaving upload staging
+/// open so a following MTP load can share the same pinned slots.
+pub(crate) fn load_weights_with_scratch(
+    backend: &Arc<dyn Backend>,
+    dir: &ConsolidatedDir,
+    cfg: &NemoChonkConfig,
+    scratch: &mut LoadScratch,
 ) -> CoreResult<NemoChonkWeights> {
     let v = u64::from(cfg.vocab_size);
     let d = u64::from(cfg.dim);
@@ -1128,12 +1260,11 @@ pub fn load_weights(
         None
     };
 
-    let mut stage = Vec::new();
     let mut blocks = Vec::with_capacity(cfg.blocks.len());
     let mut total_dead: u64 = 0;
     let mut total_neurons: u64 = 0;
-    for (idx, spec) in cfg.blocks.iter().enumerate() {
-        let blk = load_block(dir, backend, cfg, spec, caps, &mut stage)?;
+    for spec in &cfg.blocks {
+        let blk = load_block(dir, backend, cfg, spec, caps, scratch)?;
         if let FfnWeights::Moe { weights, .. } = &blk.ffn
             && let Some(c) = weights.bank.compacted()
         {
@@ -1141,13 +1272,6 @@ pub fn load_weights(
             total_neurons += c.total_neurons;
         }
         blocks.push(blk);
-        if backend.imports_copy() && (idx + 1) % 4 == 0 {
-            dir.release_all_cached();
-        }
-    }
-    drop(stage);
-    if backend.imports_copy() {
-        dir.release_all_cached();
     }
     if total_neurons > 0 {
         #[expect(
@@ -1163,7 +1287,6 @@ pub fn load_weights(
         );
     }
 
-    backend.finish_imports();
     Ok(NemoChonkWeights {
         tok_embeddings,
         blocks,
@@ -1192,6 +1315,9 @@ pub struct RuntimeAbliteration {
     pub blocks: Vec<Option<BlockAbliterationWeights>>,
     /// Validated summary metadata (`dim`, `rank`, block range, tensor count).
     pub meta: AbliterationSidecar,
+    /// SHA-256 digest of the validated `abliteration_edit.safetensors` file,
+    /// folded into abliterated sessions' cache keys to prevent cross-edit hits.
+    pub edit_digest: [u8; 32],
     /// Whether every session activates the edit by default without a request header.
     pub always: bool,
 }
@@ -1223,6 +1349,7 @@ pub fn load_runtime_abliteration(
         shard,
         raw_tensors,
         meta,
+        digest,
     } = parse_abliteration_file(path)?;
     meta.validate_for_config(cfg)?;
 
@@ -1270,6 +1397,7 @@ pub fn load_runtime_abliteration(
     Ok(RuntimeAbliteration {
         blocks,
         meta,
+        edit_digest: digest,
         always,
     })
 }
@@ -1284,19 +1412,20 @@ pub fn load_runtime_abliteration(
 /// shards. Validating the schema ensures a corrupt download or an unrecognized
 /// sidecar format fails loudly rather than being silently ignored, while the
 /// sidecar mapping is dropped immediately and never merged into model weights.
-fn inspect_abliteration_sidecar(dir: &Path) -> CoreResult<Option<AbliterationSidecar>> {
+fn inspect_abliteration_sidecar(dir: &Path) -> CoreResult<Option<(AbliterationSidecar, [u8; 32])>> {
     let sidecar_path = dir.join(ABLITERATION_EDIT_FILE);
     if !sidecar_path.is_file() {
         return Ok(None);
     }
     let parsed = parse_abliteration_file(&sidecar_path)?;
-    Ok(Some(parsed.meta))
+    Ok(Some((parsed.meta, parsed.digest)))
 }
 
 struct ParsedAbliterationFile {
     shard: Shard,
     raw_tensors: Vec<(String, RawTensor)>,
     meta: AbliterationSidecar,
+    digest: [u8; 32],
 }
 
 fn parse_abliteration_file(sidecar_path: &Path) -> CoreResult<ParsedAbliterationFile> {
@@ -1449,6 +1578,7 @@ fn parse_abliteration_file(sidecar_path: &Path) -> CoreResult<ParsedAbliteration
         }
     }
 
+    let digest: [u8; 32] = Sha256::digest(shard.as_ref()).into();
     let meta = AbliterationSidecar {
         tensor_count: raw_tensors.len(),
         blocks: bases.len(),
@@ -1461,6 +1591,7 @@ fn parse_abliteration_file(sidecar_path: &Path) -> CoreResult<ParsedAbliteration
         shard,
         raw_tensors,
         meta,
+        digest,
     })
 }
 

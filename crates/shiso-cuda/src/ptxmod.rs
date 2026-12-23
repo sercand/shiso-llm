@@ -117,6 +117,11 @@ impl Drop for OwnedModule {
 /// What the registry remembers between launches.
 #[derive(Debug, Default)]
 struct Cache {
+    /// Modules loaded into the active CUDA context on demand (or eagerly).
+    modules: HashMap<&'static str, OwnedModule>,
+    /// Family-specific modules that already failed to load on this device, so a
+    /// repeated lookup does not re-invoke the driver or spam the warning.
+    unavailable: HashSet<&'static str>,
     /// Resolved entry points, keyed by the whole [`KernelRef`] identity that
     /// names them.
     functions: HashMap<(&'static str, &'static str), CuFunction>,
@@ -129,28 +134,28 @@ struct Cache {
     hits: usize,
 }
 
-/// Every kernel module this build embeds, loaded and ready.
+/// Every kernel module this build embeds, validated at open time and loaded
+/// into the driver either eagerly or lazily on first use.
 #[derive(Debug)]
 pub(crate) struct ModuleRegistry {
-    /// Immutable after construction, so it needs no lock: the set of modules a
-    /// binary embeds is fixed at build time.
-    modules: HashMap<&'static str, OwnedModule>,
+    /// Immutable map of embedded module names to their PTX/cubin bytes.
+    images: HashMap<&'static str, &'static [u8]>,
     cache: Mutex<Cache>,
 }
 
 impl ModuleRegistry {
-    /// Loads every module this build embeds.
+    /// Validates every embedded module image without loading them into the
+    /// driver yet; each module loads once on its first [`Self::function`] call.
     ///
-    /// All of them, at open time, rather than lazily on first use: a kernel set
-    /// that does not load is a deployment error, and it should surface while a
-    /// model is being loaded rather than part-way through answering a request.
+    /// Empty/uncompiled images are still refused eagerly here so a broken
+    /// build fails at device open time, while a server serving one model
+    /// family avoids JIT-compiling dozens of unrelated families' PTX images.
     ///
     /// # Errors
     ///
-    /// [`shiso_core::CoreError::Backend`] when a module is empty in this build,
-    /// or when the driver refuses an image — which is where an image built for
-    /// a different architecture than the device surfaces.
-    pub(crate) fn load_all() -> CoreResult<Self> {
+    /// [`shiso_core::CoreError::Backend`] when any embedded module is empty in
+    /// this build.
+    pub(crate) fn new_lazy() -> CoreResult<Self> {
         let images = shiso_kernels::ptx_modules();
         validate_images(&images)?;
         if images.is_empty() {
@@ -159,43 +164,110 @@ impl ModuleRegistry {
                 "this build embeds no kernel modules; every launch will be refused",
             );
         }
-        let mut modules = HashMap::with_capacity(images.len());
-        for (name, bytes) in images {
-            match nvidia::module_load(bytes) {
-                Ok(module) => {
-                    modules.insert(name, OwnedModule { name, module });
-                }
-                // A family-specific image (`sm_121a`) is an optional path by
-                // construction: only that family's devices can load it, and
-                // every entry in it has a portable twin the planner falls back
-                // to. Refusing the whole device over it would turn "this GPU
-                // lacks the block-scaled instructions" into "this GPU cannot
-                // run anything".
-                Err(err) if family_specific(bytes) => {
-                    tracing::warn!(
-                        module = name,
-                        error = %err,
-                        "a family-specific kernel module does not load on this device; \
-                         its entry points are unavailable",
-                    );
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
+        let map: HashMap<&'static str, &'static [u8]> = images.into_iter().collect();
         tracing::debug!(
-            modules = modules.len(),
+            available = map.len(),
             kernel_set = shiso_kernels::KERNEL_SET_HASH,
-            "loaded kernel modules",
+            "validated embedded kernel modules (lazy load)",
         );
         Ok(Self {
-            modules,
+            images: map,
             cache: Mutex::new(Cache::default()),
         })
     }
 
-    /// Number of loaded modules.
+    /// Loads every module this build embeds into the driver immediately.
+    ///
+    /// # Errors
+    ///
+    /// [`shiso_core::CoreError::Backend`] when a module is empty in this build,
+    /// or when the driver refuses a non-family-specific image.
+    pub(crate) fn load_all() -> CoreResult<Self> {
+        let registry = Self::new_lazy()?;
+        let _ = registry.load_all_embedded()?;
+        Ok(registry)
+    }
+
+    /// Loads every embedded module that has not yet been loaded into the driver
+    /// and returns the total number of loaded modules.
+    ///
+    /// # Errors
+    ///
+    /// [`shiso_core::CoreError::Backend`] when the driver refuses a
+    /// non-family-specific image.
+    pub(crate) fn load_all_embedded(&self) -> CoreResult<usize> {
+        let mut names: Vec<&'static str> = self.images.keys().copied().collect();
+        names.sort_unstable();
+        for name in names {
+            let _ = self.ensure_module_loaded(name)?;
+        }
+        let loaded = self.len();
+        tracing::debug!(
+            modules = loaded,
+            kernel_set = shiso_kernels::KERNEL_SET_HASH,
+            "loaded all kernel modules",
+        );
+        Ok(loaded)
+    }
+
+    /// Ensures `name` is loaded into the driver, returning its `CuModule`
+    /// handle or `None` when `name` is an optional family-specific module that
+    /// this device cannot load.
+    fn ensure_module_loaded(&self, name: &'static str) -> CoreResult<Option<CuModule>> {
+        {
+            let cache = self.cache.lock();
+            if let Some(owned) = cache.modules.get(name) {
+                return Ok(Some(owned.module));
+            }
+            if cache.unavailable.contains(name) {
+                return Ok(None);
+            }
+        }
+        let Some(&bytes) = self.images.get(name) else {
+            return Err(host_error("cuModuleGetFunction", self.unknown_module(name)));
+        };
+        let started = std::time::Instant::now();
+        match nvidia::module_load(bytes) {
+            Ok(module) => {
+                let mut cache = self.cache.lock();
+                if let Some(existing) = cache.modules.get(name) {
+                    // Another thread raced us and loaded the same module first;
+                    // drop our duplicate handle immediately.
+                    drop(OwnedModule { name, module });
+                    return Ok(Some(existing.module));
+                }
+                tracing::debug!(
+                    module = name,
+                    ptx_bytes = bytes.len(),
+                    seconds = started.elapsed().as_secs_f64(),
+                    "loaded CUDA kernel module",
+                );
+                cache.modules.insert(name, OwnedModule { name, module });
+                Ok(Some(module))
+            }
+            // A family-specific image (`sm_121a`) is an optional path by
+            // construction: only that family's devices can load it, and
+            // every entry in it has a portable twin the planner falls back
+            // to. Refusing the whole device over it would turn "this GPU
+            // lacks the block-scaled instructions" into "this GPU cannot
+            // run anything".
+            Err(err) if family_specific(bytes) => {
+                tracing::warn!(
+                    module = name,
+                    error = %err,
+                    "a family-specific kernel module does not load on this device; \
+                     its entry points are unavailable",
+                );
+                self.cache.lock().unavailable.insert(name);
+                Ok(None)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Number of modules currently loaded in the driver.
     pub(crate) fn len(&self) -> usize {
-        self.modules.len()
+        self.cache.lock().modules.len()
     }
 
     /// Entry-point resolutions this registry served from its cache.
@@ -203,7 +275,7 @@ impl ModuleRegistry {
         self.cache.lock().hits
     }
 
-    /// Resolves one entry point, caching the handle.
+    /// Resolves one entry point, loading its module on demand and caching the handle.
     ///
     /// # Errors
     ///
@@ -220,8 +292,7 @@ impl ModuleRegistry {
             }
         }
         let module = self
-            .modules
-            .get(kernel.module)
+            .ensure_module_loaded(kernel.module)?
             .ok_or_else(|| host_error("cuModuleGetFunction", self.unknown_module(kernel.module)))?;
         let name = CString::new(kernel.entry).map_err(|_| {
             host_error(
@@ -232,7 +303,7 @@ impl ModuleRegistry {
         // SAFETY: `module` is owned by this registry and stays loaded for at
         // least the duration of this borrow; `name` is a live NUL-terminated
         // buffer for the whole call.
-        let func = unsafe { nvidia::module_get_function(module.module, &name) }.map_err(|err| {
+        let func = unsafe { nvidia::module_get_function(module, &name) }.map_err(|err| {
             tracing::debug!(
                 module = kernel.module,
                 entry = kernel.entry,
@@ -412,7 +483,7 @@ impl ModuleRegistry {
     /// a different kernel set — look identical from the call site and are told
     /// apart by exactly those two facts.
     fn unknown_module(&self, wanted: &str) -> String {
-        let mut known: Vec<&str> = self.modules.keys().copied().collect();
+        let mut known: Vec<&str> = self.images.keys().copied().collect();
         known.sort_unstable();
         format!(
             "this build embeds no kernel module {wanted:?} (kernel set {}); it embeds: {}",

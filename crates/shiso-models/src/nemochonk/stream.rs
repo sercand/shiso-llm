@@ -3,7 +3,9 @@
 use super::ops::ExpertMeta;
 use super::{FfnKind, NemoChonkConfig, weights::ConsolidatedDir};
 use bytemuck::cast_slice;
-use shiso_core::{Backend, CoreError, CoreResult, DeviceBuffer, DeviceView, MemTag, alloc_tagged};
+use shiso_core::{
+    Backend, CoreError, CoreResult, DeviceBuffer, DeviceView, MemTag, upload_staged_tagged,
+};
 use shiso_engine::sparse::{ExpertSource, ExpertStream, weights::WeightPart};
 use shiso_modelfile::st_header::{StDType, open_uncached};
 use std::{collections::HashMap, fs::File, os::unix::fs::FileExt, sync::Arc};
@@ -197,6 +199,19 @@ pub(super) struct CompactedExpertBank {
     pub(super) total_neurons: u64,
 }
 
+/// Reusable flat host staging buffers for [`Bank::load_compacted`] and
+/// stacked projection uploads so multi-gigabyte staging memory is faulted once
+/// and reused across all 28 `MoE` layers + MTP instead of reallocating per layer.
+#[derive(Debug, Default)]
+pub(crate) struct LoadScratch {
+    pub(crate) dense: Vec<u8>,
+    pub(crate) w1: Vec<u8>,
+    pub(crate) s1: Vec<u8>,
+    pub(crate) w2: Vec<u8>,
+    pub(crate) s2: Vec<u8>,
+    pub(crate) blk: Vec<u8>,
+}
+
 /// Pure host-side exact dead-column scan for one MXFP4 expert (`w2 [ld, eh/2]`,
 /// `s2 [ld, eh/32]`).
 ///
@@ -210,9 +225,19 @@ pub(crate) fn find_live_w2_columns(w2: &[u8], s2: &[u8], ld: usize, eh: usize) -
     let n_blks = eh / 32;
     let mut col_or = vec![0u8; half_eh];
     let mut blk_has_nan = vec![false; n_blks];
+    let n_u64 = half_eh / 8;
+    let mut col_or_u64 = vec![0u64; n_u64];
+    let tail_off = n_u64 * 8;
     for r in 0..ld {
         let row = &w2[r * half_eh..(r + 1) * half_eh];
-        for (dst, &b) in col_or.iter_mut().zip(row.iter()) {
+        let (head, tail) = row.split_at(tail_off);
+        for (dst, chunk) in col_or_u64.iter_mut().zip(head.chunks_exact(8)) {
+            let w = u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            *dst |= w;
+        }
+        for (dst, &b) in col_or[tail_off..].iter_mut().zip(tail.iter()) {
             *dst |= b;
         }
         let srow = &s2[r * n_blks..(r + 1) * n_blks];
@@ -221,6 +246,9 @@ pub(crate) fn find_live_w2_columns(w2: &[u8], s2: &[u8], ld: usize, eh: usize) -
                 *flag = true;
             }
         }
+    }
+    for (i, &w) in col_or_u64.iter().enumerate() {
+        col_or[i * 8..(i + 1) * 8].copy_from_slice(&w.to_ne_bytes());
     }
     let mut live = Vec::with_capacity(eh);
     for (c_byte, &b) in col_or.iter().enumerate() {
@@ -236,64 +264,73 @@ pub(crate) fn find_live_w2_columns(w2: &[u8], s2: &[u8], ld: usize, eh: usize) -
     live
 }
 
-struct CompactedHostExpert {
-    live_cols: Vec<u16>,
-    w1_rows: Vec<u8>,
-    s1_rows: Vec<u8>,
-    w2_cols: Vec<u8>,
-    s2_blk: Vec<u8>,
-}
-
-fn compact_one_expert(
+/// Writes one expert's compacted `w1`, `s1`, column-major `w2`, transposed `s2`,
+/// and live-block index slices directly into disjoint flat staging buffers.
+///
+/// Uses a row-major outer tile over `w2` (`32` rows at a time, `16` output bytes)
+/// so reads walk `w2` sequentially in L1 cache instead of striding `eh / 2` bytes
+/// per nibble; output bytes are bit-exact with the column-major reference loop.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal direct-scatter helper over disjoint expert staging slices"
+)]
+fn scatter_one_expert(
     w1: &[u8],
     s1: &[u8],
     w2: &[u8],
     s2: &[u8],
+    live_cols: &[u16],
     ld: usize,
     eh: usize,
-) -> CompactedHostExpert {
-    let live_cols = find_live_w2_columns(w2, s2, ld, eh);
-    let n_live = live_cols.len();
+    w1_out: &mut [u8],
+    s1_out: &mut [u8],
+    w2_out: &mut [u8],
+    s2_out: &mut [u8],
+    blk_out: &mut [u8],
+) {
     let w1_row_bytes = ld / 2;
     let s1_row_bytes = ld / 32;
     let half_eh = eh / 2;
     let n_blks = eh / 32;
 
-    let mut w1_rows = Vec::with_capacity(n_live * w1_row_bytes);
-    let mut s1_rows = Vec::with_capacity(n_live * s1_row_bytes);
-    let mut w2_cols = vec![0u8; n_live * w1_row_bytes];
-
     for (j, &c_u16) in live_cols.iter().enumerate() {
         let c = usize::from(c_u16);
-        w1_rows.extend_from_slice(&w1[c * w1_row_bytes..(c + 1) * w1_row_bytes]);
-        s1_rows.extend_from_slice(&s1[c * s1_row_bytes..(c + 1) * s1_row_bytes]);
-
-        let c_byte = c >> 1;
-        let shift = (c & 1) * 4;
-        let dst_col = &mut w2_cols[j * w1_row_bytes..(j + 1) * w1_row_bytes];
-        for (k, dst_byte) in dst_col.iter_mut().enumerate() {
-            let r0 = 2 * k;
-            let r1 = r0 + 1;
-            let n0 = (w2[r0 * half_eh + c_byte] >> shift) & 0x0F;
-            let n1 = (w2[r1 * half_eh + c_byte] >> shift) & 0x0F;
-            *dst_byte = n0 | (n1 << 4);
-        }
+        w1_out[j * w1_row_bytes..(j + 1) * w1_row_bytes]
+            .copy_from_slice(&w1[c * w1_row_bytes..(c + 1) * w1_row_bytes]);
+        s1_out[j * s1_row_bytes..(j + 1) * s1_row_bytes]
+            .copy_from_slice(&s1[c * s1_row_bytes..(c + 1) * s1_row_bytes]);
+        blk_out[j] = u8::try_from(c >> 5).expect("expert_hidden_dim / 32 fits in u8");
     }
 
-    let mut s2_blk = vec![0u8; n_blks * ld];
+    // Tile over pairs of rows `(r0, r1) = (2k, 2k+1)` in blocks of 32 output
+    // bytes (`64` rows) so `w2` rows stay resident in L1 cache while scattering
+    // each live column into `w2_out[j * w1_row_bytes + k]`.
+    let k_tile = 32usize;
+    let mut k0 = 0usize;
+    while k0 < w1_row_bytes {
+        let k_end = (k0 + k_tile).min(w1_row_bytes);
+        for (j, &c_u16) in live_cols.iter().enumerate() {
+            let c = usize::from(c_u16);
+            let c_byte = c >> 1;
+            let shift = (c & 1) * 4;
+            let dst = &mut w2_out[j * w1_row_bytes + k0..j * w1_row_bytes + k_end];
+            for (tk, dst_byte) in dst.iter_mut().enumerate() {
+                let k = k0 + tk;
+                let r0 = 2 * k;
+                let r1 = r0 + 1;
+                let n0 = (w2[r0 * half_eh + c_byte] >> shift) & 0x0F;
+                let n1 = (w2[r1 * half_eh + c_byte] >> shift) & 0x0F;
+                *dst_byte = n0 | (n1 << 4);
+            }
+        }
+        k0 = k_end;
+    }
+
     for r in 0..ld {
         let srow = &s2[r * n_blks..(r + 1) * n_blks];
         for (b, &sv) in srow.iter().enumerate() {
-            s2_blk[b * ld + r] = sv;
+            s2_out[b * ld + r] = sv;
         }
-    }
-
-    CompactedHostExpert {
-        live_cols,
-        w1_rows,
-        s1_rows,
-        w2_cols,
-        s2_blk,
     }
 }
 
@@ -322,21 +359,21 @@ impl Bank {
     }
 
     /// Loads all `ne` experts of layer `p`, stripping provably bit-exact dead `w2`
-    /// columns and their paired `w1` rows in parallel across host CPU cores and
-    /// storing `w2` in column-major layout for dynamic `ReLU²` sparsity.
+    /// columns and their paired `w1` rows in parallel across host CPU cores directly
+    /// into reusable flat staging buffers and uploading via staged DMA.
     #[expect(
         clippy::too_many_lines,
-        reason = "parallel host compaction and staging upload across 512 MXFP4 experts"
+        reason = "parallel host compaction and staged upload across 512 MXFP4 experts"
     )]
     pub(super) fn load_compacted(
         dir: &ConsolidatedDir,
         backend: &Arc<dyn Backend>,
+        scratch: &mut LoadScratch,
         tag: MemTag,
         p: &str,
-        ne: u64,
-        ld: u64,
-        eh: u64,
+        dims: [u64; 3],
     ) -> CoreResult<Self> {
+        let [ne, ld, eh] = dims;
         if let Some(pool) = &dir.pool {
             let layer = *pool.layers.get(p).ok_or_else(|| CoreError::InvalidValue {
                 key: "expert layer",
@@ -358,57 +395,60 @@ impl Bank {
             value: eh.to_string(),
         })?;
 
-        // Validate and collect borrowed mmap slices on the main thread first.
+        // Validate and collect borrowed mmap slices + consumed byte ranges.
         let mut raw_slices: Vec<[&[u8]; 4]> = Vec::with_capacity(ne_usize);
+        let mut consumed_ranges: Vec<(usize, std::ops::Range<usize>)> =
+            Vec::with_capacity(ne_usize * 4);
         for e in 0..ne {
-            let (_, _, w1) = dir.tensor_checked(
+            let (shard_w1, span_w1, w1) = dir.tensor_checked(
                 &format!("{p}.experts.{e}.w1.weight"),
                 StDType::U8,
                 &[eh, ld / 2],
             )?;
-            let (_, _, s1) = dir.tensor_checked(
+            let (shard_sc1, span_sc1, sc1) = dir.tensor_checked(
                 &format!("{p}.experts.{e}.w1.weight_scale"),
                 StDType::U8,
                 &[eh, ld / 32],
             )?;
-            let (_, _, w2) = dir.tensor_checked(
+            let (shard_w2, span_w2, w2) = dir.tensor_checked(
                 &format!("{p}.experts.{e}.w2.weight"),
                 StDType::U8,
                 &[ld, eh / 2],
             )?;
-            let (_, _, s2) = dir.tensor_checked(
+            let (shard_sc2, span_sc2, sc2) = dir.tensor_checked(
                 &format!("{p}.experts.{e}.w2.weight_scale"),
                 StDType::U8,
                 &[ld, eh / 32],
             )?;
-            raw_slices.push([w1, s1, w2, s2]);
+            raw_slices.push([w1, sc1, w2, sc2]);
+            consumed_ranges.push((shard_w1, span_w1));
+            consumed_ranges.push((shard_sc1, span_sc1));
+            consumed_ranges.push((shard_w2, span_w2));
+            consumed_ranges.push((shard_sc2, span_sc2));
         }
 
-        // Compact and transpose all experts in parallel across available host threads.
+        // Pass 1: find live columns for every expert in parallel.
         let n_workers = std::thread::available_parallelism()
             .map_or(4, std::num::NonZeroUsize::get)
             .min(16)
             .min(ne_usize.max(1));
         let chunk_sz = ne_usize.div_ceil(n_workers);
-        let mut per_worker: Vec<Vec<CompactedHostExpert>> = Vec::with_capacity(n_workers);
+        let mut live_per_expert: Vec<Vec<u16>> = Vec::with_capacity(ne_usize);
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(n_workers);
             for chunk in raw_slices.chunks(chunk_sz) {
                 handles.push(scope.spawn(move || {
                     chunk
                         .iter()
-                        .map(|&[w1, s1, w2, s2]| {
-                            compact_one_expert(w1, s1, w2, s2, ld_usize, eh_usize)
-                        })
+                        .map(|&[_, _, w2, s2]| find_live_w2_columns(w2, s2, ld_usize, eh_usize))
                         .collect::<Vec<_>>()
                 }));
             }
             for h in handles {
-                per_worker.push(h.join().expect("expert compaction worker panicked"));
+                live_per_expert.extend(h.join().expect("expert dead-column worker panicked"));
             }
         });
 
-        let experts: Vec<CompactedHostExpert> = per_worker.into_iter().flatten().collect();
         let w1_row_bytes = ld_usize / 2;
         let s1_row_bytes = ld_usize / 32;
         let s2_exp_bytes = (eh_usize / 32) * ld_usize;
@@ -416,53 +456,111 @@ impl Bank {
         let mut total_live: usize = 0;
         let mut max_live: u32 = 0;
         let mut meta_host = Vec::with_capacity(ne_usize);
-        for ex in &experts {
-            let n_live =
-                u32::try_from(ex.live_cols.len()).map_err(|_| CoreError::InvalidValue {
-                    key: "n_live",
-                    value: ex.live_cols.len().to_string(),
-                })?;
+        for live_cols in &live_per_expert {
+            let n_live = u32::try_from(live_cols.len()).map_err(|_| CoreError::InvalidValue {
+                key: "n_live",
+                value: live_cols.len().to_string(),
+            })?;
             let offset = u32::try_from(total_live).map_err(|_| CoreError::InvalidValue {
                 key: "live_offset",
                 value: total_live.to_string(),
             })?;
             meta_host.push(ExpertMeta { offset, n_live });
-            total_live += ex.live_cols.len();
+            total_live += live_cols.len();
             max_live = max_live.max(n_live);
         }
 
-        let mut w1_stage = Vec::with_capacity(total_live * w1_row_bytes);
-        let mut s1_stage = Vec::with_capacity(total_live * s1_row_bytes);
-        let mut w2_stage = Vec::with_capacity(total_live * w1_row_bytes);
-        let mut s2_stage = Vec::with_capacity(ne_usize * s2_exp_bytes);
-        let mut blk_stage = Vec::with_capacity(total_live);
+        // Resize reusable flat staging buffers in place (avoiding fresh page faults per layer).
+        let w1_total = total_live * w1_row_bytes;
+        let s1_total = total_live * s1_row_bytes;
+        let w2_total = total_live * w1_row_bytes;
+        let s2_total = ne_usize * s2_exp_bytes;
+        scratch.w1.resize(w1_total, 0);
+        scratch.s1.resize(s1_total, 0);
+        scratch.w2.resize(w2_total, 0);
+        scratch.s2.resize(s2_total, 0);
+        scratch.blk.resize(total_live, 0);
 
-        for ex in &experts {
-            w1_stage.extend_from_slice(&ex.w1_rows);
-            s1_stage.extend_from_slice(&ex.s1_rows);
-            w2_stage.extend_from_slice(&ex.w2_cols);
-            s2_stage.extend_from_slice(&ex.s2_blk);
-            for &c in &ex.live_cols {
-                blk_stage.push(u8::try_from(c >> 5).expect("expert_hidden_dim / 32 fits in u8"));
-            }
+        // Pass 2: scatter directly into disjoint worker slices of the flat staging buffers.
+        let mut worker_ranges: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(n_workers);
+        let mut e_start = 0usize;
+        while e_start < ne_usize {
+            let e_end = (e_start + chunk_sz).min(ne_usize);
+            let live_start = meta_host[e_start].offset as usize;
+            let live_end = if e_end < ne_usize {
+                meta_host[e_end].offset as usize
+            } else {
+                total_live
+            };
+            worker_ranges.push((e_start, e_end, live_start, live_end));
+            e_start = e_end;
         }
-        drop(experts);
 
-        let upload_bytes = |bytes: &[u8]| -> CoreResult<DeviceBuffer> {
-            let len = bytes.len() as u64;
-            let buf = alloc_tagged(backend, tag, len.max(4))?;
-            if len > 0 {
-                backend.copy_h2d(buf.view().slice(0, len)?, bytes)?;
+        std::thread::scope(|scope| {
+            let mut w1_rem = scratch.w1.as_mut_slice();
+            let mut sc1_rem = scratch.s1.as_mut_slice();
+            let mut w2_rem = scratch.w2.as_mut_slice();
+            let mut sc2_rem = scratch.s2.as_mut_slice();
+            let mut blk_rem = scratch.blk.as_mut_slice();
+
+            let mut handles = Vec::with_capacity(worker_ranges.len());
+            for &(es, ee, ls, le) in &worker_ranges {
+                let n_live_chunk = le - ls;
+                let n_exp_chunk = ee - es;
+                let (w1_chunk, tail_w1) = w1_rem.split_at_mut(n_live_chunk * w1_row_bytes);
+                let (sc1_chunk, tail_sc1) = sc1_rem.split_at_mut(n_live_chunk * s1_row_bytes);
+                let (w2_chunk, tail_w2) = w2_rem.split_at_mut(n_live_chunk * w1_row_bytes);
+                let (sc2_chunk, tail_sc2) = sc2_rem.split_at_mut(n_exp_chunk * s2_exp_bytes);
+                let (blk_chunk, tail_blk) = blk_rem.split_at_mut(n_live_chunk);
+                w1_rem = tail_w1;
+                sc1_rem = tail_sc1;
+                w2_rem = tail_w2;
+                sc2_rem = tail_sc2;
+                blk_rem = tail_blk;
+
+                let raw_chunk = &raw_slices[es..ee];
+                let live_chunk = &live_per_expert[es..ee];
+                handles.push(scope.spawn(move || {
+                    let mut live_off = 0usize;
+                    for (local_e, (&[w1, s1, w2, s2], live_cols)) in
+                        raw_chunk.iter().zip(live_chunk.iter()).enumerate()
+                    {
+                        let n_live = live_cols.len();
+                        let w1_slice = &mut w1_chunk
+                            [live_off * w1_row_bytes..(live_off + n_live) * w1_row_bytes];
+                        let s1_slice = &mut sc1_chunk
+                            [live_off * s1_row_bytes..(live_off + n_live) * s1_row_bytes];
+                        let w2_slice = &mut w2_chunk
+                            [live_off * w1_row_bytes..(live_off + n_live) * w1_row_bytes];
+                        let s2_slice =
+                            &mut sc2_chunk[local_e * s2_exp_bytes..(local_e + 1) * s2_exp_bytes];
+                        let blk_slice = &mut blk_chunk[live_off..live_off + n_live];
+                        scatter_one_expert(
+                            w1, s1, w2, s2, live_cols, ld_usize, eh_usize, w1_slice, s1_slice,
+                            w2_slice, s2_slice, blk_slice,
+                        );
+                        live_off += n_live;
+                    }
+                }));
             }
-            Ok(buf)
-        };
+            for h in handles {
+                h.join().expect("expert compaction scatter worker panicked");
+            }
+        });
 
-        let w1_compact = upload_bytes(&w1_stage)?;
-        let s1_compact = upload_bytes(&s1_stage)?;
-        let w2_col = upload_bytes(&w2_stage)?;
-        let s2_blk = upload_bytes(&s2_stage)?;
-        let live_blk_idx = upload_bytes(&blk_stage)?;
-        let meta = upload_bytes(cast_slice(&meta_host))?;
+        // Release only the exact mmap ranges we just compacted so unified-memory
+        // page cache stays bounded without evicting unread shards (MTP, vision, later layers).
+        if backend.imports_copy() {
+            dir.release_ranges(&consumed_ranges);
+        }
+
+        let w1_compact = upload_staged_tagged(backend, tag, &scratch.w1, 0..w1_total)?;
+        let s1_compact = upload_staged_tagged(backend, tag, &scratch.s1, 0..s1_total)?;
+        let w2_col = upload_staged_tagged(backend, tag, &scratch.w2, 0..w2_total)?;
+        let s2_blk = upload_staged_tagged(backend, tag, &scratch.s2, 0..s2_total)?;
+        let live_blk_idx = upload_staged_tagged(backend, tag, &scratch.blk, 0..total_live)?;
+        let meta_bytes: Vec<u8> = cast_slice(&meta_host).to_vec();
+        let meta = upload_staged_tagged(backend, tag, &meta_bytes, 0..meta_bytes.len())?;
 
         let total_neurons = ne * eh;
         let dead_neurons = total_neurons.saturating_sub(total_live as u64);
@@ -674,5 +772,100 @@ mod tests {
         let mut expected = vec![3u16, 10u16];
         expected.extend(32u16..64u16);
         assert_eq!(live, expected);
+    }
+
+    #[test]
+    fn tiled_scatter_matches_naive_reference_bit_exact() {
+        let ld = 96; // > 64 so multiple K_TILE iterations run
+        let eh = 128;
+        let w1_row_bytes = ld / 2;
+        let s1_row_bytes = ld / 32;
+        let half_eh = eh / 2;
+        let n_blks = eh / 32;
+
+        let mut w1 = vec![0u8; eh * w1_row_bytes];
+        let mut s1 = vec![0u8; eh * s1_row_bytes];
+        let mut w2 = vec![0x80u8; ld * half_eh]; // start with ±0.0 nibbles
+        let mut s2 = vec![127u8; ld * n_blks];
+        for (i, b) in w1.iter_mut().enumerate() {
+            *b = ((i * 37 + 11) & 0xFF) as u8;
+        }
+        for (i, b) in s1.iter_mut().enumerate() {
+            *b = ((i * 19 + 5) & 0x7F) as u8;
+        }
+        // Populate scattered non-zero nibbles across columns and rows.
+        for r in 0..ld {
+            for cb in (0..half_eh).step_by(3) {
+                let lo = if (r + cb) % 5 == 0 {
+                    ((r + cb) & 0x0F) as u8
+                } else {
+                    0
+                };
+                let hi = if (r * 3 + cb) % 7 == 0 {
+                    ((r + 2 * cb) & 0x0F) as u8
+                } else {
+                    0x08
+                };
+                w2[r * half_eh + cb] = lo | (hi << 4);
+            }
+            for b in 0..n_blks {
+                s2[r * n_blks + b] = 120 + ((r + b * 7) % 15) as u8;
+            }
+        }
+        s2[5 * n_blks + 2] = 255; // NaN block keeps all 32 cols in block 2 live
+
+        let live_cols = find_live_w2_columns(&w2, &s2, ld, eh);
+        let n_live = live_cols.len();
+        assert!(n_live > 0 && n_live < eh);
+
+        // Naive reference loop
+        let mut ref_w1 = Vec::with_capacity(n_live * w1_row_bytes);
+        let mut ref_s1 = Vec::with_capacity(n_live * s1_row_bytes);
+        let mut ref_w2 = vec![0u8; n_live * w1_row_bytes];
+        let mut ref_s2 = vec![0u8; n_blks * ld];
+        let mut ref_blk = Vec::with_capacity(n_live);
+        for (j, &c_u16) in live_cols.iter().enumerate() {
+            let c = usize::from(c_u16);
+            ref_w1.extend_from_slice(&w1[c * w1_row_bytes..(c + 1) * w1_row_bytes]);
+            ref_s1.extend_from_slice(&s1[c * s1_row_bytes..(c + 1) * s1_row_bytes]);
+            ref_blk.push(u8::try_from(c >> 5).expect("u8"));
+            let c_byte = c >> 1;
+            let shift = (c & 1) * 4;
+            for k in 0..w1_row_bytes {
+                let n0 = (w2[(2 * k) * half_eh + c_byte] >> shift) & 0x0F;
+                let n1 = (w2[(2 * k + 1) * half_eh + c_byte] >> shift) & 0x0F;
+                ref_w2[j * w1_row_bytes + k] = n0 | (n1 << 4);
+            }
+        }
+        for r in 0..ld {
+            for b in 0..n_blks {
+                ref_s2[b * ld + r] = s2[r * n_blks + b];
+            }
+        }
+
+        let mut got_w1 = vec![0u8; n_live * w1_row_bytes];
+        let mut got_s1 = vec![0u8; n_live * s1_row_bytes];
+        let mut got_w2 = vec![0u8; n_live * w1_row_bytes];
+        let mut got_s2 = vec![0u8; n_blks * ld];
+        let mut got_blk = vec![0u8; n_live];
+        scatter_one_expert(
+            &w1,
+            &s1,
+            &w2,
+            &s2,
+            &live_cols,
+            ld,
+            eh,
+            &mut got_w1,
+            &mut got_s1,
+            &mut got_w2,
+            &mut got_s2,
+            &mut got_blk,
+        );
+        assert_eq!(got_w1, ref_w1);
+        assert_eq!(got_s1, ref_s1);
+        assert_eq!(got_w2, ref_w2);
+        assert_eq!(got_s2, ref_s2);
+        assert_eq!(got_blk, ref_blk);
     }
 }

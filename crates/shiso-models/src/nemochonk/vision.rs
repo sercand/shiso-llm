@@ -25,7 +25,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytemuck::cast_slice;
-use shiso_core::{Backend, CoreError, CoreResult, DeviceBuffer, MemTag, VisionGrid, alloc_tagged};
+use shiso_core::{
+    Backend, CoreError, CoreResult, DeviceBuffer, MemTag, VisionGrid, alloc_tagged,
+    upload_staged_tagged,
+};
 use shiso_modelfile::st_header::StDType;
 use shiso_vision::{
     EncodedRows, MediaPlacement, PreprocessSpec, VisionError, VisionItem, VisionTower,
@@ -159,9 +162,6 @@ impl NemoChonkVisionTower {
                 )?,
             };
             layers.push(layer);
-            if backend.imports_copy() && (idx + 1) % 6 == 0 {
-                dir.release_all_cached();
-            }
         }
 
         let pre_mm_norm = if vis.add_pre_mm_projector_layer_norm {
@@ -176,9 +176,6 @@ impl NemoChonkVisionTower {
         let adapter_w_in = upload_tracked("vision_language_adapter.w_in.weight", &[td, hidden])?;
         let adapter_w_out = upload_tracked("vision_language_adapter.w_out.weight", &[td, td])?;
 
-        if backend.imports_copy() {
-            dir.release_all_cached();
-        }
         backend.finish_imports();
         tracing::info!(
             layers = vis.num_hidden_layers,
@@ -567,9 +564,7 @@ fn upload_permuted_patch_conv(
             }
         }
     }
-    let buf = alloc_tagged(backend, tag, expected.max(4) as u64)?;
-    backend.copy_h2d(buf.view().slice(0, expected as u64)?, &permuted)?;
-    Ok(buf)
+    upload_staged_tagged(backend, tag, &permuted, 0..expected)
 }
 
 impl VisionTower for NemoChonkVisionTower {

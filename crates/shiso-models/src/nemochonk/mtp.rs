@@ -444,11 +444,13 @@ struct MtpStepWindow {
 }
 
 impl NemoChonkMtpDrafter {
-    /// Loads embedded `mtp_*` weights from `dir` onto `backend`.
-    pub(crate) fn load(
+    /// Loads embedded `mtp_*` weights from `dir` onto `backend`, reusing
+    /// `scratch` and leaving upload staging open for the caller to finish.
+    pub(crate) fn load_with_scratch(
         backend: Arc<dyn Backend>,
         dir: &ConsolidatedDir,
         cfg: &NemoChonkConfig,
+        scratch: &mut super::stream::LoadScratch,
     ) -> CoreResult<Self> {
         let mtp = cfg.mtp.clone().ok_or_else(|| CoreError::ConfigMissing {
             key: "mtp".to_owned(),
@@ -474,18 +476,12 @@ impl NemoChonkMtpDrafter {
         let final_norm = dir.upload(&backend, tag, "mtp_norm.weight", StDType::Bf16, &[d])?;
 
         let caps = FastCaps::probe(backend.as_ref());
-        let mut stage = Vec::new();
         let mut layers = Vec::with_capacity(mtp.n_layers as usize);
         for idx in 0..mtp.n_layers {
             layers.push(load_mtp_layer(
-                dir, &backend, cfg, &mtp, idx, caps, &mut stage,
+                dir, &backend, cfg, &mtp, idx, caps, scratch,
             )?);
         }
-        drop(stage);
-        if backend.imports_copy() {
-            dir.release_all_cached();
-        }
-        backend.finish_imports();
 
         let has_streaming_bank = layers
             .iter()
@@ -588,12 +584,156 @@ impl NemoChonkMtpDrafter {
         }
     }
 
-    const fn kv_row_bytes(&self) -> u64 {
+    pub(crate) const fn kv_row_bytes(&self) -> u64 {
         if self.mtp.dsa.fp8_kv_cache {
             FP8_MQA_KV_ROW_BYTES
         } else {
             BF16_MQA_KV_ROW_BYTES
         }
+    }
+
+    pub(crate) const fn idx_row_bytes(&self) -> u64 {
+        self.mtp.dsa.head_dim as u64 + 4
+    }
+
+    pub(crate) fn n_layers(&self) -> usize {
+        self.weights.layers.len()
+    }
+
+    pub(crate) const fn fp8_kv(&self) -> bool {
+        self.mtp.dsa.fp8_kv_cache
+    }
+
+    pub(crate) const fn pending_h_bytes(&self) -> u64 {
+        self.cfg.dim as u64 * 4
+    }
+
+    pub(crate) fn session_has_pending_h(&self, session: SessionId) -> bool {
+        self.sessions.get(&session).is_some_and(|s| s.has_pending_h)
+    }
+
+    /// Reads `session`'s `pending_h` row (`F32 [dim]`) into `dst` on the host.
+    pub(crate) fn snapshot_pending_h(&self, session: SessionId, dst: &mut [u8]) -> CoreResult<()> {
+        let sess = self
+            .sessions
+            .get(&session)
+            .ok_or(CoreError::UnknownSession(session))?;
+        let want = self.pending_h_bytes();
+        if dst.len() as u64 != want {
+            return Err(CoreError::ShapeMismatch {
+                field: "mtp pending_h snapshot",
+                expected: want,
+                got: dst.len() as u64,
+            });
+        }
+        self.backend
+            .copy_d2h(sess.pending_h.view().slice(0, want)?, dst)
+    }
+
+    /// Ensures `session` has room for `target_pos.saturating_sub(1)` MTP slots,
+    /// restores `pending_h` from `src`, and sets `pos` / `has_pending_h`.
+    pub(crate) fn restore_pending_h(
+        &mut self,
+        session: SessionId,
+        target_pos: u32,
+        src: &[u8],
+    ) -> CoreResult<()> {
+        let want = self.pending_h_bytes();
+        if src.len() as u64 != want {
+            return Err(CoreError::ShapeMismatch {
+                field: "mtp pending_h restore",
+                expected: want,
+                got: src.len() as u64,
+            });
+        }
+        let mtp_pos = target_pos.saturating_sub(1);
+        if mtp_pos > 0 {
+            let _ = self.ensure_session_kv(session, mtp_pos)?;
+        }
+        let sess = self
+            .sessions
+            .get_mut(&session)
+            .ok_or(CoreError::UnknownSession(session))?;
+        self.backend
+            .copy_h2d(sess.pending_h.view().slice(0, want)?, src)?;
+        sess.pos = mtp_pos;
+        sess.has_pending_h = target_pos > 0;
+        Ok(())
+    }
+
+    /// Copies `count` MTP KV + indexer rows starting at `mtp_slot_start` from
+    /// `session`'s contiguous layer `layer_idx` into `dst_kv` and `dst_idx`.
+    pub(crate) fn copy_kv_range_to(
+        &self,
+        session: SessionId,
+        layer_idx: usize,
+        mtp_slot_start: u32,
+        count: u32,
+        dst_kv: DeviceView<'_>,
+        dst_idx: DeviceView<'_>,
+    ) -> CoreResult<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let sess = self
+            .sessions
+            .get(&session)
+            .ok_or(CoreError::UnknownSession(session))?;
+        let layer = sess
+            .layers
+            .get(layer_idx)
+            .ok_or_else(|| CoreError::InvalidValue {
+                key: "mtp_layer",
+                value: layer_idx.to_string(),
+            })?;
+        let kv_row = self.kv_row_bytes();
+        let idx_row = self.idx_row_bytes();
+        let kv_off = u64::from(mtp_slot_start) * kv_row;
+        let kv_len = u64::from(count) * kv_row;
+        let idx_off = u64::from(mtp_slot_start) * idx_row;
+        let idx_len = u64::from(count) * idx_row;
+        self.backend
+            .copy_d2d(dst_kv, layer.kv_cache.view().slice(kv_off, kv_len)?)?;
+        self.backend
+            .copy_d2d(dst_idx, layer.idx_k_cache.view().slice(idx_off, idx_len)?)
+    }
+
+    /// Copies `count` MTP KV + indexer rows starting at `mtp_slot_start` from
+    /// `src_kv` and `src_idx` into `session`'s contiguous layer `layer_idx`.
+    pub(crate) fn copy_kv_range_from(
+        &mut self,
+        session: SessionId,
+        layer_idx: usize,
+        mtp_slot_start: u32,
+        count: u32,
+        src_kv: DeviceView<'_>,
+        src_idx: DeviceView<'_>,
+    ) -> CoreResult<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let _ = self.ensure_session_kv(session, mtp_slot_start.saturating_add(count))?;
+        let sess = self
+            .sessions
+            .get(&session)
+            .ok_or(CoreError::UnknownSession(session))?;
+        let layer = sess
+            .layers
+            .get(layer_idx)
+            .ok_or_else(|| CoreError::InvalidValue {
+                key: "mtp_layer",
+                value: layer_idx.to_string(),
+            })?;
+        let kv_row = self.kv_row_bytes();
+        let idx_row = self.idx_row_bytes();
+        let kv_off = u64::from(mtp_slot_start) * kv_row;
+        let kv_len = u64::from(count) * kv_row;
+        let idx_off = u64::from(mtp_slot_start) * idx_row;
+        let idx_len = u64::from(count) * idx_row;
+        self.backend
+            .copy_d2d(layer.kv_cache.view().slice(kv_off, kv_len)?, src_kv)?;
+        self.backend
+            .copy_d2d(layer.idx_k_cache.view().slice(idx_off, idx_len)?, src_idx)
     }
 
     fn ensure_scratch(&mut self, rows: u32) -> CoreResult<()> {
@@ -3837,7 +3977,7 @@ fn load_mtp_layer(
     mtp: &MtpConfig,
     idx: u32,
     caps: FastCaps,
-    stage: &mut Vec<u8>,
+    scratch: &mut super::stream::LoadScratch,
 ) -> CoreResult<MtpLayerWeights> {
     let p = format!("mtp_layers.{idx}");
     let d = u64::from(cfg.dim);
@@ -3905,7 +4045,7 @@ fn load_mtp_layer(
     let idx_key_name = format!("{p}.attention.indexer.wk.weight");
     let w_in = dir.upload_stacked_bf16(
         backend,
-        stage,
+        &mut scratch.dense,
         tag,
         &[
             (&query_name, [q_dim, d]),
@@ -3956,7 +4096,7 @@ fn load_mtp_layer(
         let n_down = format!("{p}.routed_expert_down_proj.weight");
         let w_gate_down = dir.upload_stacked_bf16(
             backend,
-            stage,
+            &mut scratch.dense,
             tag,
             &[(&n_gate, [ne, d]), (&n_down, [ld, d])],
         )?;
@@ -3996,7 +4136,7 @@ fn load_mtp_layer(
             &[d, eh],
         )?;
         let bank = if caps.moe_compact_sparse {
-            super::stream::Bank::load_compacted(dir, backend, tag, &p, ne, ld, eh)?
+            super::stream::Bank::load_compacted(dir, backend, scratch, tag, &p, [ne, ld, eh])?
         } else {
             super::stream::Bank::load(dir, &p, || {
                 let w1_stride = eh * (ld / 2);
@@ -4005,7 +4145,7 @@ fn load_mtp_layer(
                 let s2_stride = ld * (eh / 32);
                 let experts_w1 = dir.upload_stacked_experts(
                     backend,
-                    stage,
+                    &mut scratch.dense,
                     &ExpertStackDesc {
                         tag,
                         count: ne,
@@ -4017,7 +4157,7 @@ fn load_mtp_layer(
                 )?;
                 let experts_w1_scale = dir.upload_stacked_experts(
                     backend,
-                    stage,
+                    &mut scratch.dense,
                     &ExpertStackDesc {
                         tag,
                         count: ne,
@@ -4029,7 +4169,7 @@ fn load_mtp_layer(
                 )?;
                 let experts_w2 = dir.upload_stacked_experts(
                     backend,
-                    stage,
+                    &mut scratch.dense,
                     &ExpertStackDesc {
                         tag,
                         count: ne,
@@ -4041,7 +4181,7 @@ fn load_mtp_layer(
                 )?;
                 let experts_w2_scale = dir.upload_stacked_experts(
                     backend,
-                    stage,
+                    &mut scratch.dense,
                     &ExpertStackDesc {
                         tag,
                         count: ne,

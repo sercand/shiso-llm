@@ -39,10 +39,19 @@ fn a_backend_opens_and_loads_every_module_this_binary_embeds() {
     };
     assert_eq!(
         backend.loaded_modules(),
+        0,
+        "default lazy open must not eagerly JIT-compile unrelated modules",
+    );
+    let loaded = backend
+        .load_all_modules()
+        .expect("every embedded module loads when requested");
+    assert_eq!(
+        loaded,
         shiso_kernels::ptx_modules().len(),
         "every module the kernel crate embeds has to have loaded, or the registry silently \
          dropped one",
     );
+    assert_eq!(backend.loaded_modules(), loaded);
     assert_eq!(backend.live_buffers(), 0);
     assert_eq!(backend.captured_graphs(), 0);
 }
