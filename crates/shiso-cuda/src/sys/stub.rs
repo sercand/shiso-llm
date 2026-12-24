@@ -19,7 +19,7 @@ use shiso_core::Extent3;
 
 use super::{
     CuBlas, CuBlasLt, CuContext, CuDevice, CuEvent, CuFunction, CuGraph, CuGraphExec, CuModule,
-    CuStream, DevicePtr, GemmCall, GemmStride, PinnedPtr, SysError, SysResult,
+    CuStream, DevicePtr, GemmCall, GemmStride, Mxfp8GemmCall, PinnedPtr, SysError, SysResult,
 };
 
 /// Whether the driver library can be found: never, on this target.
@@ -104,11 +104,30 @@ pub(crate) fn integrated(_device: CuDevice) -> SysResult<bool> {
     Err(SysError::no_driver("cuDeviceGetAttribute"))
 }
 
+/// Queries the context's supported stream priority range `(least, greatest)`.
+///
+/// # Errors
+///
+/// Always, on this target.
+pub(crate) fn stream_priority_range() -> SysResult<(i32, i32)> {
+    Err(SysError::no_driver("cuCtxGetStreamPriorityRange"))
+}
+
+/// Opens a non-blocking stream at `priority`.
+///
+/// # Errors
+///
+/// Always, on this target.
+pub(crate) fn stream_create_with_priority(_priority: i32) -> SysResult<CuStream> {
+    Err(SysError::no_driver("cuStreamCreateWithPriority"))
+}
+
 /// Opens a stream.
 ///
 /// # Errors
 ///
 /// Always, on this target.
+#[allow(dead_code)]
 pub(crate) fn stream_create() -> SysResult<CuStream> {
     Err(SysError::no_driver("cuStreamCreate"))
 }
@@ -668,4 +687,14 @@ pub(crate) unsafe fn blas_lt_matmul_pinned(
     _stream: CuStream,
 ) -> SysResult<()> {
     Err(SysError::no_driver("cublasLtMatmul"))
+}
+
+pub(crate) unsafe fn blas_lt_matmul_mxfp8(
+    _handle: CuBlasLt,
+    _call: &Mxfp8GemmCall,
+    _workspace: DevicePtr,
+    _workspace_bytes: u64,
+    _stream: CuStream,
+) -> SysResult<bool> {
+    Ok(false)
 }

@@ -91,12 +91,16 @@ impl ConsolidatedDir {
             Residency::Resident => return Ok(()),
             Residency::Auto { reserve, prefetch } => {
                 let bytes = self.shards.iter().map(|s| s.len() as u64).sum::<u64>();
-                if backend
-                    .memory_info()
-                    .is_some_and(|info| info.free >= bytes.saturating_add(reserve))
-                {
+                let available = backend.memory_info().map(|info| info.free);
+                let required = bytes.saturating_add(reserve);
+                if available.is_some_and(|free| free >= required) {
                     return Ok(());
                 }
+                tracing::warn!(
+                    available_mib = ?available.map(|free| free >> 20),
+                    required_mib = required >> 20,
+                    "insufficient confirmed memory for resident experts, streaming from disk will slow prefill and decode"
+                );
                 (m.num_experts, prefetch)
             }
             Residency::Stream { slots, prefetch } => {
@@ -212,6 +216,59 @@ pub(crate) struct LoadScratch {
     pub(crate) blk: Vec<u8>,
 }
 
+/// Pure host-side 32-column block-aligned dead-column scan for one MXFP4 expert.
+///
+/// Emits all 32 columns of every 32-column scale block `blk` that contains at
+/// least one nonzero E2M1 nibble or a NaN UE8M0 scale, skipping only whole dead
+/// 32-column blocks. This keeps every compacted 32-column block mapped to a
+/// single `orig_blk`, unlocking native Blackwell `QMMA.SF` (`m16n8k32.e4m3.e2m1`)
+/// directly on `w2_col` with zero extra weight memory.
+pub(crate) fn find_live_w2_block_columns(w2: &[u8], s2: &[u8], ld: usize, eh: usize) -> Vec<u16> {
+    let half_eh = eh / 2;
+    let n_blks = eh / 32;
+    let mut col_or = vec![0u8; half_eh];
+    let mut blk_has_nan = vec![false; n_blks];
+    let n_u64 = half_eh / 8;
+    let mut col_or_u64 = vec![0u64; n_u64];
+    let tail_off = n_u64 * 8;
+    for r in 0..ld {
+        let row = &w2[r * half_eh..(r + 1) * half_eh];
+        let (head, tail) = row.split_at(tail_off);
+        for (dst, chunk) in col_or_u64.iter_mut().zip(head.chunks_exact(8)) {
+            let w = u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            *dst |= w;
+        }
+        for (dst, &b) in col_or[tail_off..].iter_mut().zip(tail.iter()) {
+            *dst |= b;
+        }
+        let srow = &s2[r * n_blks..(r + 1) * n_blks];
+        for (flag, &sv) in blk_has_nan.iter_mut().zip(srow.iter()) {
+            if sv == 255 {
+                *flag = true;
+            }
+        }
+    }
+    for (i, &w) in col_or_u64.iter().enumerate() {
+        col_or[i * 8..(i + 1) * 8].copy_from_slice(&w.to_ne_bytes());
+    }
+    let mut live = Vec::with_capacity(eh);
+    for blk in 0..n_blks {
+        let blk_live = blk_has_nan[blk]
+            || col_or[blk * 16..(blk + 1) * 16]
+                .iter()
+                .any(|&b| (b & 0x77) != 0);
+        if blk_live {
+            let base = blk * 32;
+            for c in base..base + 32 {
+                live.push(u16::try_from(c).expect("expert_hidden_dim fits in u16"));
+            }
+        }
+    }
+    live
+}
+
 /// Pure host-side exact dead-column scan for one MXFP4 expert (`w2 [ld, eh/2]`,
 /// `s2 [ld, eh/32]`).
 ///
@@ -220,6 +277,7 @@ pub(crate) struct LoadScratch {
 /// `s2[r, c / 32]` is finite (`!= 255`). Because `clamped_relu2(z, 16.0)` is
 /// bounded in `[0, 256]`, every finite `act[c] * (±0.0 * finite_scale)` equals
 /// exact `±0.0`, so omitting `c` from both `w1` and `w2` is lossless.
+#[cfg(test)]
 pub(crate) fn find_live_w2_columns(w2: &[u8], s2: &[u8], ld: usize, eh: usize) -> Vec<u16> {
     let half_eh = eh / 2;
     let n_blks = eh / 32;
@@ -440,7 +498,7 @@ impl Bank {
                 handles.push(scope.spawn(move || {
                     chunk
                         .iter()
-                        .map(|&[_, _, w2, s2]| find_live_w2_columns(w2, s2, ld_usize, eh_usize))
+                        .map(|&[_, _, w2, s2]| find_live_w2_block_columns(w2, s2, ld_usize, eh_usize))
                         .collect::<Vec<_>>()
                 }));
             }

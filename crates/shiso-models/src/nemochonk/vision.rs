@@ -73,6 +73,52 @@ pub struct NemoChonkVisionTower {
 }
 
 impl NemoChonkVisionTower {
+    /// Device memory the vision tower's resident BF16 weights will occupy, or
+    /// `0` when the checkpoint config carries no vision encoder.
+    #[must_use]
+    pub fn weight_bytes(cfg: &NemoChonkConfig) -> u64 {
+        let Some(vis) = cfg.vision.as_ref() else {
+            return 0;
+        };
+        let hidden = u64::from(vis.hidden_size);
+        let inter = u64::from(vis.intermediate_size);
+        let layers = u64::from(vis.num_hidden_layers);
+        let channels = u64::from(vis.num_channels);
+        let ps = u64::from(vis.patch_size);
+        let merge = u64::from(vis.spatial_merge_size);
+        let td = u64::from(cfg.dim);
+
+        let patch_conv = hidden
+            .saturating_mul(channels)
+            .saturating_mul(ps)
+            .saturating_mul(ps);
+        let ln_pre = hidden;
+        let per_layer = hidden
+            .saturating_mul(2)
+            .saturating_add(hidden.saturating_mul(hidden).saturating_mul(4))
+            .saturating_add(inter.saturating_mul(hidden).saturating_mul(3));
+        let pre_mm_norm = if vis.add_pre_mm_projector_layer_norm {
+            hidden
+        } else {
+            0
+        };
+        let merge_proj = hidden
+            .saturating_mul(hidden)
+            .saturating_mul(merge)
+            .saturating_mul(merge);
+        let adapter_w_in = td.saturating_mul(hidden);
+        let adapter_w_out = td.saturating_mul(td);
+
+        patch_conv
+            .saturating_add(ln_pre)
+            .saturating_add(layers.saturating_mul(per_layer))
+            .saturating_add(pre_mm_norm)
+            .saturating_add(merge_proj)
+            .saturating_add(adapter_w_in)
+            .saturating_add(adapter_w_out)
+            .saturating_mul(2)
+    }
+
     /// Opens and loads the vision tower from a NemoChonk checkpoint directory.
     ///
     /// # Errors
@@ -615,5 +661,39 @@ impl VisionTower for NemoChonkVisionTower {
             grids.push(VisionGrid::new(1, gh / m, gw / m));
         }
         EncodedRows::gather(backend, &parts, grids, u64::from(self.text_dim) * 4)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nemochonk::config::VisionConfig;
+
+    #[test]
+    fn weight_bytes_matches_resident_bf16_tensors() {
+        let mut cfg = NemoChonkConfig::from_json_str(super::super::config::tests::MINIMAL_PARAMS)
+            .expect("parse minimal config");
+        cfg.dim = 3072;
+        cfg.vision = None;
+        assert_eq!(NemoChonkVisionTower::weight_bytes(&cfg), 0);
+
+        cfg.vision = Some(VisionConfig {
+            hidden_size: 2048,
+            intermediate_size: 6144,
+            num_hidden_layers: 30,
+            num_attention_heads: 16,
+            num_channels: 3,
+            max_image_size: 1540,
+            patch_size: 14,
+            spatial_merge_size: 2,
+            rope_theta: 10_000.0,
+            add_pre_mm_projector_layer_norm: true,
+            adapter_bias: false,
+            projector_gelu_tanh_approximate: true,
+            image_token_id: 10,
+            image_break_token_id: 12,
+            image_end_token_id: 13,
+        });
+        assert_eq!(NemoChonkVisionTower::weight_bytes(&cfg), 3_339_231_232);
     }
 }

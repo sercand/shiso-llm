@@ -387,10 +387,8 @@ pub struct ServeOptions {
     /// Keep half-precision projections as the checkpoint stores them rather
     /// than repacking them to twelve bits a weight at load.
     ///
-    /// The repack is lossless - every weight decodes to its stored half - and
-    /// a decode step streams a quarter fewer of those bytes; this is the way
-    /// back to the stored form for a comparison. Read by the sparse family's
-    /// arm.
+    /// Disables lossless packing in the sparse family and the additional
+    /// decode copies of `NemoChonk`'s recurrent projections and output head.
     #[cfg_attr(
         feature = "clap",
         arg(long, env = "SHISO_NO_PACK_HALVES", default_value_t = false)

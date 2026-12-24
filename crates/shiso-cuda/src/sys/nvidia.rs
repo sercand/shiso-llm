@@ -34,7 +34,8 @@ use shiso_core::Extent3;
 
 use super::{
     CuBlas, CuBlasLt, CuContext, CuDevice, CuEvent, CuFunction, CuGraph, CuGraphExec, CuModule,
-    CuStream, DevicePtr, GemmCall, GemmStride, MathType, Op, PinnedPtr, SysError, SysResult,
+    CuStream, DevicePtr, GemmCall, GemmStride, MathType, Mxfp8GemmCall, Op, PinnedPtr, SysError,
+    SysResult,
 };
 
 /// Turns a driver status into a result, naming the failing entry point.
@@ -262,11 +263,48 @@ pub(crate) fn integrated(device: CuDevice) -> SysResult<bool> {
     Ok(flag != 0)
 }
 
+/// Queries the context's supported stream priority range `(least, greatest)`.
+///
+/// Numerically lower values represent higher priority in CUDA.
+///
+/// # Errors
+///
+/// [`SysError::Driver`] when the driver refuses the query.
+pub(crate) fn stream_priority_range() -> SysResult<(i32, i32)> {
+    let mut least: c_int = 0;
+    let mut greatest: c_int = 0;
+    // SAFETY: `least` and `greatest` are live locals written by the driver.
+    check("cuCtxGetStreamPriorityRange", unsafe {
+        cu::cuCtxGetStreamPriorityRange(&raw mut least, &raw mut greatest)
+    })?;
+    Ok((least, greatest))
+}
+
+/// Opens a non-blocking stream at `priority`.
+///
+/// # Errors
+///
+/// [`SysError::Driver`] when the device refuses a stream.
+pub(crate) fn stream_create_with_priority(priority: i32) -> SysResult<CuStream> {
+    let mut stream: cu::CUstream = std::ptr::null_mut();
+    // SAFETY: `stream` is a live local; `CU_STREAM_NON_BLOCKING` decouples
+    // stream scheduling from the legacy default stream.
+    check("cuStreamCreateWithPriority", unsafe {
+        cu::cuStreamCreateWithPriority(
+            &raw mut stream,
+            cu::CUstream_flags::CU_STREAM_NON_BLOCKING as u32,
+            priority,
+        )
+    })?;
+    Ok(CuStream::from_raw(stream as usize))
+}
+
 /// Opens a stream.
 ///
 /// # Errors
 ///
 /// [`SysError::Driver`] when the device refuses a stream.
+#[allow(dead_code)]
 pub(crate) fn stream_create() -> SysResult<CuStream> {
     let mut stream: cu::CUstream = std::ptr::null_mut();
     // SAFETY: `stream` is a live local of the type the driver writes; flag 0 is
@@ -707,6 +745,26 @@ pub(crate) unsafe fn module_get_function(module: CuModule, entry: &CStr) -> SysR
             entry.as_ptr().cast(),
         )
     })?;
+    // For static-SMEM-heavy kernels (>= 32 KiB, e.g. QMMA MoE, WY GDP, TC MQA), request 100%
+    // SMEM carveout so 2 CTAs/SM remain resident concurrently on 99-100 KiB SMs (e.g. sm_121a).
+    let mut static_smem: c_int = 0;
+    if unsafe {
+        cu::cuFuncGetAttribute(
+            &raw mut static_smem,
+            cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
+            func,
+        )
+    } == cu::CUresult::CUDA_SUCCESS
+        && static_smem >= 32 * 1024
+    {
+        let _ = unsafe {
+            cu::cuFuncSetAttribute(
+                func,
+                cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                100,
+            )
+        };
+    }
     Ok(CuFunction::from_raw(func as usize))
 }
 
@@ -1778,4 +1836,300 @@ unsafe fn lt_heuristic(
     // first element of the array it was given.
     let result = unsafe { result.assume_init() };
     Ok(result.algo)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Mx8PlanKey {
+    m: i32,
+    n: i32,
+    k: i32,
+    ldy: i32,
+    out_f32: bool,
+}
+
+struct Mx8CachedPlan {
+    desc: LtDesc,
+    a_desc: LtLayout,
+    b_desc: LtLayout,
+    c_desc: LtLayout,
+    algo: lt::cublasLtMatmulAlgo_t,
+}
+
+// SAFETY: `Mx8CachedPlan` is only accessed while holding `mx8_plan_cache()` mutex.
+unsafe impl Send for Mx8CachedPlan {}
+
+type Mx8PlanCache = Mutex<HashMap<Mx8PlanKey, Option<Mx8CachedPlan>>>;
+
+fn mx8_plan_cache() -> &'static Mx8PlanCache {
+    static CACHE: std::sync::OnceLock<Mx8PlanCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn build_mx8_plan(
+    lt_handle: lt::cublasLtHandle_t,
+    key: Mx8PlanKey,
+    workspace: DevicePtr,
+    workspace_bytes: u64,
+) -> Option<Mx8CachedPlan> {
+    let mut desc: lt::cublasLtMatmulDesc_t = std::ptr::null_mut();
+    let st = unsafe {
+        lt::cublasLtMatmulDescCreate(
+            &raw mut desc,
+            lt::cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            lt::cudaDataType::CUDA_R_32F,
+        )
+    };
+    if st != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+        return None;
+    }
+    let desc = LtDesc(desc);
+
+    let op_t: i32 = 1; // CUBLAS_OP_T
+    let op_n: i32 = 0; // CUBLAS_OP_N
+    let smode = lt::cublasLtMatmulMatrixScale_t::CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
+    let dummy_sf = workspace.raw() as *const c_void;
+
+    let ok_attrs = unsafe {
+        lt::cublasLtMatmulDescSetAttribute(
+            desc.0,
+            lt::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
+            (&raw const op_t).cast::<c_void>(),
+            size_of::<i32>(),
+        ) == lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+            && lt::cublasLtMatmulDescSetAttribute(
+                desc.0,
+                lt::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSB,
+                (&raw const op_n).cast::<c_void>(),
+                size_of::<i32>(),
+            ) == lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+            && lt::cublasLtMatmulDescSetAttribute(
+                desc.0,
+                lt::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_A_SCALE_MODE,
+                (&raw const smode).cast::<c_void>(),
+                size_of::<lt::cublasLtMatmulMatrixScale_t>(),
+            ) == lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+            && lt::cublasLtMatmulDescSetAttribute(
+                desc.0,
+                lt::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_B_SCALE_MODE,
+                (&raw const smode).cast::<c_void>(),
+                size_of::<lt::cublasLtMatmulMatrixScale_t>(),
+            ) == lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+            && lt::cublasLtMatmulDescSetAttribute(
+                desc.0,
+                lt::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+                (&raw const dummy_sf).cast::<c_void>(),
+                size_of::<*const c_void>(),
+            ) == lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+            && lt::cublasLtMatmulDescSetAttribute(
+                desc.0,
+                lt::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+                (&raw const dummy_sf).cast::<c_void>(),
+                size_of::<*const c_void>(),
+            ) == lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+    };
+    if !ok_attrs {
+        return None;
+    }
+
+    let make_layout = |dt: lt::cudaDataType, rows: i32, cols: i32, ld: i32| -> Option<LtLayout> {
+        let mut l: lt::cublasLtMatrixLayout_t = std::ptr::null_mut();
+        let st = unsafe {
+            lt::cublasLtMatrixLayoutCreate(&raw mut l, dt, rows as u64, cols as u64, i64::from(ld))
+        };
+        (st == lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS).then_some(LtLayout(l))
+    };
+
+    let out_dt = if key.out_f32 {
+        lt::cudaDataType::CUDA_R_32F
+    } else {
+        lt::cudaDataType::CUDA_R_16BF
+    };
+    let a_desc = make_layout(lt::cudaDataType::CUDA_R_8F_E4M3, key.k, key.n, key.k)?;
+    let b_desc = make_layout(lt::cudaDataType::CUDA_R_8F_E4M3, key.k, key.m, key.k)?;
+    let c_desc = make_layout(out_dt, key.n, key.m, key.ldy)?;
+
+    let mut pref: lt::cublasLtMatmulPreference_t = std::ptr::null_mut();
+    if unsafe { lt::cublasLtMatmulPreferenceCreate(&raw mut pref) }
+        != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+    {
+        return None;
+    }
+    let pref = LtPreference(pref);
+    let budget = workspace_bytes;
+    let _ = unsafe {
+        lt::cublasLtMatmulPreferenceSetAttribute(
+            pref.0,
+            lt::cublasLtMatmulPreferenceAttributes_t::CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+            (&raw const budget).cast::<c_void>(),
+            size_of::<u64>(),
+        )
+    };
+
+    let mut results = [lt::cublasLtMatmulHeuristicResult_t {
+        algo: lt::cublasLtMatmulAlgo_t { data: [0; 8] },
+        workspaceSize: 0,
+        state: lt::cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED,
+        wavesCount: 0.0,
+        reserved: [0; 4],
+    }; 16];
+    let mut found: c_int = 0;
+    let st = unsafe {
+        lt::cublasLtMatmulAlgoGetHeuristic(
+            lt_handle,
+            desc.0,
+            a_desc.0,
+            b_desc.0,
+            c_desc.0,
+            c_desc.0,
+            pref.0,
+            16,
+            results.as_mut_ptr(),
+            &raw mut found,
+        )
+    };
+    if st != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS || found <= 0 {
+        return None;
+    }
+
+    let mut chosen: Option<lt::cublasLtMatmulAlgo_t> = None;
+    for res in results.iter().take(found as usize) {
+        if res.state != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+            || (res.workspaceSize as u64) > workspace_bytes
+        {
+            continue;
+        }
+        let mut chk = results[0];
+        let chk_st = unsafe {
+            lt::cublasLtMatmulAlgoCheck(
+                lt_handle,
+                desc.0,
+                a_desc.0,
+                b_desc.0,
+                c_desc.0,
+                c_desc.0,
+                &raw const res.algo,
+                &raw mut chk,
+            )
+        };
+        if chk_st != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+            || chk.state != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+            || (chk.workspaceSize as u64) > workspace_bytes
+        {
+            continue;
+        }
+        if chosen.is_none() {
+            chosen = Some(res.algo);
+        }
+        let mut splitk: i32 = 1;
+        let mut red: i32 = 0;
+        let _ = unsafe {
+            lt::cublasLtMatmulAlgoConfigGetAttribute(
+                &raw const res.algo,
+                lt::cublasLtMatmulAlgoConfigAttributes_t::CUBLASLT_ALGO_CONFIG_SPLITK_NUM,
+                (&raw mut splitk).cast::<c_void>(),
+                size_of::<i32>(),
+                std::ptr::null_mut(),
+            )
+        };
+        let _ = unsafe {
+            lt::cublasLtMatmulAlgoConfigGetAttribute(
+                &raw const res.algo,
+                lt::cublasLtMatmulAlgoConfigAttributes_t::CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME,
+                (&raw mut red).cast::<c_void>(),
+                size_of::<i32>(),
+                std::ptr::null_mut(),
+            )
+        };
+        if splitk == 1 && red == 0 {
+            chosen = Some(res.algo);
+            break;
+        }
+    }
+    let algo = chosen?;
+    Some(Mx8CachedPlan {
+        desc,
+        a_desc,
+        b_desc,
+        c_desc,
+        algo,
+    })
+}
+
+/// Runs one block-scaled MXFP8 (`VEC32_UE8M0`) cuBLASLt matmul.
+///
+/// Returns `Ok(true)` if executed, `Ok(false)` if this shape/dtype is unsupported.
+///
+/// # Safety
+///
+/// Every device pointer in `call` and `workspace` must remain live on `stream`.
+pub(crate) unsafe fn blas_lt_matmul_mxfp8(
+    handle: CuBlasLt,
+    call: &Mxfp8GemmCall,
+    workspace: DevicePtr,
+    workspace_bytes: u64,
+    stream: CuStream,
+) -> SysResult<bool> {
+    if call.m <= 0 || call.n <= 0 || call.k <= 0 || (call.k % 128) != 0 {
+        return Ok(false);
+    }
+    let lt_handle = handle.raw() as lt::cublasLtHandle_t;
+    let key = Mx8PlanKey {
+        m: call.m,
+        n: call.n,
+        k: call.k,
+        ldy: call.ldy,
+        out_f32: call.out_f32,
+    };
+
+    let mut cache = mx8_plan_cache().lock();
+    let entry = cache
+        .entry(key)
+        .or_insert_with(|| build_mx8_plan(lt_handle, key, workspace, workspace_bytes));
+    let Some(plan) = entry.as_ref() else {
+        return Ok(false);
+    };
+
+    let a_sf = call.w_scale_lt.raw() as *const c_void;
+    let b_sf = call.x_scale_lt.raw() as *const c_void;
+    check_lt("cublasLtMatmulDescSetAttribute", unsafe {
+        lt::cublasLtMatmulDescSetAttribute(
+            plan.desc.0,
+            lt::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_A_SCALE_POINTER,
+            (&raw const a_sf).cast::<c_void>(),
+            size_of::<*const c_void>(),
+        )
+    })?;
+    check_lt("cublasLtMatmulDescSetAttribute", unsafe {
+        lt::cublasLtMatmulDescSetAttribute(
+            plan.desc.0,
+            lt::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_B_SCALE_POINTER,
+            (&raw const b_sf).cast::<c_void>(),
+            size_of::<*const c_void>(),
+        )
+    })?;
+
+    let alpha: f32 = 1.0;
+    let beta: f32 = call.beta;
+    let workspace_size = as_size("cublasLtMatmul", workspace_bytes)?;
+    check_lt("cublasLtMatmul", unsafe {
+        lt::cublasLtMatmul(
+            lt_handle,
+            plan.desc.0,
+            (&raw const alpha).cast::<c_void>(),
+            call.w_fp8.raw() as *const c_void,
+            plan.a_desc.0,
+            call.x_fp8.raw() as *const c_void,
+            plan.b_desc.0,
+            (&raw const beta).cast::<c_void>(),
+            call.y.raw() as *const c_void,
+            plan.c_desc.0,
+            call.y.raw() as *mut c_void,
+            plan.c_desc.0,
+            &raw const plan.algo,
+            workspace.raw() as *mut c_void,
+            workspace_size,
+            stream.raw() as lt::cudaStream_t,
+        )
+    })?;
+    Ok(true)
 }

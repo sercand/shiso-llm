@@ -30,19 +30,21 @@ use shiso_modelfile::st_header::StDType;
 use super::config::{DsaConfig, MoeConfig, MtpConfig, NemoChonkConfig};
 use super::ops::{
     self, ARGMAX_STAGE1_BLOCKS, ArgmaxArgs, BF16_MQA_KV_ROW_BYTES, BatchRowMeta,
-    DRAFT_Q2_SCREEN_BLOCKS, EmbedF32Args, FP8_MQA_KV_ROW_BYTES, FastCaps,
-    IDX_TOPK_MULTIBLOCK_MIN_SEQ, IdxKCacheArgs, IdxQQuantArgs, IdxScoresArgs, IdxScoresBatchArgs,
-    IdxTopkArgs, IdxTopkBatchArgs, IdxTopkMbViews, KvWriteBatchArgs, KvWriteDposArgs, LinearArgs,
-    LinearRelu2Args, LinearSplit2Args, LinearSplit4Args, LmHeadQ1DraftBatchViews,
-    LmHeadQ2DraftViews, LmScreenArgs, MOE_W1W2_K_SPLITS_MAX, MQA_SPLITK_SPLITS, MoeGroupedViews,
-    MoePlanArgs, MoeReduceSplitArgs, MoeRouteArgs, MoeW1Args, MoeW1CompactArgs, MoeW1CompactViews,
-    MoeW1W2FusedArgs, MoeW1W2FusedViews, MoeW2Args, MoeW2SparseArgs, MoeW2SparseViews, MqaAttnArgs,
-    MqaAttnBatchArgs, MqaAttnSplitkArgs, MqaKvWriteArgs, MqaSharedKvArgs, MqaSplitkViews,
-    MtpFuseNormViews, NormArgs, Q1_BATCH_MAX_ROWS, Split4Views, SuppressArgs,
+    DRAFT_Q2_SCREEN_BLOCKS, DraftLaneDesc, EmbedF32Args, FP8_MQA_KV_ROW_BYTES, FastCaps,
+    GatherStridedU32Args, IDX_TOPK_MULTIBLOCK_MIN_SEQ, IdxKCacheArgs, IdxQQuantArgs,
+    IdxScoresArgs, IdxScoresBatchArgs, IdxTopkArgs, IdxTopkBatchArgs, IdxTopkMbViews,
+    KvWriteBatchArgs, KvWriteDposArgs, LinearArgs, LinearRelu2Args, LinearSplit2Args,
+    LinearSplit4Args, LmHeadQ1DraftBatchViews, LmHeadQ2DraftViews, LmScreenArgs,
+    MOE_W1W2_K_SPLITS_MAX, MQA_SPLITK_SPLITS, MoeGroupedViews, MoePlanArgs, MoeReduceSplitArgs,
+    MoeRouteArgs, MoeW1Args, MoeW1CompactArgs, MoeW1CompactViews, MoeW1W2FusedArgs,
+    MoeW1W2FusedViews, MoeW2Args, MoeW2SparseArgs, MoeW2SparseViews, MqaAttnArgs, MqaAttnBatchArgs,
+    MqaAttnSplitkArgs, MqaKvWriteArgs, MqaSharedKvArgs, MqaSplitkViews, MtpFuseNormViews,
+    Mxfp8Weight, NormArgs, PCA_SPARSE_MAX_K, PcaFinalizeArgs, PcaFinalizeViews, PcaProjectArgs,
+    PcaRerankArgs, PcaShortlistArgs, Q1_BATCH_MAX_ROWS, Split4Views, SuppressArgs,
 };
 use super::weights::{
     ConsolidatedDir, DenseFfnWeights, ExpertStackDesc, IndexerWeights, LmHeadShadows,
-    SparseMqaWeights,
+    PcaDraftHead, SparseMqaWeights,
 };
 
 /// Initial per-session KV cache allocation before growing on demand.
@@ -70,7 +72,9 @@ struct MtpMoeWeights {
     routed_expert_norm: DeviceBuffer,
     up_proj: DeviceBuffer,
     shared_w1: DeviceBuffer,
+    mx8_shared_w1: Option<Mxfp8Weight>,
     shared_w2: DeviceBuffer,
+    mx8_shared_w2: Option<Mxfp8Weight>,
     bank: super::stream::Bank,
 }
 
@@ -100,6 +104,7 @@ struct MtpWeights {
     norm_e: Option<DeviceBuffer>,
     norm_h: Option<DeviceBuffer>,
     linear: DeviceBuffer,
+    mx8_linear: Option<Mxfp8Weight>,
     layers: Vec<MtpLayerWeights>,
     final_norm: DeviceBuffer,
 }
@@ -174,6 +179,7 @@ struct MtpScratch {
     absorb_embeds: DeviceBuffer,
     absorb_hiddens: DeviceBuffer,
     step_token: DeviceBuffer,
+    draft_noise: DeviceBuffer,
     step_tokens: DeviceBuffer,
     pos_dev: DeviceBuffer,
     dummy_mask: DeviceBuffer,
@@ -194,6 +200,82 @@ struct MtpScratch {
     batch_part_idx: Option<DeviceBuffer>,
     batch_ptrs: Option<DeviceBuffer>,
     batch_row_meta: Option<DeviceBuffer>,
+    // PCA-256 sparse draft arena & verify window (GPU-chained 1-sync path)
+    pca_arena: Option<SparseDraftArena>,
+    pca_scratch: Option<PcaDraftScratch>,
+}
+
+/// Device-resident sparse FP64 draft proposal arena shared between MTP PCA-256
+/// drafting and Target 3-kernel Optimal Block Verification.
+#[derive(Debug)]
+pub(crate) struct SparseDraftArena {
+    pub(crate) max_prop: u32,
+    pub(crate) bitset_u32: u32,
+    pub(crate) ids: DeviceBuffer,
+    pub(crate) probs: DeviceBuffer,
+    pub(crate) counts: DeviceBuffer,
+    pub(crate) sampled_q: DeviceBuffer,
+    pub(crate) bitsets: DeviceBuffer,
+}
+
+impl SparseDraftArena {
+    fn alloc(backend: &Arc<dyn Backend>, max_prop: u32, vocab_size: u32) -> CoreResult<Self> {
+        let tag = MemTag::Activations;
+        let mp = u64::from(max_prop.max(1));
+        let max_k = u64::from(PCA_SPARSE_MAX_K);
+        let bitset_u32 = vocab_size.div_ceil(32);
+        Ok(Self {
+            max_prop: max_prop.max(1),
+            bitset_u32,
+            ids: alloc_tagged(backend, tag, mp * max_k * 4)?,
+            probs: alloc_tagged(backend, tag, mp * max_k * 8)?,
+            counts: alloc_tagged(backend, tag, mp * 4)?,
+            sampled_q: alloc_tagged(backend, tag, mp * 8)?,
+            bitsets: alloc_tagged(backend, tag, mp * u64::from(bitset_u32) * 4)?,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct PcaDraftScratch {
+    cap_lanes: u32,
+    cap_depth: u32,
+    h_proj: DeviceBuffer,
+    shortlist_ids: DeviceBuffer,
+    shortlist_logits: DeviceBuffer,
+    draft_descs: DeviceBuffer,
+    verify_window: DeviceBuffer,
+}
+
+impl PcaDraftScratch {
+    fn alloc(
+        backend: &Arc<dyn Backend>,
+        cap_lanes: u32,
+        cap_depth: u32,
+        rank: u32,
+        k_short: u32,
+    ) -> CoreResult<Self> {
+        let tag = MemTag::Activations;
+        let lanes = cap_lanes.max(4);
+        let depth = cap_depth.max(3);
+        Ok(Self {
+            cap_lanes: lanes,
+            cap_depth: depth,
+            h_proj: alloc_tagged(backend, tag, 4 * u64::from(rank) * 4)?,
+            shortlist_ids: alloc_tagged(backend, tag, 4 * u64::from(k_short) * 4)?,
+            shortlist_logits: alloc_tagged(backend, tag, 4 * u64::from(k_short) * 4)?,
+            draft_descs: alloc_tagged(
+                backend,
+                tag,
+                u64::from(depth) * u64::from(lanes) * (size_of::<DraftLaneDesc>() as u64),
+            )?,
+            verify_window: alloc_tagged(
+                backend,
+                tag,
+                u64::from(lanes) * u64::from(depth + 1) * 4,
+            )?,
+        })
+    }
 }
 
 impl MtpScratch {
@@ -289,6 +371,7 @@ impl MtpScratch {
             absorb_embeds: alloc_tagged(backend, tag, r * d * f32b)?,
             absorb_hiddens: alloc_tagged(backend, tag, r * d * f32b)?,
             step_token: alloc_tagged(backend, tag, 4)?,
+            draft_noise: alloc_tagged(backend, tag, r * u64::from(mtp.depth) * 16)?,
             step_tokens: alloc_tagged(backend, tag, u64::from(mtp.depth + 2) * 4)?,
             pos_dev: alloc_tagged(backend, tag, 4)?,
             dummy_mask,
@@ -308,6 +391,8 @@ impl MtpScratch {
             batch_part_idx: None,
             batch_ptrs: None,
             batch_row_meta: None,
+            pca_arena: None,
+            pca_scratch: None,
         })
     }
 
@@ -359,6 +444,35 @@ impl MtpScratch {
         Ok(())
     }
 
+    fn ensure_pca_cap(
+        &mut self,
+        backend: &Arc<dyn Backend>,
+        n_sessions: u32,
+        depth: u32,
+        vocab_size: u32,
+        rank: u32,
+        k_short: u32,
+    ) -> CoreResult<bool> {
+        let need_prop = n_sessions.saturating_mul(depth).max(12);
+        let mut reallocated = false;
+        if self.pca_arena.as_ref().is_none_or(|a| a.max_prop < need_prop) {
+            let cap = need_prop.next_power_of_two().max(12);
+            self.pca_arena = Some(SparseDraftArena::alloc(backend, cap, vocab_size)?);
+            reallocated = true;
+        }
+        if self
+            .pca_scratch
+            .as_ref()
+            .is_none_or(|s| s.cap_lanes < n_sessions || s.cap_depth < depth)
+        {
+            let lanes = n_sessions.next_power_of_two().max(4);
+            let cap_d = depth.max(3);
+            self.pca_scratch = Some(PcaDraftScratch::alloc(backend, lanes, cap_d, rank, k_short)?);
+            reallocated = true;
+        }
+        Ok(reallocated)
+    }
+
     fn ensure_idx_scores(&mut self, backend: &Arc<dyn Backend>, bytes: u64) -> CoreResult<()> {
         let need = bytes.max(4);
         if self.idx_scores.as_ref().is_none_or(|b| b.len() < need) {
@@ -401,26 +515,62 @@ pub(crate) struct NemoChonkMtpDrafter {
     sessions: HashMap<SessionId, MtpSessionState>,
 }
 
+// The MTP cache trails the target by one slot, and the scheduler has already
+// emitted `first`. Its next keyed draw is therefore at MTP position + 2.
+fn draft_noise(hint: shiso_core::DraftHint, pos: u32) -> [u32; 4] {
+    let key = hint.key.to_le_bytes();
+    let temperature = if hint.sampling.top_k.is_some_and(|k| k.get() == 1) {
+        0.0
+    } else {
+        hint.sampling.temperature
+    };
+    [
+        u32::from_le_bytes(key[..4].try_into().expect("low word")),
+        u32::from_le_bytes(key[4..].try_into().expect("high word")),
+        pos + 2,
+        temperature.to_bits(),
+    ]
+}
+
 /// Arguments for [`NemoChonkMtpDrafter::draft_block`].
 pub(crate) struct DraftBlockDesc<'a> {
+    pub(crate) hint: shiso_core::DraftHint,
     pub(crate) session: SessionId,
     pub(crate) first: TokenId,
     pub(crate) depth: u32,
     pub(crate) tok_embeddings: DeviceView<'a>,
     pub(crate) lm_head: DeviceView<'a>,
+    pub(crate) lm_mx8: Option<&'a Mxfp8Weight>,
     pub(crate) lm_shadows: Option<&'a LmHeadShadows>,
+    pub(crate) pca_head: Option<&'a PcaDraftHead>,
     pub(crate) suppressed: Option<(DeviceView<'a>, u32)>,
     pub(crate) suppressed_mask: Option<DeviceView<'a>>,
 }
 
 /// Arguments for [`NemoChonkMtpDrafter::draft_blocks_batch`].
 pub(crate) struct DraftBlocksBatchDesc<'a> {
+    pub(crate) hints: Option<&'a [shiso_core::model::BlockStep<'a>]>,
     pub(crate) sessions: &'a [(SessionId, TokenId)],
     pub(crate) depth: u32,
     pub(crate) tok_embeddings: DeviceView<'a>,
     pub(crate) lm_head: DeviceView<'a>,
+    pub(crate) lm_mx8: Option<&'a Mxfp8Weight>,
     pub(crate) lm_shadows: Option<&'a LmHeadShadows>,
+    pub(crate) pca_head: Option<&'a PcaDraftHead>,
     pub(crate) suppressed: Option<(DeviceView<'a>, u32)>,
+    pub(crate) suppressed_mask: Option<DeviceView<'a>>,
+}
+
+/// Arguments for GPU-chained zero-mid-sync PCA-256 drafting into `verify_window` + `SparseDraftArena`.
+pub(crate) struct DraftPcaWindowDesc<'a> {
+    pub(crate) steps: &'a [shiso_core::model::BlockStep<'a>],
+    pub(crate) positions: &'a [u32],
+    pub(crate) depth: u32,
+    pub(crate) draft_temp_scale: f32,
+    pub(crate) tok_embeddings: DeviceView<'a>,
+    pub(crate) lm_head: DeviceView<'a>,
+    pub(crate) lm_mx8: Option<&'a Mxfp8Weight>,
+    pub(crate) pca_head: &'a PcaDraftHead,
     pub(crate) suppressed_mask: Option<DeviceView<'a>>,
 }
 
@@ -506,6 +656,7 @@ impl NemoChonkMtpDrafter {
                 norm_e,
                 norm_h,
                 linear,
+                mx8_linear: None,
                 layers,
                 final_norm,
             },
@@ -563,6 +714,149 @@ impl NemoChonkMtpDrafter {
         }
     }
 
+    /// Quantizes MTP dense projections (`mtp_linear`, SMQA, shared experts) to
+    /// MXFP8 (`E4M3` + `UE8M0`) when `packing == DecodePacking::Mxfp8`.
+    pub(crate) fn pack_decode_mxfp8(
+        &mut self,
+        dir: &ConsolidatedDir,
+        packing: ops::DecodePacking,
+    ) -> CoreResult<()> {
+        if packing != ops::DecodePacking::Mxfp8
+            || !self.caps.mxfp8_linear
+            || !self.cfg.dim.is_multiple_of(32)
+        {
+            return Ok(());
+        }
+        let d = self.cfg.dim;
+        let d64 = u64::from(d);
+        let blocks_k = d64 / 32;
+        let tag = MemTag::DraftWeights;
+
+        let qs_lin = dir.try_upload_stacked_qscale(
+            &self.backend,
+            &[("mtp_linear.qscale_weight", [d64, (2 * d64) / 32])],
+        )?;
+        self.weights.mx8_linear = Some(Mxfp8Weight::quantize(
+            &self.backend,
+            tag,
+            self.weights.linear.view(),
+            qs_lin.as_ref().map(DeviceBuffer::view),
+            2 * d,
+            d,
+        )?);
+
+        let q_dim = self.cfg.n_heads * self.cfg.head_dim;
+        let kv_dim = self.cfg.n_kv_heads * self.cfg.head_dim;
+        let idx_rows = self.mtp.dsa.n_heads * self.mtp.dsa.head_dim;
+        for (idx, layer) in self.weights.layers.iter_mut().enumerate() {
+            let p = format!("mtp_layers.{idx}");
+            let mx_rows = q_dim + 2 * kv_dim;
+            let q_in_names = [
+                format!("{p}.attention.wq.qscale_weight"),
+                format!("{p}.attention.wk.qscale_weight"),
+                format!("{p}.attention.wv.qscale_weight"),
+            ];
+            let qs_in = dir.try_upload_stacked_qscale(
+                &self.backend,
+                &[
+                    (&q_in_names[0], [u64::from(q_dim), blocks_k]),
+                    (&q_in_names[1], [u64::from(kv_dim), blocks_k]),
+                    (&q_in_names[2], [u64::from(kv_dim), blocks_k]),
+                ],
+            )?;
+            let w_slice = layer.attn.w_in.slice(0, u64::from(mx_rows) * d64 * 2)?;
+            layer.attn.mx8_in = Some(Mxfp8Weight::quantize(
+                &self.backend,
+                tag,
+                w_slice,
+                qs_in.as_ref().map(DeviceBuffer::view),
+                d,
+                mx_rows,
+            )?);
+
+            let wo_qs = format!("{p}.attention.wo.qscale_weight");
+            let qs_wo = dir.try_upload_stacked_qscale(
+                &self.backend,
+                &[(&wo_qs, [d64, u64::from(q_dim) / 32])],
+            )?;
+            layer.attn.mx8_wo = Some(Mxfp8Weight::quantize(
+                &self.backend,
+                tag,
+                layer.attn.wo.view(),
+                qs_wo.as_ref().map(DeviceBuffer::view),
+                q_dim,
+                d,
+            )?);
+
+            let wqb_qs = format!("{p}.attention.indexer.wq_b.qscale_weight");
+            let qs_wqb = dir.try_upload_stacked_qscale(
+                &self.backend,
+                &[(&wqb_qs, [u64::from(idx_rows), blocks_k])],
+            )?;
+            layer.attn.indexer.mx8_wq_b = Some(Mxfp8Weight::quantize(
+                &self.backend,
+                tag,
+                layer.attn.indexer.wq_b.view(),
+                qs_wqb.as_ref().map(DeviceBuffer::view),
+                d,
+                idx_rows,
+            )?);
+
+            match &mut layer.ffn {
+                MtpFfnWeights::Moe(m) => {
+                    let eh = self.cfg.moe.as_ref().expect("mtp moe").expert_hidden_dim;
+                    let sw1_qs = format!("{p}.shared_experts.w1.qscale_weight");
+                    let qs_sw1 = dir.try_upload_stacked_qscale(
+                        &self.backend,
+                        &[(&sw1_qs, [u64::from(eh), blocks_k])],
+                    )?;
+                    m.mx8_shared_w1 = Some(Mxfp8Weight::quantize(
+                        &self.backend,
+                        tag,
+                        m.shared_w1.view(),
+                        qs_sw1.as_ref().map(DeviceBuffer::view),
+                        d,
+                        eh,
+                    )?);
+                    let sw2_qs = format!("{p}.shared_experts.w2.qscale_weight");
+                    let qs_sw2 = dir.try_upload_stacked_qscale(
+                        &self.backend,
+                        &[(&sw2_qs, [d64, u64::from(eh) / 32])],
+                    )?;
+                    m.mx8_shared_w2 = Some(Mxfp8Weight::quantize(
+                        &self.backend,
+                        tag,
+                        m.shared_w2.view(),
+                        qs_sw2.as_ref().map(DeviceBuffer::view),
+                        eh,
+                        d,
+                    )?);
+                }
+                MtpFfnWeights::Dense(df) => {
+                    let h = self.cfg.hidden_dim;
+                    df.mx8_w1 = Some(Mxfp8Weight::quantize(
+                        &self.backend,
+                        tag,
+                        df.w1.view(),
+                        None,
+                        d,
+                        h,
+                    )?);
+                    df.mx8_w2 = Some(Mxfp8Weight::quantize(
+                        &self.backend,
+                        tag,
+                        df.w2.view(),
+                        None,
+                        h,
+                        d,
+                    )?);
+                }
+            }
+        }
+        self.backend.sync()?;
+        Ok(())
+    }
+
     fn mtp_linear(
         &self,
         args: LinearArgs,
@@ -570,7 +864,22 @@ impl NemoChonkMtpDrafter {
         w: DeviceView<'_>,
         out: DeviceView<'_>,
     ) -> CoreResult<()> {
-        if args.rows <= 4 && self.caps.linear_v8 {
+        self.mtp_linear_opt_mx8(args, x, w, None, out)
+    }
+
+    fn mtp_linear_opt_mx8(
+        &self,
+        args: LinearArgs,
+        x: DeviceView<'_>,
+        w: DeviceView<'_>,
+        mx8: Option<&Mxfp8Weight>,
+        out: DeviceView<'_>,
+    ) -> CoreResult<()> {
+        if args.rows <= ops::V8_BATCH_MAX_ROWS
+            && let Some(mw) = mx8
+        {
+            ops::linear_mxfp8(self.backend.as_ref(), args, x, mw, out)
+        } else if args.rows <= 4 && self.caps.linear_v8 {
             ops::linear_bf16_v8(self.backend.as_ref(), args, x, w, out)
         } else {
             ops::linear_bf16(
@@ -949,11 +1258,65 @@ impl NemoChonkMtpDrafter {
 
         let kv_cap = self.ensure_session_kv(desc.session, start_pos + effective_depth)?;
 
-        // Fast zero-mid-sync GPU-chained draft path using the 2-bit draft LM head
+        // Fast zero-mid-sync GPU-chained PCA-256 greedy draft path (higher acceptance
+        // and lower bandwidth than 1-bit Q2 screening!).
+        if desc.hint.sampling.is_greedy()
+            && self.caps.pca_block_verify
+            && let Some(pca) = desc.pca_head
+        {
+            let step_one = [shiso_core::model::BlockStep {
+                session: desc.session,
+                first: desc.first,
+                hint: desc.hint,
+                proposal: &[],
+            }];
+            let pos_one = [start_pos];
+            let drafted = self.draft_pca_to_window(&DraftPcaWindowDesc {
+                steps: &step_one,
+                positions: &pos_one,
+                depth: effective_depth,
+                draft_temp_scale: 1.0,
+                tok_embeddings: desc.tok_embeddings,
+                lm_head: desc.lm_head,
+                lm_mx8: desc.lm_mx8,
+                pca_head: pca,
+                suppressed_mask: desc.suppressed_mask,
+            })?;
+            if drafted > 0 {
+                let win_view = self.pca_verify_window_view()?;
+                let out_bytes = u64::from(drafted) * 4;
+                let mut tok_bytes = vec![0u8; (drafted as usize) * 4];
+                self.backend.copy_d2h(win_view.slice(4, out_bytes)?, &mut tok_bytes)?;
+                let raw_drafts: &[u32] = cast_slice(&tok_bytes);
+                let mut drafts = Vec::with_capacity(drafted as usize);
+                for &id in raw_drafts {
+                    if id >= self.cfg.vocab_size {
+                        return Err(CoreError::InvalidValue {
+                            key: "mtp_draft_pick",
+                            value: format!("out-of-range PCA draft pick {id}"),
+                        });
+                    }
+                    drafts.push(TokenId::new(id));
+                }
+                return Ok(drafts);
+            }
+        }
+
+        // Fast zero-mid-sync GPU-chained draft path using the 1-bit draft LM head
         // (and full CUDA Graph capture when sequence fits within `dsa.topk`).
         if self.caps.lm_head_screen
             && let Some(shadows) = desc.lm_shadows
         {
+            // Device data keeps graph replays independent of the request seed.
+            let noise: Vec<_> = (0..effective_depth)
+                .map(|step| draft_noise(desc.hint, start_pos + step))
+                .collect();
+            self.backend.copy_h2d(
+                self.scratch
+                    .draft_noise
+                    .slice(0, u64::from(effective_depth) * 16)?,
+                cast_slice(&noise),
+            )?;
             let first_raw = [desc.first.get()];
             self.backend.copy_h2d(
                 self.scratch.step_tokens.view().slice(0, 4)?,
@@ -1006,7 +1369,6 @@ impl NemoChonkMtpDrafter {
 
             let out_bytes = u64::from(effective_depth) * 4;
             let mut tok_bytes = vec![0u8; (effective_depth as usize) * 4];
-            self.backend.sync()?;
             self.backend.copy_d2h(
                 self.scratch.step_tokens.view().slice(4, out_bytes)?,
                 &mut tok_bytes,
@@ -1155,6 +1517,71 @@ impl NemoChonkMtpDrafter {
 
         let first_depth = eff_depths[0];
         let uniform_depth = eff_depths.iter().all(|&d| d == first_depth);
+
+        // Batched greedy PCA-256 draft path when all sessions share depth and are greedy.
+        let all_greedy = desc
+            .hints
+            .is_none_or(|hs| hs.iter().all(|s| s.hint.sampling.is_greedy()));
+        if uniform_depth
+            && first_depth > 0
+            && n_usize > 1
+            && all_greedy
+            && self.caps.batched_sessions
+            && self.caps.pca_block_verify
+            && let Some(pca) = desc.pca_head
+        {
+            let block_steps: Vec<shiso_core::model::BlockStep<'_>> = desc
+                .sessions
+                .iter()
+                .enumerate()
+                .map(|(i, &(session, first))| shiso_core::model::BlockStep {
+                    session,
+                    first,
+                    hint: desc
+                        .hints
+                        .map_or_else(shiso_core::DraftHint::greedy, |hs| hs[i].hint),
+                    proposal: &[],
+                })
+                .collect();
+            let drafted = self.draft_pca_to_window(&DraftPcaWindowDesc {
+                steps: &block_steps,
+                positions: &start_positions,
+                depth: first_depth,
+                draft_temp_scale: 1.0,
+                tok_embeddings: desc.tok_embeddings,
+                lm_head: desc.lm_head,
+                lm_mx8: desc.lm_mx8,
+                pca_head: pca,
+                suppressed_mask: desc.suppressed_mask,
+            })?;
+            if drafted > 0 {
+                let stride = (drafted + 1) as usize;
+                let total_u32 = n_usize * stride;
+                let win_view = self.pca_verify_window_view()?;
+                let mut raw_win = vec![0u32; total_u32];
+                self.backend.copy_d2h(
+                    win_view.slice(0, (total_u32 * 4) as u64)?,
+                    bytemuck::cast_slice_mut(&mut raw_win),
+                )?;
+                let mut out = Vec::with_capacity(n_usize);
+                for b in 0..n_usize {
+                    let mut drafts = Vec::with_capacity(drafted as usize);
+                    for d in 0..(drafted as usize) {
+                        let id = raw_win[b * stride + 1 + d];
+                        if id >= self.cfg.vocab_size {
+                            return Err(CoreError::InvalidValue {
+                                key: "mtp_draft_pick",
+                                value: format!("out-of-range PCA batch draft pick {id}"),
+                            });
+                        }
+                        drafts.push(TokenId::new(id));
+                    }
+                    out.push(drafts);
+                }
+                return Ok(out);
+            }
+        }
+
         if !uniform_depth
             || first_depth == 0
             || n_usize == 1
@@ -1163,17 +1590,24 @@ impl NemoChonkMtpDrafter {
             || desc.lm_shadows.is_none()
         {
             let mut out = Vec::with_capacity(n_usize);
-            for &(session, first) in desc.sessions {
-                out.push(self.draft_block(&DraftBlockDesc {
-                    session,
-                    first,
-                    depth: desc.depth,
-                    tok_embeddings: desc.tok_embeddings,
-                    lm_head: desc.lm_head,
-                    lm_shadows: desc.lm_shadows,
-                    suppressed: desc.suppressed,
-                    suppressed_mask: desc.suppressed_mask,
-                })?);
+            for (i, &(session, first)) in desc.sessions.iter().enumerate() {
+                out.push(
+                    self.draft_block(&DraftBlockDesc {
+                        hint: desc
+                            .hints
+                            .map_or_else(shiso_core::DraftHint::greedy, |steps| steps[i].hint),
+                        session,
+                        first,
+                        depth: desc.depth,
+                        tok_embeddings: desc.tok_embeddings,
+                        lm_head: desc.lm_head,
+                        lm_mx8: desc.lm_mx8,
+                        lm_shadows: desc.lm_shadows,
+                        pca_head: desc.pca_head,
+                        suppressed: desc.suppressed,
+                        suppressed_mask: desc.suppressed_mask,
+                    })?,
+                );
             }
             return Ok(out);
         }
@@ -1187,6 +1621,22 @@ impl NemoChonkMtpDrafter {
         self.ensure_scratch(n)?;
         self.scratch
             .ensure_batch_cap(&self.backend, &self.mtp, self.weights.layers.len(), n, n)?;
+
+        let mut noise = Vec::new();
+        for step in 0..depth {
+            for (i, &pos) in start_positions.iter().enumerate() {
+                let hint = desc
+                    .hints
+                    .map_or_else(shiso_core::DraftHint::greedy, |steps| steps[i].hint);
+                noise.push(draft_noise(hint, pos + step));
+            }
+        }
+        self.backend.copy_h2d(
+            self.scratch
+                .draft_noise
+                .slice(0, u64::from(depth) * u64::from(n) * 16)?,
+            cast_slice(&noise),
+        )?;
 
         // Pack MTP KV + indexer K pointers for all layers and all `n` sessions in one call.
         let session_ids: Vec<SessionId> = desc.sessions.iter().map(|(s, _)| *s).collect();
@@ -1316,6 +1766,10 @@ impl NemoChonkMtpDrafter {
                     },
                     (step + 1) * n + done,
                     &LmHeadQ1DraftBatchViews {
+                        noise: self
+                            .scratch
+                            .draft_noise
+                            .slice(u64::from(step * n + done) * 16, u64::from(cr) * 16)?,
                         x: x_slice,
                         w_bf16: desc.lm_head,
                         q1: shadows.q2.view(),
@@ -1338,7 +1792,6 @@ impl NemoChonkMtpDrafter {
             .batch_step_tokens
             .as_ref()
             .expect("allocated by ensure_batch_cap");
-        self.backend.sync()?;
         self.backend.copy_d2h(
             step_tokens.slice(u64::from(n) * 4, (total_drafts * 4) as u64)?,
             &mut tok_bytes,
@@ -1725,7 +2178,7 @@ impl NemoChonkMtpDrafter {
                 )?;
             }
         }
-        self.mtp_linear(
+        self.mtp_linear_opt_mx8(
             LinearArgs {
                 rows,
                 in_dim: 2 * d,
@@ -1733,6 +2186,7 @@ impl NemoChonkMtpDrafter {
             },
             self.scratch.fused.view(),
             self.weights.linear.view(),
+            self.weights.mx8_linear.as_ref(),
             self.scratch.residual.view(),
         )?;
 
@@ -1972,19 +2426,34 @@ impl NemoChonkMtpDrafter {
                 let eh = moe_cfg.expert_hidden_dim;
                 let ld = moe_cfg.expert_latent_dim;
                 if forked_moe_side {
-                    ops::linear_bf16_v8_relu2(
-                        self.backend.as_ref(),
-                        LinearRelu2Args {
-                            rows,
-                            in_dim: d,
-                            out_dim: eh,
-                            clamp_scale: self.cfg.clamped_relu2_scale,
-                        },
-                        self.scratch.normed.view(),
-                        moe_w.shared_w1.view(),
-                        self.scratch.ffn_hidden.view(),
-                    )?;
-                    self.mtp_linear(
+                    if let Some(mx8_w1) = &moe_w.mx8_shared_w1 {
+                        ops::linear_mxfp8_relu2(
+                            self.backend.as_ref(),
+                            LinearRelu2Args {
+                                rows,
+                                in_dim: d,
+                                out_dim: eh,
+                                clamp_scale: self.cfg.clamped_relu2_scale,
+                            },
+                            self.scratch.normed.view(),
+                            mx8_w1,
+                            self.scratch.ffn_hidden.view(),
+                        )?;
+                    } else {
+                        ops::linear_bf16_v8_relu2(
+                            self.backend.as_ref(),
+                            LinearRelu2Args {
+                                rows,
+                                in_dim: d,
+                                out_dim: eh,
+                                clamp_scale: self.cfg.clamped_relu2_scale,
+                            },
+                            self.scratch.normed.view(),
+                            moe_w.shared_w1.view(),
+                            self.scratch.ffn_hidden.view(),
+                        )?;
+                    }
+                    self.mtp_linear_opt_mx8(
                         LinearArgs {
                             rows,
                             in_dim: eh,
@@ -1992,6 +2461,7 @@ impl NemoChonkMtpDrafter {
                         },
                         self.scratch.ffn_hidden.view(),
                         moe_w.shared_w2.view(),
+                        moe_w.mx8_shared_w2.as_ref(),
                         self.scratch.ffn_out.view(),
                     )?;
                     self.backend.join()?;
@@ -2283,27 +2753,40 @@ impl NemoChonkMtpDrafter {
         let idx_d = dsa.head_dim;
         let w = &self.weights.layers[layer_idx].attn;
 
-        let fused_qkv = rows <= 4 && self.caps.linear_v8 && need_attn_out;
+        let fused_qkv = rows <= ops::V8_BATCH_MAX_ROWS && self.caps.linear_v8 && need_attn_out;
         if fused_qkv {
-            ops::linear_bf16_split4(
-                self.backend.as_ref(),
-                LinearSplit4Args {
-                    rows,
-                    in_dim: d,
-                    d0: q_dim,
-                    d1: kv_dim,
-                    d2: kv_dim,
-                    d3: idx_d,
-                },
-                self.scratch.normed.view(),
-                w.w_in.view(),
-                &Split4Views {
-                    o0: self.scratch.mqa_q.view(),
-                    o1: self.scratch.mqa_k.view(),
-                    o2: self.scratch.mqa_v.view(),
-                    o3: self.scratch.idx_k.view(),
-                },
-            )?;
+            let split4_args = LinearSplit4Args {
+                rows,
+                in_dim: d,
+                d0: q_dim,
+                d1: kv_dim,
+                d2: kv_dim,
+                d3: idx_d,
+            };
+            let split4_views = Split4Views {
+                o0: self.scratch.mqa_q.view(),
+                o1: self.scratch.mqa_k.view(),
+                o2: self.scratch.mqa_v.view(),
+                o3: self.scratch.idx_k.view(),
+            };
+            if let Some(mx8) = &w.mx8_in {
+                ops::linear_mxfp8_split4(
+                    self.backend.as_ref(),
+                    split4_args,
+                    self.scratch.normed.view(),
+                    mx8,
+                    w.w_in.view(),
+                    &split4_views,
+                )?;
+            } else {
+                ops::linear_bf16_split4(
+                    self.backend.as_ref(),
+                    split4_args,
+                    self.scratch.normed.view(),
+                    w.w_in.view(),
+                    &split4_views,
+                )?;
+            }
         } else {
             self.mtp_linear(
                 LinearArgs {
@@ -2423,7 +2906,7 @@ impl NemoChonkMtpDrafter {
                 w.indexer.q_input_norm_b.view(),
                 self.scratch.idx_q_in.view(),
             )?;
-            self.mtp_linear(
+            self.mtp_linear_opt_mx8(
                 LinearArgs {
                     rows,
                     in_dim: d,
@@ -2431,6 +2914,7 @@ impl NemoChonkMtpDrafter {
                 },
                 self.scratch.idx_q_in.view(),
                 w.indexer.wq_b.view(),
+                w.indexer.mx8_wq_b.as_ref(),
                 self.scratch.idx_q.view(),
             )?;
             self.mtp_linear(
@@ -2583,7 +3067,31 @@ impl NemoChonkMtpDrafter {
                 topk: dsa.topk,
                 scale,
             };
-            if dsa.fp8_kv_cache {
+            if self.caps.mqa_sharedkv && rows <= 4 {
+                ops::mqa_sharedkv_splitk(
+                    self.backend.as_ref(),
+                    MqaSharedKvArgs {
+                        rows,
+                        n_heads: self.cfg.n_heads,
+                        head_dim: self.cfg.head_dim,
+                        pos0: 0,
+                        topk: dsa.topk,
+                        use_pos_dev: 0,
+                        pos_offset: 0,
+                        scale,
+                    },
+                    ops::MqaPositions::Batch(row_meta),
+                    dsa.fp8_kv_cache,
+                    &MqaSplitkViews {
+                        q: self.scratch.mqa_q.view(),
+                        kv_cache: kv_ptrs,
+                        topk_indices: self.scratch.idx_topk.view(),
+                        partial_acc: self.scratch.mqa_splitk_acc.view(),
+                        partial_ml: self.scratch.mqa_splitk_ml.view(),
+                        out: self.scratch.mqa_attn_out.view(),
+                    },
+                )?;
+            } else if dsa.fp8_kv_cache {
                 ops::mqa_fp8_attn_sharedkv_batch(
                     self.backend.as_ref(),
                     attn_args,
@@ -2644,7 +3152,7 @@ impl NemoChonkMtpDrafter {
             }
         }
 
-        self.mtp_linear(
+        self.mtp_linear_opt_mx8(
             LinearArgs {
                 rows,
                 in_dim: q_dim,
@@ -2652,6 +3160,7 @@ impl NemoChonkMtpDrafter {
             },
             self.scratch.mqa_attn_out.view(),
             w.wo.view(),
+            w.mx8_wo.as_ref(),
             self.scratch.mqa_proj_out.view(),
         )
     }
@@ -2723,6 +3232,7 @@ impl NemoChonkMtpDrafter {
                 },
                 step + 1,
                 &LmHeadQ2DraftViews {
+                    noise: self.scratch.draft_noise.slice(u64::from(step) * 16, 16)?,
                     x: self.scratch.step_out_h.view(),
                     w_bf16: desc.lm_head,
                     q2: shadows.q2.view(),
@@ -2736,6 +3246,479 @@ impl NemoChonkMtpDrafter {
             )?;
         }
         Ok(())
+    }
+
+    /// Returns the device view of `verify_window` populated by [`Self::draft_pca_to_window`].
+    pub(crate) fn pca_verify_window_view(&self) -> CoreResult<DeviceView<'_>> {
+        self.scratch
+            .pca_scratch
+            .as_ref()
+            .map(|s| s.verify_window.view())
+            .ok_or(CoreError::Unsupported {
+                what: "PCA verify_window before draft_pca_to_window",
+                backend: "nemochonk",
+            })
+    }
+
+    /// Returns the sparse FP64 draft proposal arena populated by [`Self::draft_pca_to_window`].
+    pub(crate) fn pca_arena(&self) -> CoreResult<&SparseDraftArena> {
+        self.scratch.pca_arena.as_ref().ok_or(CoreError::Unsupported {
+            what: "SparseDraftArena before draft_pca_to_window",
+            backend: "nemochonk",
+        })
+    }
+
+    /// Runs 4-stage PCA-256 draft head on `h_batch[0..n, dim]` (`step_out_h`) for one
+    /// draft step, chunking in groups of `<= 4` lanes and writing drafted tokens directly
+    /// into `verify_window` + `SparseDraftArena`.
+    fn enqueue_pca_head_step(
+        &self,
+        n: u32,
+        desc_offset_count: u32,
+        pca: &PcaDraftHead,
+        lm_head: DeviceView<'_>,
+        lm_mx8: Option<&Mxfp8Weight>,
+        suppressed_mask: Option<DeviceView<'_>>,
+    ) -> CoreResult<()> {
+        let dim = self.cfg.dim;
+        let row_bytes = u64::from(dim) * 4;
+        let k_short = pca.k_short();
+        let has_suppressed = u32::from(suppressed_mask.is_some());
+        let mask_view = suppressed_mask.unwrap_or_else(|| self.scratch.dummy_mask.view());
+        let pca_s = self
+            .scratch
+            .pca_scratch
+            .as_ref()
+            .expect("allocated by ensure_pca_cap");
+        let arena = self
+            .scratch
+            .pca_arena
+            .as_ref()
+            .expect("allocated by ensure_pca_cap");
+
+        let mut b0 = 0u32;
+        while b0 < n {
+            let bc = (n - b0).min(4);
+            let h_sub = self
+                .scratch
+                .step_out_h
+                .slice(u64::from(b0) * row_bytes, u64::from(bc) * row_bytes)?;
+            let proj_sub = pca_s
+                .h_proj
+                .slice(0, u64::from(bc) * u64::from(pca.rank) * 4)?;
+            let ids_sub = pca_s
+                .shortlist_ids
+                .slice(0, u64::from(bc) * u64::from(k_short) * 4)?;
+            let logits_sub = pca_s
+                .shortlist_logits
+                .slice(0, u64::from(bc) * u64::from(k_short) * 4)?;
+            let desc_stride = size_of::<DraftLaneDesc>() as u64;
+            let descs_sub = pca_s.draft_descs.slice(
+                u64::from(desc_offset_count + b0) * desc_stride,
+                u64::from(bc) * desc_stride,
+            )?;
+
+            ops::pca_project_h(
+                self.backend.as_ref(),
+                PcaProjectArgs {
+                    batch: bc,
+                    rank: pca.rank,
+                    dim,
+                },
+                h_sub,
+                pca.v_r.view(),
+                proj_sub,
+            )?;
+
+            ops::pca_shortlist_r256(
+                self.backend.as_ref(),
+                bc,
+                PcaShortlistArgs {
+                    vocab_size: pca.vocab_size,
+                    num_tiles: pca.num_tiles,
+                    strided_tiles: u32::from(pca.strided_tiles),
+                },
+                proj_sub,
+                pca.u_r_fp8.view(),
+                pca.u_r_scale.view(),
+                ids_sub,
+            )?;
+
+            let rerank_args = PcaRerankArgs {
+                k_short,
+                dim,
+                has_suppressed,
+            };
+            if let Some(mx8) = lm_mx8 {
+                ops::pca_rerank_mxfp8(
+                    self.backend.as_ref(),
+                    bc,
+                    rerank_args,
+                    h_sub,
+                    mx8,
+                    mask_view,
+                    ids_sub,
+                    logits_sub,
+                )?;
+            } else {
+                ops::pca_rerank_bf16(
+                    self.backend.as_ref(),
+                    bc,
+                    rerank_args,
+                    h_sub,
+                    lm_head,
+                    mask_view,
+                    ids_sub,
+                    logits_sub,
+                )?;
+            }
+
+            ops::pca_finalize_sparse_draft(
+                self.backend.as_ref(),
+                bc,
+                PcaFinalizeArgs {
+                    k_short,
+                    bitset_u32: arena.bitset_u32,
+                },
+                &PcaFinalizeViews {
+                    shortlist_ids: ids_sub,
+                    shortlist_logits: logits_sub,
+                    descs: descs_sub,
+                    arena_ids: arena.ids.view(),
+                    arena_probs: arena.probs.view(),
+                    arena_counts: arena.counts.view(),
+                    arena_sampled_q: arena.sampled_q.view(),
+                    arena_bitsets: arena.bitsets.view(),
+                    verify_window: pca_s.verify_window.view(),
+                },
+            )?;
+            b0 += bc;
+        }
+        Ok(())
+    }
+
+    fn enqueue_pca_draft_chain_b1(
+        &mut self,
+        desc: &DraftPcaWindowDesc<'_>,
+        session: SessionId,
+        start_pos: u32,
+        kv_cap: u32,
+        depth: u32,
+        use_pos_dev: bool,
+    ) -> CoreResult<()> {
+        let dim = self.cfg.dim;
+        let row_bytes = u64::from(dim) * 4;
+        for step in 0..depth {
+            let win_tok = self
+                .scratch
+                .pca_scratch
+                .as_ref()
+                .expect("allocated")
+                .verify_window
+                .slice(u64::from(step) * 4, 4)?;
+            ops::embed_f32(
+                self.backend.as_ref(),
+                EmbedF32Args {
+                    rows: 1,
+                    hidden: dim,
+                },
+                win_tok,
+                desc.tok_embeddings,
+                self.scratch.step_embed.view(),
+            )?;
+            if step == 0 {
+                let pending_view = self
+                    .sessions
+                    .get(&session)
+                    .ok_or(CoreError::UnknownSession(session))?
+                    .pending_h
+                    .view();
+                self.backend.copy_d2d(
+                    self.scratch.step_hidden.view().slice(0, row_bytes)?,
+                    pending_view.slice(0, row_bytes)?,
+                )?;
+            } else {
+                self.backend.copy_d2d(
+                    self.scratch.step_hidden.view().slice(0, row_bytes)?,
+                    self.scratch.step_out_h.view().slice(0, row_bytes)?,
+                )?;
+            }
+            self.run_forward_core(MtpStepWindow {
+                session,
+                rows: 1,
+                pos0: start_pos + step,
+                kv_cap,
+                single_step: true,
+                use_pos_dev,
+                pos_offset: step,
+            })?;
+            self.enqueue_pca_head_step(
+                1,
+                step,
+                desc.pca_head,
+                desc.lm_head,
+                desc.lm_mx8,
+                desc.suppressed_mask,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Runs `depth` sequential MTP + PCA-256 draft steps across `desc.steps` (`B >= 1`)
+    /// directly into `verify_window[B * (depth + 1)]` and `SparseDraftArena` with ZERO
+    /// host syncs. Returns `0` without mutating sessions if uniform drafting cannot run.
+    pub(crate) fn draft_pca_to_window(&mut self, desc: &DraftPcaWindowDesc<'_>) -> CoreResult<u32> {
+        let n_usize = desc.steps.len();
+        if n_usize == 0 || !self.caps.pca_block_verify {
+            return Ok(0);
+        }
+        let n = u32::try_from(n_usize).map_err(|_| CoreError::InvalidValue {
+            key: "sessions",
+            value: "batch exceeds u32".to_owned(),
+        })?;
+        if n > 1 && !self.caps.batched_sessions {
+            return Ok(0);
+        }
+
+        let mut start_positions = Vec::with_capacity(n_usize);
+        let mut eff_depths = Vec::with_capacity(n_usize);
+        for st in desc.steps {
+            let s = self
+                .sessions
+                .get(&st.session)
+                .ok_or(CoreError::UnknownSession(st.session))?;
+            if !s.has_pending_h {
+                return Err(CoreError::Unsupported {
+                    what: "MTP draft before prefill",
+                    backend: "nemochonk",
+                });
+            }
+            let target_pos = s.pos + 1;
+            let room = s.max_kv_cap.saturating_sub(target_pos + 1);
+            let eff = desc.depth.min(self.mtp.depth).min(room);
+            start_positions.push(s.pos);
+            eff_depths.push(eff);
+        }
+        let depth = eff_depths[0];
+        if depth == 0 || !eff_depths.iter().all(|&d| d == depth) {
+            return Ok(0);
+        }
+
+        let mut kv_caps = Vec::with_capacity(n_usize);
+        for (st, &start_pos) in desc.steps.iter().zip(&start_positions) {
+            kv_caps.push(self.ensure_session_kv(st.session, start_pos + depth)?);
+        }
+        self.ensure_scratch(n)?;
+        if n > 1 {
+            self.scratch
+                .ensure_batch_cap(&self.backend, &self.mtp, self.weights.layers.len(), n, n)?;
+        }
+        let reallocated = self.scratch.ensure_pca_cap(
+            &self.backend,
+            n,
+            depth,
+            self.cfg.vocab_size,
+            desc.pca_head.rank,
+            desc.pca_head.k_short(),
+        )?;
+        if reallocated && let Some(graphs) = self.backend.as_graph() {
+            graphs.invalidate_all();
+        }
+
+        let stride = depth + 1;
+        let mut init_win = vec![0u32; (n * stride) as usize];
+        for (b, st) in desc.steps.iter().enumerate() {
+            init_win[b * (stride as usize)] = st.first.get();
+        }
+        let mut lane_descs = Vec::with_capacity((depth * n) as usize);
+        for step in 0..depth {
+            for (b, st) in desc.steps.iter().enumerate() {
+                let p = st.hint.sampling;
+                let greedy = p.is_greedy() || p.temperature <= 1e-6;
+                let temp = if greedy {
+                    0.0
+                } else {
+                    (p.temperature * desc.draft_temp_scale).max(1e-4)
+                };
+                let b_u32 = b as u32;
+                lane_descs.push(DraftLaneDesc {
+                    rng_key: st.hint.key,
+                    rng_step: u64::from(desc.positions[b]),
+                    temperature: temp,
+                    min_p: p.min_p,
+                    prop_slot: if greedy { -1 } else { (b_u32 * depth + step) as i32 },
+                    out_win_idx: b_u32 * stride + step + 1,
+                    logical_lane: b_u32,
+                    draft_depth: step,
+                    greedy: u32::from(greedy),
+                    _pad: 0,
+                });
+            }
+        }
+        {
+            let pca_s = self
+                .scratch
+                .pca_scratch
+                .as_ref()
+                .expect("allocated by ensure_pca_cap");
+            self.backend.copy_h2d(
+                pca_s.verify_window.slice(0, u64::from(n * stride) * 4)?,
+                cast_slice(&init_win),
+            )?;
+            self.backend.copy_h2d(
+                pca_s.draft_descs.slice(
+                    0,
+                    (lane_descs.len() * size_of::<DraftLaneDesc>()) as u64,
+                )?,
+                cast_slice(&lane_descs),
+            )?;
+        }
+
+        if n == 1 {
+            let session = desc.steps[0].session;
+            let start_pos = start_positions[0];
+            let kv_cap = kv_caps[0];
+            let can_graph = !self.has_streaming_bank
+                && self.caps.mqa_sharedkv
+                && self.cfg.n_heads == 16
+                && self.cfg.head_dim == 256
+                && start_pos + depth <= self.mtp.dsa.topk
+                && self.backend.as_graph().is_some();
+            if can_graph {
+                let pos_raw = [start_pos];
+                self.backend.copy_h2d(
+                    self.scratch.pos_dev.view().slice(0, 4)?,
+                    cast_slice(&pos_raw),
+                )?;
+                let key = GraphKey::new(
+                    (1u64 << 62)
+                        | ((session.get().get() & 0xFFFF_FFFF_FFFF) << 16)
+                        | (u64::from(depth) << 8)
+                        | (u64::from(desc.lm_mx8.is_some()) << 1)
+                        | u64::from(desc.suppressed_mask.is_some()),
+                );
+                let backend_arc = Arc::clone(&self.backend);
+                let graphs = backend_arc.as_graph().expect("checked above");
+                if !graphs.replay(key)? {
+                    let guard = graphs.capture(key)?;
+                    self.enqueue_pca_draft_chain_b1(desc, session, start_pos, kv_cap, depth, true)?;
+                    guard.finish()?;
+                    let _ = graphs.replay(key)?;
+                }
+            } else {
+                self.enqueue_pca_draft_chain_b1(desc, session, start_pos, kv_cap, depth, false)?;
+            }
+            if let Some(sess) = self.sessions.get_mut(&session) {
+                sess.pos = start_pos + 1;
+            }
+            return Ok(depth);
+        }
+
+        let session_ids: Vec<SessionId> = desc.steps.iter().map(|st| st.session).collect();
+        self.pack_layer_ptrs(&session_ids)?;
+        let dim = self.cfg.dim;
+        let row_bytes = u64::from(dim) * 4;
+
+        for step in 0..depth {
+            let mut row_meta_host = Vec::with_capacity(n_usize);
+            for s_idx in 0..n_usize {
+                row_meta_host.push(BatchRowMeta {
+                    sess_idx: s_idx as u32,
+                    pos: start_positions[s_idx] + step,
+                    kv_cap: kv_caps[s_idx],
+                    row_in_sess: 0,
+                });
+            }
+            let row_meta_buf = self
+                .scratch
+                .batch_row_meta
+                .as_ref()
+                .expect("allocated by ensure_batch_cap");
+            self.backend.copy_h2d(
+                row_meta_buf.slice(0, (n_usize * size_of::<BatchRowMeta>()) as u64)?,
+                cast_slice(&row_meta_host),
+            )?;
+
+            let tok_in = self
+                .scratch
+                .batch_step_tokens
+                .as_ref()
+                .expect("allocated")
+                .slice(0, u64::from(n) * 4)?;
+            let win_view = self
+                .scratch
+                .pca_scratch
+                .as_ref()
+                .expect("allocated")
+                .verify_window
+                .view();
+            ops::gather_strided_u32(
+                self.backend.as_ref(),
+                GatherStridedU32Args {
+                    count: n,
+                    stride,
+                    offset: step,
+                },
+                win_view,
+                tok_in,
+            )?;
+            ops::embed_f32(
+                self.backend.as_ref(),
+                EmbedF32Args {
+                    rows: n,
+                    hidden: dim,
+                },
+                tok_in,
+                desc.tok_embeddings,
+                self.scratch.step_embed.view(),
+            )?;
+
+            if step == 0 {
+                for (s_idx, st) in desc.steps.iter().enumerate() {
+                    let pending_view = self
+                        .sessions
+                        .get(&st.session)
+                        .ok_or(CoreError::UnknownSession(st.session))?
+                        .pending_h
+                        .view();
+                    self.backend.copy_d2d(
+                        self.scratch
+                            .step_hidden
+                            .view()
+                            .slice((s_idx as u64) * row_bytes, row_bytes)?,
+                        pending_view.slice(0, row_bytes)?,
+                    )?;
+                }
+            } else {
+                self.backend.copy_d2d(
+                    self.scratch
+                        .step_hidden
+                        .view()
+                        .slice(0, u64::from(n) * row_bytes)?,
+                    self.scratch
+                        .step_out_h
+                        .view()
+                        .slice(0, u64::from(n) * row_bytes)?,
+                )?;
+            }
+
+            self.run_forward_batched(&session_ids, &row_meta_host, true)?;
+            self.enqueue_pca_head_step(
+                n,
+                step * n,
+                desc.pca_head,
+                desc.lm_head,
+                desc.lm_mx8,
+                desc.suppressed_mask,
+            )?;
+        }
+
+        for (st, &start_pos) in desc.steps.iter().zip(&start_positions) {
+            if let Some(sess) = self.sessions.get_mut(&st.session) {
+                sess.pos = start_pos + 1;
+            }
+        }
+        Ok(depth)
     }
 
     fn run_single_draft_step(
@@ -2923,7 +3906,7 @@ impl NemoChonkMtpDrafter {
                 )?;
             }
         }
-        self.mtp_linear(
+        self.mtp_linear_opt_mx8(
             LinearArgs {
                 rows,
                 in_dim: 2 * d,
@@ -2931,6 +3914,7 @@ impl NemoChonkMtpDrafter {
             },
             self.scratch.fused.view(),
             self.weights.linear.view(),
+            self.weights.mx8_linear.as_ref(),
             self.scratch.residual.view(),
         )?;
 
@@ -3177,19 +4161,34 @@ impl NemoChonkMtpDrafter {
                 let eh = moe_cfg.expert_hidden_dim;
                 let ld = moe_cfg.expert_latent_dim;
                 if forked_moe_side {
-                    ops::linear_bf16_v8_relu2(
-                        self.backend.as_ref(),
-                        LinearRelu2Args {
-                            rows,
-                            in_dim: d,
-                            out_dim: eh,
-                            clamp_scale: self.cfg.clamped_relu2_scale,
-                        },
-                        self.scratch.normed.view(),
-                        moe_w.shared_w1.view(),
-                        self.scratch.ffn_hidden.view(),
-                    )?;
-                    self.mtp_linear(
+                    if let Some(mx8_w1) = &moe_w.mx8_shared_w1 {
+                        ops::linear_mxfp8_relu2(
+                            self.backend.as_ref(),
+                            LinearRelu2Args {
+                                rows,
+                                in_dim: d,
+                                out_dim: eh,
+                                clamp_scale: self.cfg.clamped_relu2_scale,
+                            },
+                            self.scratch.normed.view(),
+                            mx8_w1,
+                            self.scratch.ffn_hidden.view(),
+                        )?;
+                    } else {
+                        ops::linear_bf16_v8_relu2(
+                            self.backend.as_ref(),
+                            LinearRelu2Args {
+                                rows,
+                                in_dim: d,
+                                out_dim: eh,
+                                clamp_scale: self.cfg.clamped_relu2_scale,
+                            },
+                            self.scratch.normed.view(),
+                            moe_w.shared_w1.view(),
+                            self.scratch.ffn_hidden.view(),
+                        )?;
+                    }
+                    self.mtp_linear_opt_mx8(
                         LinearArgs {
                             rows,
                             in_dim: eh,
@@ -3197,6 +4196,7 @@ impl NemoChonkMtpDrafter {
                         },
                         self.scratch.ffn_hidden.view(),
                         moe_w.shared_w2.view(),
+                        moe_w.mx8_shared_w2.as_ref(),
                         self.scratch.ffn_out.view(),
                     )?;
                     self.backend.join()?;
@@ -3545,27 +4545,40 @@ impl NemoChonkMtpDrafter {
         let w = &self.weights.layers[layer_idx].attn;
 
         // Project Q/K/V/idx_k (fused 4-way launch on decode when Q is also needed).
-        let fused_qkv = rows <= 4 && self.caps.linear_v8 && need_attn_out;
+        let fused_qkv = rows <= ops::V8_BATCH_MAX_ROWS && self.caps.linear_v8 && need_attn_out;
         if fused_qkv {
-            ops::linear_bf16_split4(
-                self.backend.as_ref(),
-                LinearSplit4Args {
-                    rows,
-                    in_dim: d,
-                    d0: q_dim,
-                    d1: kv_dim,
-                    d2: kv_dim,
-                    d3: idx_d,
-                },
-                self.scratch.normed.view(),
-                w.w_in.view(),
-                &Split4Views {
-                    o0: self.scratch.mqa_q.view(),
-                    o1: self.scratch.mqa_k.view(),
-                    o2: self.scratch.mqa_v.view(),
-                    o3: self.scratch.idx_k.view(),
-                },
-            )?;
+            let split4_args = LinearSplit4Args {
+                rows,
+                in_dim: d,
+                d0: q_dim,
+                d1: kv_dim,
+                d2: kv_dim,
+                d3: idx_d,
+            };
+            let split4_views = Split4Views {
+                o0: self.scratch.mqa_q.view(),
+                o1: self.scratch.mqa_k.view(),
+                o2: self.scratch.mqa_v.view(),
+                o3: self.scratch.idx_k.view(),
+            };
+            if let Some(mx8) = &w.mx8_in {
+                ops::linear_mxfp8_split4(
+                    self.backend.as_ref(),
+                    split4_args,
+                    self.scratch.normed.view(),
+                    mx8,
+                    w.w_in.view(),
+                    &split4_views,
+                )?;
+            } else {
+                ops::linear_bf16_split4(
+                    self.backend.as_ref(),
+                    split4_args,
+                    self.scratch.normed.view(),
+                    w.w_in.view(),
+                    &split4_views,
+                )?;
+            }
         } else {
             self.mtp_linear(
                 LinearArgs {
@@ -3729,7 +4742,7 @@ impl NemoChonkMtpDrafter {
                 w.indexer.q_input_norm_b.view(),
                 self.scratch.idx_q_in.view(),
             )?;
-            self.mtp_linear(
+            self.mtp_linear_opt_mx8(
                 LinearArgs {
                     rows,
                     in_dim: d,
@@ -3737,6 +4750,7 @@ impl NemoChonkMtpDrafter {
                 },
                 self.scratch.idx_q_in.view(),
                 w.indexer.wq_b.view(),
+                w.indexer.mx8_wq_b.as_ref(),
                 self.scratch.idx_q.view(),
             )?;
             self.mtp_linear(
@@ -3871,27 +4885,20 @@ impl NemoChonkMtpDrafter {
                 pos_offset,
                 scale,
             };
-            if dsa.fp8_kv_cache {
-                ops::mqa_fp8_attn_sharedkv(
-                    self.backend.as_ref(),
-                    shared_args,
-                    self.scratch.mqa_q.view(),
-                    kv_view,
-                    self.scratch.idx_topk.view(),
-                    self.scratch.pos_dev.view(),
-                    self.scratch.mqa_attn_out.view(),
-                )?;
-            } else {
-                ops::mqa_bf16_attn_sharedkv(
-                    self.backend.as_ref(),
-                    shared_args,
-                    self.scratch.mqa_q.view(),
-                    kv_view,
-                    self.scratch.idx_topk.view(),
-                    self.scratch.pos_dev.view(),
-                    self.scratch.mqa_attn_out.view(),
-                )?;
-            }
+            ops::mqa_sharedkv_splitk(
+                self.backend.as_ref(),
+                shared_args,
+                ops::MqaPositions::Single(self.scratch.pos_dev.view()),
+                dsa.fp8_kv_cache,
+                &MqaSplitkViews {
+                    q: self.scratch.mqa_q.view(),
+                    kv_cache: kv_view,
+                    topk_indices: self.scratch.idx_topk.view(),
+                    partial_acc: self.scratch.mqa_splitk_acc.view(),
+                    partial_ml: self.scratch.mqa_splitk_ml.view(),
+                    out: self.scratch.mqa_attn_out.view(),
+                },
+            )?;
         } else if rows <= 4 && max_keys >= 256 {
             let split_args = MqaAttnSplitkArgs {
                 rows,
@@ -3945,7 +4952,7 @@ impl NemoChonkMtpDrafter {
             }
         }
 
-        self.mtp_linear(
+        self.mtp_linear_opt_mx8(
             LinearArgs {
                 rows,
                 in_dim: q_dim,
@@ -3953,6 +4960,7 @@ impl NemoChonkMtpDrafter {
             },
             self.scratch.mqa_attn_out.view(),
             w.wo.view(),
+            w.mx8_wo.as_ref(),
             self.scratch.mqa_proj_out.view(),
         )?;
         Ok(())
@@ -4010,13 +5018,14 @@ fn load_mtp_layer(
             StDType::Bf16,
             &[d],
         )?,
-        wq_b: dir.upload(
-            backend,
-            tag,
-            &format!("{p}.attention.indexer.wq_b.weight"),
-            StDType::Bf16,
-            &[idx_h * idx_d, d],
-        )?,
+                wq_b: dir.upload(
+                    backend,
+                    tag,
+                    &format!("{p}.attention.indexer.wq_b.weight"),
+                    StDType::Bf16,
+                    &[idx_h * idx_d, d],
+                )?,
+                mx8_wq_b: None,
         k_norm_w: dir.upload(
             backend,
             tag,
@@ -4056,6 +5065,7 @@ fn load_mtp_layer(
     )?;
     let attn = SparseMqaWeights {
         w_in,
+        mx8_in: None,
         w_in_slices: compute_bf16_slices([q_dim, kv_dim, kv_dim, idx_d], d),
         wo: dir.upload(
             backend,
@@ -4064,6 +5074,7 @@ fn load_mtp_layer(
             StDType::Bf16,
             &[d, q_dim],
         )?,
+        mx8_wo: None,
         indexer,
     };
     let ffn_norm = dir.upload(
@@ -4202,7 +5213,9 @@ fn load_mtp_layer(
             routed_expert_norm,
             up_proj,
             shared_w1,
+            mx8_shared_w1: None,
             shared_w2,
+            mx8_shared_w2: None,
             bank,
         }))
     } else {
@@ -4221,7 +5234,12 @@ fn load_mtp_layer(
             StDType::Bf16,
             &[d, h],
         )?;
-        MtpFfnWeights::Dense(DenseFfnWeights { w1, w2 })
+        MtpFfnWeights::Dense(DenseFfnWeights {
+            w1,
+            mx8_w1: None,
+            w2,
+            mx8_w2: None,
+        })
     };
 
     Ok(MtpLayerWeights {

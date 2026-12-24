@@ -267,6 +267,8 @@ impl BlobLayout {
 /// Configuration descriptor folded into [`PathLayout`] and `DiskConfig::numerics`.
 #[derive(Debug, Clone)]
 pub(crate) struct CacheIdentityDesc {
+    pub(crate) int8_decode: bool,
+    pub(crate) mxfp8_decode: bool,
     pub(crate) ctx: u32,
     pub(crate) max_pass_rows: u32,
     pub(crate) spec_k: u32,
@@ -310,18 +312,23 @@ impl CacheIdentityDesc {
     /// dtype, and compaction/fast-path kernel selections.
     #[must_use]
     pub(crate) fn disk_numerics(&self) -> String {
-        format!(
-            "{}|ckpt={}|chunk={}|spec={}|mtp_fp8={}|compact={}|pf={}|lv8={}|lm={}",
+        let mut s = format!(
+            "{}|ckpt={}|chunk={}|spec={}|mtp_fp8={}|compact={}|i8={}|pf={}|lv8={}|lm={}",
             self.backend_numerics,
             self.checkpoint_fingerprint,
             self.max_pass_rows,
             self.spec_k,
             u8::from(self.mtp_fp8_kv),
             u8::from(self.compact_moe),
+            u8::from(self.int8_decode),
             u8::from(self.caps.prefill_fast),
             u8::from(self.caps.linear_v8),
             u8::from(self.caps.lm_head_screen),
-        )
+        );
+        if self.mxfp8_decode {
+            s.push_str("|mx8=1");
+        }
+        s
     }
 }
 
@@ -775,6 +782,8 @@ mod tests {
         let base_id = CacheIdentityDesc {
             ctx: 512,
             max_pass_rows: 2048,
+            int8_decode: false,
+            mxfp8_decode: false,
             spec_k: 0,
             mtp_fp8_kv: false,
             compact_moe: true,
@@ -870,6 +879,10 @@ mod tests {
         // 3. Configuration isolation: changing checkpoint_fingerprint, ctx, spec_k,
         //    or compact_moe must NEVER reuse the entry written under `base_id`.
         for variant in [
+            CacheIdentityDesc {
+                int8_decode: true,
+                ..base_id.clone()
+            },
             CacheIdentityDesc {
                 checkpoint_fingerprint: "ckpt_fp_b".to_owned(),
                 ..base_id.clone()

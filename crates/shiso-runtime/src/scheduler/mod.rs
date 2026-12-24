@@ -1562,6 +1562,14 @@ impl Coordinator {
         if let [only] = rows
             && self.speculative(*only)
         {
+            if !self.greedy(*only) {
+                if self.speculate_sampled_step(rows) {
+                    return;
+                }
+                if self.two_phase_batch_step(rows) {
+                    return;
+                }
+            }
             self.speculative_step(*only);
             return;
         }
@@ -1574,6 +1582,8 @@ impl Coordinator {
             // opportunistic mode, speculative batching runs for all members.
             if rows.iter().all(|at| self.greedy(*at)) {
                 self.speculative_batch_step(rows);
+            } else if self.speculate_sampled_step(rows) {
+                // Every member drafted & verified losslessly on GPU in 1 sync.
             } else if self.two_phase_batch_step(rows) {
                 // Every member chose its own tokens over one shared verify.
             } else if !self.cfg.mtp_exact_sampling {
@@ -1770,7 +1780,7 @@ impl Coordinator {
         if self.slots.slots().get(at).is_none() {
             return;
         }
-        let accepted = self.choose_over_block(at, &mut block);
+        let accepted = self.choose_over_block(at, &mut block, false);
         let settled = match self.model.as_model_mut().spec_mut() {
             Some(spec) => spec.settle_block(step.session, block, accepted),
             None => return,
@@ -1789,6 +1799,7 @@ impl Coordinator {
         &mut self,
         at: usize,
         block: &mut shiso_core::model::VerifiedBlock,
+        certified: bool,
     ) -> u32 {
         let now = self.cfg.clock.now();
         let drafted = u32::try_from(block.drafts.len()).unwrap_or(u32::MAX);
@@ -1820,6 +1831,7 @@ impl Coordinator {
                 }
                 let vocab = block.vocab;
                 let token = match block.tops.get(i) {
+                    Some(top) if certified => slot.choose_candidates(top, vocab, true),
                     Some(top) => slot.choose_top(top, vocab),
                     None => slot.choose(block.row_mut(i)),
                 };
@@ -1828,11 +1840,13 @@ impl Coordinator {
                 // Entering a JSON string can lift the parser's greedy override.
                 // Keep the emitted token as the next input so verification can
                 // recompute its successor with the new sampling parameters.
-                if block
-                    .tops
-                    .get(i + 1)
-                    .is_some_and(|top| !slot.top_covers_draw(top))
-                {
+                if block.tops.get(i + 1).is_some_and(|top| {
+                    if certified {
+                        slot.draws_argmax()
+                    } else {
+                        !slot.top_covers_draw(top)
+                    }
+                }) {
                     break;
                 }
                 if draft == Some(&token) {
@@ -1847,6 +1861,90 @@ impl Coordinator {
         self.stats.speculated(accepted, drafted);
         self.stats.decoded(produced);
         accepted
+    }
+
+    /// One GPU-chained lossless sampled speculative step over `rows` (1..=C).
+    /// Returns `false` without mutating sessions if any row or the model cannot
+    /// run GPU block verification, falling back to [`Self::two_phase_batch_step`].
+    fn speculate_sampled_step(&mut self, rows: &[usize]) -> bool {
+        if rows.is_empty() {
+            return false;
+        }
+        let all_eligible = rows.iter().all(|&at| {
+            self.slots
+                .slots()
+                .get(at)
+                .is_some_and(|s| s.gpu_spec_eligible() || s.draws_argmax())
+        });
+        if !all_eligible {
+            return false;
+        }
+        let mut members = Vec::with_capacity(rows.len());
+        for &at in rows {
+            let Some(step) = self.slots.slots().get(at).and_then(SeqSlot::decode_step) else {
+                continue;
+            };
+            let Some(slot) = self.slots.get_mut(at) else {
+                continue;
+            };
+            let hint = slot.draft_hint();
+            let pos = slot.frontier_len();
+            members.push((at, step, hint, pos));
+        }
+        if members.is_empty() {
+            return true;
+        }
+        let asked: Vec<shiso_core::model::BlockStep<'_>> = members
+            .iter()
+            .map(|(_, step, hint, _)| shiso_core::model::BlockStep {
+                session: step.session,
+                first: step.token,
+                hint: *hint,
+                proposal: &[],
+            })
+            .collect();
+        let positions: Vec<u32> = members.iter().map(|m| m.3).collect();
+        let results = {
+            let Some(spec) = self.model.as_model_mut().spec_mut() else {
+                return false;
+            };
+            match spec.speculate_sampled_batch(&asked, &positions) {
+                Ok(Some(res)) => res,
+                Ok(None) => return false,
+                Err(error) => {
+                    tracing::error!(%error, rows = members.len(), "a GPU sampled speculative step failed");
+                    for (at, ..) in &members {
+                        self.fail_slot(*at, &error, "a GPU sampled speculative step failed");
+                    }
+                    return true;
+                }
+            }
+        };
+        let now = self.cfg.clock.now();
+        for ((at, ..), step) in members.iter().zip(results) {
+            self.stats.speculated(step.accepted, step.drafted);
+            self.stats.decoded(step.produced.len());
+            let Self {
+                slots,
+                vocabulary,
+                stats,
+                stop,
+                ..
+            } = self;
+            let Some(slot) = slots.get_mut(*at) else {
+                continue;
+            };
+            slot.speculated(step.accepted, step.drafted);
+            let mut events = Vec::new();
+            for token in step.produced {
+                if slot.is_done() {
+                    break;
+                }
+                events.extend(slot.accept(token, vocabulary.as_deref(), *stop, now));
+            }
+            send_all(stats, slot, events);
+        }
+        true
     }
 
     /// One two-phase speculative step over several sequences: one pass
@@ -1868,24 +1966,35 @@ impl Coordinator {
             };
             let hint = slot.draft_hint();
             let proposal = slot.scaffold_proposal(self.vocabulary.as_deref());
-            members.push((at, step, hint, proposal));
+            members.push((at, step, hint, proposal, slot.frontier_len()));
         }
         if members.is_empty() {
             return true;
         }
         let asked = members
             .iter()
-            .map(|(_, step, hint, proposal)| shiso_core::model::BlockStep {
-                session: step.session,
-                first: step.token,
-                hint: *hint,
-                proposal: proposal.as_slice(),
-            })
+            .map(
+                |(_, step, hint, proposal, _)| shiso_core::model::BlockStep {
+                    session: step.session,
+                    first: step.token,
+                    hint: *hint,
+                    proposal: proposal.as_slice(),
+                },
+            )
             .collect::<Vec<_>>();
-        let verified = match self.model.as_model_mut().spec_mut() {
-            Some(spec) => spec.verify_blocks(&asked),
-            None => return false,
+        let Some(spec) = self.model.as_model_mut().spec_mut() else {
+            return false;
         };
+        let mut certified = false;
+        let mut verified = Ok(None);
+        if asked.iter().all(|step| !step.hint.sampling.is_greedy()) {
+            let positions: Vec<_> = members.iter().map(|member| member.4).collect();
+            verified = spec.verify_keyed_blocks(&asked, &positions);
+            certified = matches!(verified, Ok(Some(_)));
+        }
+        if matches!(verified, Ok(None)) && asked.len() > 1 {
+            verified = spec.verify_blocks(&asked);
+        }
         let blocks = match verified {
             Ok(Some(blocks)) => blocks,
             Ok(None) => return false,
@@ -1899,7 +2008,7 @@ impl Coordinator {
         };
         let mut kept = Vec::with_capacity(members.len());
         for ((at, step, ..), mut block) in members.iter().zip(blocks) {
-            let accepted = self.choose_over_block(*at, &mut block);
+            let accepted = self.choose_over_block(*at, &mut block, certified);
             kept.push(shiso_core::model::KeptDrafts {
                 session: step.session,
                 accepted,
