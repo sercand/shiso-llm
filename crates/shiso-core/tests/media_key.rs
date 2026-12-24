@@ -80,3 +80,19 @@ fn a_span_past_the_path_or_out_of_order_is_refused() {
     ];
     MediaKey::new(&two, &backwards).expect_err("out of order");
 }
+
+#[test]
+fn a_grid_broken_span_tracks_its_full_interleaved_token_length() {
+    let text = TokenId::new(11);
+    // 2x2 grid with row_break + image_end occupies 2 * (2 + 1) = 6 tokens.
+    let mut path = vec![text, text];
+    path.extend(run(digest(9), 6));
+    path.push(text);
+    let spans = [MediaSpan::with_len(2, VisionGrid::new(1, 2, 2), 6)];
+    let key = MediaKey::new(&path, &spans).expect("a well-formed grid-broken key");
+    assert_eq!(key.spans()[0].len(), 6);
+    assert_eq!(key.spans()[0].end(), 8);
+    assert!(key.spans()[0].splits(7));
+    assert!(!key.spans()[0].splits(2));
+    assert!(!key.spans()[0].splits(8));
+}

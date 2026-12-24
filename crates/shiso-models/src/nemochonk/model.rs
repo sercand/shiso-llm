@@ -9287,6 +9287,16 @@ impl NemoChonkModel {
                 offsets.push(h_usize - base_pos);
             }
         }
+        if let Some(mk) = sess.media_key.as_ref() {
+            for span in &mk.spans {
+                for boundary in [span.start(), span.end()] {
+                    let b_usize = usize::try_from(boundary).unwrap_or(usize::MAX);
+                    if b_usize > base_pos && b_usize < end_pos && sess.keyed_at(boundary) {
+                        offsets.push(b_usize - base_pos);
+                    }
+                }
+            }
+        }
         if branch > base_pos && branch < end_pos {
             let branch_u32 = u32::try_from(branch).unwrap_or(u32::MAX);
             if sess.keyed_at(branch_u32) {
@@ -10083,15 +10093,22 @@ impl MediaModel for NemoChonkModel {
         let d = self.config.dim;
         let num_streams = self.config.wide_residual.num_residuals;
         let row_bytes = u64::from(d) * 4;
-        // The embedding grid uses one Y block per token. Bound it by the
-        // same pass size as the transformer, even for very long media prompts.
+        // Split at interior hint / media-span / branch boundaries (matching
+        // `prefill_with_boundaries`) and cap each pass at `MAX_PASS_ROWS` so
+        // system prompts before an image and images themselves are checkpointed
+        // for subsequent requests and multi-turn reuse.
+        let boundaries = self.interior_boundaries(session, tokens)?;
         self.ensure_scratch(rows.min(MAX_PASS_ROWS))?;
         let mut pads = pad_positions.into_iter().enumerate().peekable();
-        let mut done = 0u32;
-        while done < rows {
-            let pass = (rows - done).min(MAX_PASS_ROWS);
-            let end = (done + pass) as usize;
-            let raw_ids: Vec<u32> = tokens[done as usize..end].iter().map(|t| t.get()).collect();
+        let mut done = 0usize;
+        let total = tokens.len();
+        while done < total {
+            let next_b = boundaries.iter().copied().find(|&b| b > done);
+            let limit = next_b.unwrap_or(total);
+            let take = (limit - done).min(MAX_PASS_ROWS as usize);
+            let pass = u32::try_from(take).unwrap_or(MAX_PASS_ROWS);
+            let end = done + take;
+            let raw_ids: Vec<u32> = tokens[done..end].iter().map(|t| t.get()).collect();
             self.backend.copy_h2d(
                 self.scratch.tokens.slice(0, u64::from(pass) * 4)?,
                 cast_slice(&raw_ids),
@@ -10109,7 +10126,7 @@ impl MediaModel for NemoChonkModel {
             // Vision indices span passes, but scratch starts at row zero each time.
             while let Some((src_idx, pos)) = pads.next_if(|&(_, pos)| pos < end) {
                 let src = media.rows().slice(src_idx as u64 * row_bytes, row_bytes)?;
-                let offset = (pos - done as usize) as u64 * row_bytes;
+                let offset = (pos - done) as u64 * row_bytes;
                 self.backend
                     .copy_d2d(self.scratch.embeds_f32.slice(offset, row_bytes)?, src)?;
             }
@@ -10123,22 +10140,29 @@ impl MediaModel for NemoChonkModel {
                 self.scratch.embeds_f32.view(),
                 self.scratch.streams.view(),
             )?;
-            done += pass;
-            let mode = if done == rows {
+            let at_end = end == total;
+            let mode = if at_end {
                 ForwardMode::PrefillLastLogits
             } else {
                 ForwardMode::PrefillNoLogits
             };
             self.forward_already_embedded(session, pass, mode)?;
+            self.append_session_tokens(session, &tokens[done..end])?;
+            if at_end {
+                self.commit_session_span(
+                    session,
+                    CommitBoundary::PromptEnd,
+                    LogitsSource::SingleScratch,
+                )?;
+            } else if next_b == Some(end) {
+                self.commit_session_span(session, CommitBoundary::Shared, LogitsSource::None)?;
+            } else {
+                self.commit_session_span(session, CommitBoundary::Step, LogitsSource::None)?;
+            }
+            done = end;
         }
         self.backend.sync()?;
-        self.append_session_tokens(session, tokens)?;
         let logits_bytes = self.info.logits_row_bytes();
-        self.commit_session_span(
-            session,
-            CommitBoundary::PromptEnd,
-            LogitsSource::SingleScratch,
-        )?;
         Logits::new(
             self.scratch.logits.slice(0, logits_bytes)?,
             1,

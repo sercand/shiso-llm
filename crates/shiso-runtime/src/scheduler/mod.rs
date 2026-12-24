@@ -254,6 +254,8 @@ struct Coordinator {
     /// server with no tower has no media to splice, so the default - neither id
     /// - is the honest value rather than a placeholder.
     pads: PadTokens,
+    /// Optional `(row_break, image_end)` markers interleaved into 2D image grids.
+    image_grid_breaks: Option<(TokenId, TokenId)>,
     model_id: Arc<str>,
     ctx: u32,
     stop: StopTokens,
@@ -432,6 +434,10 @@ fn start(
         (Some(placement), Some(vocabulary)) => vocabulary.media_ids(&placement),
         _ => PadTokens::default(),
     };
+    let image_grid_breaks = match (placement, vocabulary.as_ref()) {
+        (Some(placement), Some(vocabulary)) => vocabulary.image_grid_break_ids(&placement),
+        _ => None,
+    };
     let keyed = model.as_model_mut().spec_mut().is_some();
     let report = report::StatsLog::new(cfg.stats_interval, &stats, cfg.clock.now());
     let coordinator = Coordinator {
@@ -442,6 +448,7 @@ fn start(
         media_cache,
         vocabulary,
         pads,
+        image_grid_breaks,
         model_id,
         ctx,
         stop: info.stop_tokens,
@@ -1058,7 +1065,7 @@ impl Coordinator {
             .as_ref()
             .map_or(1, VisionTower::spatial_merge_size);
         let grids: Vec<VisionGrid> = media.iter().map(|item| item.grid(merge)).collect();
-        media_key(prompt, &grids, digests, self.pads)
+        media_key(prompt, &grids, digests, self.pads, self.image_grid_breaks)
     }
 
     /// Asks the model to file `slot`'s path under its media key, and marks the
@@ -2978,6 +2985,7 @@ fn media_key(
     grids: &[VisionGrid],
     digests: &[MediaDigest],
     pads: PadTokens,
+    image_grid_breaks: Option<(TokenId, TokenId)>,
 ) -> Option<(Vec<TokenId>, Vec<MediaSpan>)> {
     if grids.is_empty() || digests.len() != grids.len() {
         return None;
@@ -2987,14 +2995,51 @@ fn media_key(
     let mut at = 0usize;
     for (grid, digest) in grids.iter().zip(digests) {
         let start = (at..prompt.len()).find(|p| pads.matches(prompt[*p]))?;
-        let end = start.checked_add(usize::try_from(grid.pad_count()).ok()?)?;
-        if !prompt.get(start..end)?.iter().all(|t| pads.matches(*t)) {
-            return None;
-        }
+        let pad_tok = prompt[start];
+        let pad_count = usize::try_from(grid.pad_count()).ok()?;
+        let is_image = Some(pad_tok) == pads.image();
+        let h = usize::try_from(grid.grid_h()).ok()?;
+        let w = usize::try_from(grid.grid_w()).ok()?;
+        let end = if is_image
+            && let Some((row_break, image_end)) = image_grid_breaks
+            && h > 0
+            && w > 0
+            && h.checked_mul(w) == Some(pad_count)
+        {
+            let row_stride = w.checked_add(1)?;
+            let span_len = h.checked_mul(row_stride)?;
+            let end = start.checked_add(span_len)?;
+            let slice = prompt.get(start..end)?;
+            for row in 0..h {
+                let row_start = row * row_stride;
+                if !slice[row_start..row_start + w]
+                    .iter()
+                    .all(|&t| t == pad_tok)
+                {
+                    return None;
+                }
+                let expected_term = if row + 1 < h { row_break } else { image_end };
+                if slice[row_start + w] != expected_term {
+                    return None;
+                }
+            }
+            end
+        } else {
+            let end = start.checked_add(pad_count)?;
+            if !prompt.get(start..end)?.iter().all(|t| pads.matches(*t)) {
+                return None;
+            }
+            end
+        };
+        let span_len = end - start;
         for (k, slot) in path[start..end].iter_mut().enumerate() {
             *slot = digest.key_id(u32::try_from(k).ok()?);
         }
-        spans.push(MediaSpan::new(u32::try_from(start).ok()?, *grid));
+        spans.push(MediaSpan::with_len(
+            u32::try_from(start).ok()?,
+            *grid,
+            u32::try_from(span_len).ok()?,
+        ));
         at = end;
     }
     if prompt[at..].iter().any(|t| pads.matches(*t)) {
