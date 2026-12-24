@@ -394,18 +394,6 @@ pub struct ServeOptions {
         arg(long, env = "SHISO_NO_PACK_HALVES", default_value_t = false)
     )]
     pub no_pack_halves: bool,
-    /// Quantize `NemoChonk` recurrent input projections to INT8 for small
-    /// decode and verification passes. May change generated tokens.
-    #[cfg_attr(
-        feature = "clap",
-        arg(
-            long,
-            env = "SHISO_NEMOCHONK_INT8_DECODE",
-            default_value_t = false,
-            conflicts_with = "no_pack_halves"
-        )
-    )]
-    pub nemochonk_int8_decode: bool,
     /// The draft head: a sidecar weights file beside the checkpoint, or a
     /// block drafter (its GGUF file or its directory), which drafts in place of
     /// a head the checkpoint carries itself.
@@ -1183,7 +1171,6 @@ impl Default for ServeOptions {
             capture_batch: false,
             mtp_exact_sampling: false,
             no_pack_halves: false,
-            nemochonk_int8_decode: false,
             draft_model: None,
             draft_vocab: None,
             vision_cache_mb: DEFAULT_VISION_CACHE_MB,

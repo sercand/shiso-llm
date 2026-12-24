@@ -698,9 +698,7 @@ fn load_nemochonk(
         pool_pages,
         ckpt_slots: opts.kv_ckpt_slots,
     };
-    let packing = if args.nemochonk_int8_decode {
-        DecodePacking::Int8
-    } else if args.no_pack_halves {
+    let packing = if args.no_pack_halves {
         DecodePacking::Original
     } else if std::env::var("SHISO_NEMOCHONK_PACKING")
         .ok()
@@ -777,12 +775,6 @@ pub fn load_model(
     let defaults = FamilyDefaults::for_config(config)?;
     refuse_kv_dtype(args, config)?;
     refuse_clef_mismatch(path, config)?;
-    if args.nemochonk_int8_decode && (args.no_pack_halves || !NemoChonkConfig::describes(config)) {
-        return Err(FactoryError::Load(CoreError::InvalidValue {
-            key: "--nemochonk-int8-decode",
-            value: "requires a NemoChonk checkpoint and conflicts with --no-pack-halves".to_owned(),
-        }));
-    }
 
     // Before any arm, because this is the one speculative question that can be
     // answered from the document alone - and because the answer is a refusal
