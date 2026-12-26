@@ -8768,3 +8768,178 @@ async fn opencode_go_backend_defaults_and_validation() {
     .await;
     assert_eq!(status, 400);
 }
+
+/// Starts a router whose model `m` is served by one `provider_type` backend
+/// at `openai_url`, returning it with a client token.
+async fn router_with_backend(
+    provider_type: &str,
+    openai_url: &str,
+    anthropic_url: Option<&str>,
+) -> (TestRouter, String) {
+    let router = TestRouter::start("").await;
+    let mut backend = serde_json::json!({
+        "name": "b", "provider_type": provider_type, "api_key": "go-key",
+        "base_url": openai_url, "kinds": ["openai"]
+    });
+    if let Some(url) = anthropic_url {
+        backend["anthropic_base_url"] = url.into();
+        backend["kinds"] = serde_json::json!(["openai", "anthropic"]);
+    }
+    let model = serde_json::json!({ "name": "m", "targets": [{ "backend": "b" }] });
+    for (path, body) in [("/admin/backends", backend), ("/admin/models", model)] {
+        let resp = router
+            .client
+            .post(router.url(path))
+            .bearer_auth(&router.admin_token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201, "{path}");
+    }
+    let (token, _) = router.create_token().await;
+    (router, token)
+}
+
+/// Posts each body in turn and returns the value of `header` on every
+/// request the mock received.
+async fn upstream_header_per_request(
+    router: &TestRouter,
+    token: &str,
+    mock: &MockServer,
+    requests: &[(&str, serde_json::Value)],
+    header: &str,
+) -> Vec<String> {
+    for (path, body) in requests {
+        let resp = router
+            .client
+            .post(router.url(path))
+            .bearer_auth(token)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{path}");
+        // Read to the end: a response id is recorded as the body passes by.
+        resp.bytes().await.unwrap();
+    }
+    mock.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            r.headers
+                .get(header)
+                .map_or_else(String::new, |v| v.to_str().unwrap().to_string())
+        })
+        .collect()
+}
+
+fn chat_turns() -> [(&'static str, serde_json::Value); 3] {
+    let chat = "/v1/chat/completions";
+    [
+        (
+            chat,
+            serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        (
+            chat,
+            serde_json::json!({"model": "m", "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "more"}
+            ]}),
+        ),
+        (
+            chat,
+            serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "new"}]}),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn opencode_go_session_is_stable_across_turns() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/openai/v1/chat/completions"))
+        .and(header("authorization", "Bearer go-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "c"})))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/anthropic/v1/messages"))
+        .and(header("x-api-key", "go-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "m"})))
+        .mount(&mock)
+        .await;
+    let (router, token) = router_with_backend(
+        "opencode-go",
+        &format!("{}/openai", mock.uri()),
+        Some(&format!("{}/anthropic", mock.uri())),
+    )
+    .await;
+
+    let mut requests = chat_turns().to_vec();
+    requests.push((
+        "/v1/messages",
+        serde_json::json!({"model": "m", "max_tokens": 5,
+            "messages": [{"role": "user", "content": "hi"}]}),
+    ));
+    let ids =
+        upstream_header_per_request(&router, &token, &mock, &requests, "x-opencode-session").await;
+    assert_eq!(ids.len(), 4);
+    assert!(
+        uuid::Uuid::parse_str(ids[0].strip_prefix("ses_").expect("ses_ prefix")).is_ok(),
+        "{ids:?}"
+    );
+    assert_eq!(ids[0], ids[1], "a later turn keeps the id");
+    assert_ne!(ids[0], ids[2], "another conversation has another id");
+    assert!(ids[3].starts_with("ses_"));
+}
+
+#[tokio::test]
+async fn opencode_go_responses_chain_keeps_session() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "resp_1", "object": "response", "status": "completed", "output": []
+        })))
+        .mount(&mock)
+        .await;
+    let (router, token) = router_with_backend("opencode-go", &mock.uri(), None).await;
+
+    let requests = [
+        (
+            "/v1/responses",
+            serde_json::json!({"model": "m", "input": "hi"}),
+        ),
+        (
+            "/v1/responses",
+            serde_json::json!({"model": "m", "previous_response_id": "resp_1", "input": "more"}),
+        ),
+        (
+            "/v1/responses",
+            serde_json::json!({"model": "m", "previous_response_id": "resp_1", "input": "again"}),
+        ),
+    ];
+    let ids =
+        upstream_header_per_request(&router, &token, &mock, &requests, "x-opencode-session").await;
+    assert!(ids[0].starts_with("ses_"), "{ids:?}");
+    assert_eq!(ids[0], ids[1]);
+    assert_eq!(ids[0], ids[2]);
+}
+
+#[tokio::test]
+async fn derived_session_ids_do_not_reach_other_providers() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "c"})))
+        .mount(&mock)
+        .await;
+    let (router, token) = router_with_backend("mistral", &mock.uri(), None).await;
+    let ids =
+        upstream_header_per_request(&router, &token, &mock, &chat_turns(), "x-affinity").await;
+    assert_ne!(ids[0], ids[1], "a client without a session still has none");
+}

@@ -19,6 +19,7 @@ use crate::active::ActiveGuard;
 use crate::balancer::{Backend, BilledUsage, RouteQos, Target};
 use crate::catalog::{ImageApi, OnShedWithoutFallback};
 use crate::config::BackendKind;
+use crate::conversation::derive_session_uuid;
 use crate::error::AppError;
 use crate::fal::{self, FalOp};
 use crate::image_inputs::ImageInputs;
@@ -464,6 +465,10 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
         }
     }
     let resolved_uuid = session_uuid(session_key.as_deref());
+    // Derived at most once, and only if a provider that needs it is reached:
+    // it costs a full parse of the body. Deliberately not a `session_key`,
+    // which would make every sessionless client sticky on every provider.
+    let mut derived_session: Option<Option<Uuid>> = None;
 
     let (primary_candidates, fallback_candidates, skipped) = match &dispatch {
         Some(d) => (
@@ -645,6 +650,12 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
         let mut reshape: Option<Reshape> = None;
         let mut direct_url: Option<Url> = None;
         let driver = backend.provider_type.driver();
+        let derived_uuid = if session_key.is_none() && driver.derives_conversation_session() {
+            *derived_session
+                .get_or_insert_with(|| derive_session_uuid(&key.id, model, &path, body.as_ref()))
+        } else {
+            None
+        };
         let needs_decoration = driver.needs_body_decoration(&backend.provider_config, &path);
         let converts_images = matches!(target.image_api, ImageApi::Fal | ImageApi::Runware)
             && matches!(
@@ -740,8 +751,11 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
             backend,
             kind,
             force_flex,
-            session_key.as_deref(),
-            resolved_uuid,
+            SessionIds {
+                key: session_key.as_deref(),
+                resolved: resolved_uuid,
+                derived: derived_uuid,
+            },
         );
         match &mut reshape {
             Some(Reshape::Fal { .. }) => {
@@ -873,7 +887,11 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
                     if !target.fallback_only && path == "/v1/responses" {
                         let runtime = Arc::clone(&state.runtime);
                         let backend_name = backend.name.clone();
-                        let sk = session_key.clone();
+                        // A follow-up that names only this response carries
+                        // no history to derive from, so it inherits the id.
+                        let sk = session_key
+                            .clone()
+                            .or_else(|| derived_uuid.map(|id| id.to_string()));
                         Some(Box::new(move |resp_id: String| {
                             runtime.pin_response(
                                 &resp_id,
@@ -1842,6 +1860,17 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
         || name == header::UPGRADE
 }
 
+/// The ids a request's session is known by, for the headers sent upstream.
+#[derive(Clone, Copy)]
+struct SessionIds<'a> {
+    /// The client's own session key, if it sent one.
+    key: Option<&'a str>,
+    /// UUID form of `key`, or a random one without it.
+    resolved: Uuid,
+    /// Id derived from the conversation's opening, for drivers that ask.
+    derived: Option<Uuid>,
+}
+
 /// Builds the outbound header set from scratch (allowlist) — the client's
 /// credentials are never forwarded, and the backend's key is injected in
 /// the header the wire format being spoken (`kind`) expects. A dual-kind
@@ -1852,8 +1881,7 @@ fn upstream_headers(
     backend: &Backend,
     kind: BackendKind,
     force_flex: bool,
-    session_key: Option<&str>,
-    resolved_uuid: Uuid,
+    session: SessionIds<'_>,
 ) -> HeaderMap {
     let mut out = HeaderMap::new();
 
@@ -1918,8 +1946,10 @@ fn upstream_headers(
         anthropic_version: &backend.anthropic_version,
         provider_config: &backend.provider_config,
         kind,
-        session_key,
-        resolved_session_uuid: Some(resolved_uuid),
+        session_key: session.key,
+        resolved_session_uuid: Some(session.resolved),
+        derived_session_uuid: session.derived,
+        inbound,
     };
     backend
         .provider_type
@@ -2469,7 +2499,12 @@ mod tests {
         kind: BackendKind,
         force_flex: bool,
     ) -> HeaderMap {
-        upstream_headers(inbound, b, kind, force_flex, None, session_uuid(None))
+        let session = SessionIds {
+            key: None,
+            resolved: session_uuid(None),
+            derived: None,
+        };
+        upstream_headers(inbound, b, kind, force_flex, session)
     }
 
     #[test]

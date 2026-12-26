@@ -429,6 +429,12 @@ pub struct AuthContext<'a> {
     /// body metadata (`metadata.session_id`) share the exact same UUID even
     /// when `session_key` is `None` and a fresh v4 UUID was generated.
     pub resolved_session_uuid: Option<Uuid>,
+    /// Conversation id derived from the request body, for a driver whose
+    /// [`ProviderDriver::derives_conversation_session`] asks for one. `None`
+    /// when the client named its session or the request is not a conversation.
+    pub derived_session_uuid: Option<Uuid>,
+    /// Headers the client sent.
+    pub inbound: &'a HeaderMap,
 }
 
 /// Derives a session UUID from an optional client session key.
@@ -494,6 +500,12 @@ pub trait ProviderDriver: Sync {
 
     /// Populates outbound authentication and provider-specific headers.
     fn apply_auth(&self, headers: &mut HeaderMap, ctx: &AuthContext<'_>);
+
+    /// Returns whether this provider needs a stable conversation id even from
+    /// clients that send no session.
+    fn derives_conversation_session(&self) -> bool {
+        false
+    }
 
     /// Returns whether this driver needs to decorate the JSON request body for
     /// `path` under `provider_config`.
@@ -707,6 +719,8 @@ mod tests {
                 kind: BackendKind::Openai,
                 session_key: Some("sess-1"),
                 resolved_session_uuid: Some(sess),
+                derived_session_uuid: None,
+                inbound: &HeaderMap::new(),
             },
         );
 
