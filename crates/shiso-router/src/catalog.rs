@@ -682,6 +682,7 @@ pub(crate) fn validate_backend(b: &BackendDef, known_groups: &[String]) -> Resul
             }
         }
         ProviderType::Openrouter
+        | ProviderType::OpencodeGo
         | ProviderType::Fal
         | ProviderType::Runware
         | ProviderType::Anthropic
@@ -690,6 +691,18 @@ pub(crate) fn validate_backend(b: &BackendDef, known_groups: &[String]) -> Resul
                 return Err(format!(
                     "backend {:?}: {} provider requires api_key or api_key_env",
                     b.name, b.provider_type
+                ));
+            }
+            // Go serves the two formats from different paths, so falling
+            // back to `base_url` would post messages to the OpenAI one.
+            if b.provider_type == ProviderType::OpencodeGo
+                && b.kinds.contains(&BackendKind::Anthropic)
+                && b.anthropic_base_url.is_none()
+            {
+                return Err(format!(
+                    "backend {:?}: opencode-go serves anthropic from its own URL; \
+                     set anthropic_base_url or drop the anthropic kind",
+                    b.name
                 ));
             }
         }

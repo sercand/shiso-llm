@@ -22,6 +22,7 @@ impl ProviderDriver for RunwareDriver {
             // One endpoint serves every task; image requests POST to the
             // base URL itself, not to a path under it.
             default_base_url: Some("https://api.runware.ai/v1"),
+            default_anthropic_base_url: None,
             supported_kinds: &[BackendKind::Openai],
             supports_budget_poll: false,
             supports_oauth_login: false,

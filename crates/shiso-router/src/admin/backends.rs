@@ -172,7 +172,9 @@ pub(crate) async fn create_backend(
         .map_err(AppError::BadRequest)?;
     let descriptor = req.provider_type.driver().descriptor();
 
-    let base_url = match blank_to_none(req.base_url) {
+    let custom_base_url = blank_to_none(req.base_url);
+    let uses_default_host = custom_base_url.is_none();
+    let base_url = match custom_base_url {
         Some(url) => url,
         None => descriptor
             .default_base_url
@@ -192,11 +194,20 @@ pub(crate) async fn create_backend(
         }
     };
 
+    // Only alongside the default `base_url`: a backend pointed at another
+    // host must not have its key sent to the provider's production URL.
+    let anthropic_base_url = blank_to_none(req.anthropic_base_url).or_else(|| {
+        (uses_default_host && kinds.contains(&BackendKind::Anthropic))
+            .then_some(descriptor.default_anthropic_base_url)
+            .flatten()
+            .map(str::to_string)
+    });
+
     let def = BackendDef {
         name: req.name.trim().to_string(),
         kinds,
         base_url,
-        anthropic_base_url: blank_to_none(req.anthropic_base_url),
+        anthropic_base_url,
         api_key: blank_to_none(req.api_key),
         api_key_env: blank_to_none(req.api_key_env),
         anthropic_version: blank_to_none(req.anthropic_version),

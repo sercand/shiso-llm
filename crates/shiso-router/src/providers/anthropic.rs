@@ -18,6 +18,7 @@ impl ProviderDriver for AnthropicDriver {
             id: ProviderType::Anthropic,
             display_name: "Anthropic",
             default_base_url: Some("https://api.anthropic.com"),
+            default_anthropic_base_url: None,
             supported_kinds: &[BackendKind::Anthropic],
             supports_budget_poll: false,
             supports_oauth_login: false,

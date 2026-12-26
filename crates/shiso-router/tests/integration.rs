@@ -7288,7 +7288,7 @@ async fn admin_providers_and_immutable_provider_type() {
     let mock = MockServer::start().await;
     let router = TestRouter::start("").await;
 
-    // 1. GET /admin/providers returns all 7 descriptors.
+    // 1. GET /admin/providers returns all 8 descriptors.
     let prov_resp = router
         .client
         .get(router.url("/admin/providers"))
@@ -7298,7 +7298,7 @@ async fn admin_providers_and_immutable_provider_type() {
         .unwrap();
     assert_eq!(prov_resp.status(), 200);
     let providers: Vec<serde_json::Value> = prov_resp.json().await.unwrap();
-    assert_eq!(providers.len(), 7);
+    assert_eq!(providers.len(), 8);
     let ids: Vec<&str> = providers
         .iter()
         .map(|p| p["id"].as_str().unwrap())
@@ -7308,6 +7308,7 @@ async fn admin_providers_and_immutable_provider_type() {
         vec![
             "openrouter",
             "mistral",
+            "opencode-go",
             "fal",
             "runware",
             "anthropic",
@@ -8710,4 +8711,60 @@ async fn local_provider_budget_exhaustion_fails_over_and_predicts_depletion() {
     assert_eq!(body3["content"][0]["text"], "fallback-ok");
     assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
     assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn opencode_go_backend_defaults_and_validation() {
+    let router = TestRouter::start("").await;
+    let create = async |body: serde_json::Value| {
+        let resp = router
+            .client
+            .post(router.url("/admin/backends"))
+            .bearer_auth(&router.admin_token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        (status, resp.text().await.unwrap())
+    };
+
+    let (status, body) = create(serde_json::json!({
+        "name": "go", "provider_type": "opencode-go", "api_key": "k"
+    }))
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let view: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(view["provider_type"], "opencode-go");
+    assert_eq!(view["base_url"], "https://opencode.ai/inference/go/openai");
+    assert_eq!(
+        view["anthropic_base_url"],
+        "https://opencode.ai/inference/go/anthropic"
+    );
+    assert_eq!(view["kinds"], serde_json::json!(["openai", "anthropic"]));
+
+    // A custom host never inherits the production Anthropic URL, which would
+    // be sent this backend's key.
+    let (status, body) = create(serde_json::json!({
+        "name": "half", "provider_type": "opencode-go", "api_key": "k",
+        "base_url": "http://127.0.0.1:1/openai"
+    }))
+    .await;
+    assert_eq!(status, 400);
+    assert!(body.contains("anthropic_base_url"), "{body}");
+
+    let (status, body) = create(serde_json::json!({
+        "name": "openai-only", "provider_type": "opencode-go", "api_key": "k",
+        "base_url": "http://127.0.0.1:1/openai", "kinds": ["openai"]
+    }))
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let view: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(view["anthropic_base_url"].is_null());
+
+    let (status, _) = create(serde_json::json!({
+        "name": "keyless", "provider_type": "opencode-go"
+    }))
+    .await;
+    assert_eq!(status, 400);
 }
