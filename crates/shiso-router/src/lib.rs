@@ -24,6 +24,8 @@ pub mod cli;
 pub(crate) mod client_keys;
 /// Configuration file format and loading.
 pub mod config;
+/// Conversation identity for requests whose client names no session.
+pub(crate) mod conversation;
 /// Application error types.
 pub(crate) mod error;
 /// fal.ai image request and response conversion.

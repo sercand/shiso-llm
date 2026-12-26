@@ -40,6 +40,16 @@ use crate::trace::Tracer;
 /// the client.
 const ERROR_BODY_CAP: usize = 64 * 1024;
 
+/// Inbound headers that name the client's session, in precedence order: the
+/// router's own spellings, then the ones coding agents send natively.
+const SESSION_HEADERS: [&str; 5] = [
+    "x-session-id",
+    "session_id",
+    "x-opencode-session",
+    "x-claude-code-session-id",
+    "session-id",
+];
+
 /// Session affinity hints extracted from inbound request headers and JSON body.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct SessionHint {
@@ -111,7 +121,7 @@ struct SessionBodyProbe {
 
 /// Extracts session affinity hints from inbound HTTP headers and optional
 /// raw JSON request body, following the precedence order:
-/// 1. HTTP headers: `x-session-id`, then `session_id`
+/// 1. HTTP headers, in the order of [`SESSION_HEADERS`]
 /// 2. `/v1/responses` & `/v1/responses/input_tokens`: `prompt_cache_key`,
 ///    `conversation`, and `previous_response_id`
 /// 3. `/v1/messages` & `/v1/messages/count_tokens`: `metadata.user_id`
@@ -136,7 +146,7 @@ pub(crate) fn extract_session_hint(
         s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
     };
 
-    let mut session_key = header_str("x-session-id").or_else(|| header_str("session_id"));
+    let mut session_key = SESSION_HEADERS.into_iter().find_map(header_str);
     let mut previous_response_id = None;
 
     let is_responses = matches!(path, "/v1/responses" | "/v1/responses/input_tokens");
@@ -2879,5 +2889,26 @@ mod tests {
             extract_session_hint(&empty, "/v1/messages", Some(anth_body)).session_key,
             Some("user-99".into())
         );
+
+        // 5. Native coding-agent session headers, below the router's own.
+        for name in [
+            "x-opencode-session",
+            "x-claude-code-session-id",
+            "session-id",
+        ] {
+            let mut native = HeaderMap::new();
+            native.insert(name, HeaderValue::from_static("native"));
+            assert_eq!(
+                extract_session_hint(&native, "/v1/messages", Some(anth_body)).session_key,
+                Some("native".into()),
+                "{name}"
+            );
+            native.insert("x-session-id", HeaderValue::from_static("own"));
+            assert_eq!(
+                extract_session_hint(&native, "/v1/messages", None).session_key,
+                Some("own".into()),
+                "{name}"
+            );
+        }
     }
 }

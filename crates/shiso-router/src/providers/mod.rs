@@ -410,7 +410,11 @@ pub fn session_uuid(session_key: Option<&str>) -> Uuid {
     let mut hasher = Sha256::new();
     hasher.update(SESSION_UUID_DOMAIN);
     hasher.update(key.as_bytes());
-    let digest = hasher.finalize();
+    uuid_from_digest(&hasher.finalize().into())
+}
+
+/// Builds an RFC 4122 version-5-shaped UUID from a SHA-256 digest.
+pub(crate) fn uuid_from_digest(digest: &[u8; 32]) -> Uuid {
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     // Set RFC 4122 version 5 (name-based) and variant 1 bits.
