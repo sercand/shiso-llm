@@ -3,13 +3,108 @@
 //! Go is a subscription for coding agents. It serves every model over both
 //! the OpenAI and the Anthropic wire format, each from its own base URL.
 
+use std::time::Duration;
+
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use serde::Deserialize;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
+use url::Url;
 
 use crate::catalog::BackendKind;
 use crate::providers::{
-    AuthContext, FailureClass, ProviderDescriptor, ProviderDriver, ProviderType,
-    apply_standard_auth, default_classify_error,
+    AuthContext, BudgetFuture, BudgetPollError, BudgetSnapshot, BudgetStatus, FailureClass,
+    ProviderConfig, ProviderDescriptor, ProviderDriver, ProviderType, apply_standard_auth,
+    default_classify_error, now_epoch_ms,
 };
+
+/// Per-request timeout for usage polls.
+const BUDGET_POLL_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Deserialize)]
+struct UsageResponse {
+    usage: UsageMeters,
+}
+
+/// The three limits, each absent if the plan does not report it.
+#[derive(Debug, Deserialize)]
+struct UsageMeters {
+    rolling: Option<UsageMeter>,
+    weekly: Option<UsageMeter>,
+    monthly: Option<UsageMeter>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UsageMeter {
+    status: String,
+    percent: f64,
+    #[serde(rename = "resetsAt")]
+    resets_at: Option<String>,
+}
+
+impl UsageMeter {
+    fn is_limited(&self) -> bool {
+        self.status == "rate-limited"
+    }
+
+    fn resets_at(&self) -> Option<OffsetDateTime> {
+        OffsetDateTime::parse(self.resets_at.as_deref()?, &Rfc3339).ok()
+    }
+}
+
+impl UsageMeters {
+    /// The meter that decides whether requests are served. Every limit has to
+    /// be clear, so of several reached ones it is the last to reset; below
+    /// all limits it is the fullest.
+    fn binding(self) -> Option<UsageMeter> {
+        [self.rolling, self.weekly, self.monthly]
+            .into_iter()
+            .flatten()
+            .max_by(|a, b| {
+                a.is_limited().cmp(&b.is_limited()).then_with(|| {
+                    if a.is_limited() && b.is_limited() {
+                        a.resets_at().cmp(&b.resets_at())
+                    } else {
+                        a.percent.total_cmp(&b.percent)
+                    }
+                })
+            })
+    }
+}
+
+#[derive(Deserialize)]
+struct ErrorResponse {
+    error: ErrorDetail,
+}
+
+#[derive(Deserialize)]
+struct ErrorDetail {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    message: String,
+}
+
+/// The message of a 403 that means the key's account has no Go subscription.
+/// `None` means the 403 is about something else, such as the model or the
+/// content of one request.
+fn missing_subscription(status: StatusCode, body: &[u8]) -> Option<String> {
+    if status != StatusCode::FORBIDDEN {
+        return None;
+    }
+    let body: ErrorResponse = serde_json::from_slice(body).ok()?;
+    (body.error.kind == "EntitlementError").then_some(body.error.message)
+}
+
+/// The usage endpoint belongs to the subscription, not to either wire format,
+/// so it sits beside the `/openai` base URL rather than under it.
+fn usage_url(base_url: &Url) -> Result<Url, BudgetPollError> {
+    let base = base_url.as_str().trim_end_matches('/');
+    let base = base.strip_suffix("/v1").unwrap_or(base);
+    let base = base.strip_suffix("/openai").unwrap_or(base);
+    Url::parse(&format!("{base}/v1/usage"))
+        .map_err(|e| BudgetPollError::Transient(format!("invalid usage url: {e}")))
+}
 
 /// Default background usage poll interval in seconds for OpenCode Go backends.
 pub const DEFAULT_BUDGET_POLL_INTERVAL_SECS: u64 = 60;
@@ -103,13 +198,92 @@ impl ProviderDriver for OpencodeGoDriver {
         true
     }
 
-    fn classify_error(
-        &self,
-        status: StatusCode,
-        headers: &HeaderMap,
-        _body: &[u8],
-    ) -> FailureClass {
+    fn classify_error(&self, status: StatusCode, headers: &HeaderMap, body: &[u8]) -> FailureClass {
+        // Not `AuthExpired`: that stops polling until an admin edits the
+        // key, and a renewed subscription works with the same key.
+        if missing_subscription(status, body).is_some() {
+            return FailureClass::BudgetExhausted;
+        }
         default_classify_error(status, headers)
+    }
+
+    fn budget_poll_interval(&self, provider_config: &ProviderConfig) -> Option<Duration> {
+        let secs = match provider_config {
+            ProviderConfig::OpencodeGo(cfg) => cfg.budget_poll_interval_secs,
+            _ => None,
+        };
+        Some(Duration::from_secs(
+            secs.unwrap_or(DEFAULT_BUDGET_POLL_INTERVAL_SECS),
+        ))
+    }
+
+    fn fetch_budget<'a>(
+        &'a self,
+        client: &'a reqwest::Client,
+        base_url: &'a Url,
+        api_key: &'a str,
+        provider_config: &'a ProviderConfig,
+    ) -> Option<BudgetFuture<'a>> {
+        let use_balance = matches!(
+            provider_config,
+            ProviderConfig::OpencodeGo(cfg) if cfg.use_balance
+        );
+        Some(Box::pin(async move {
+            let failed = |what: &str, e: reqwest::Error| {
+                BudgetPollError::Transient(format!("opencode-go usage {what} failed: {e}"))
+            };
+            let resp = client
+                .get(usage_url(base_url)?)
+                .header(header::AUTHORIZATION, format!("Bearer {api_key}"))
+                .header(header::USER_AGENT, ROUTER_USER_AGENT)
+                .timeout(BUDGET_POLL_TIMEOUT)
+                .send()
+                .await
+                .map_err(|e| failed("request", e))?;
+            let status = resp.status();
+            if status == StatusCode::UNAUTHORIZED {
+                return Err(BudgetPollError::AuthExpired);
+            }
+            let body = resp.bytes().await.map_err(|e| failed("response", e))?;
+
+            // Go reports shares of an allowance, never dollar amounts.
+            let mut snapshot = BudgetSnapshot {
+                status: BudgetStatus::Unknown,
+                remaining_usd: None,
+                limit_usd: None,
+                usage_pct: None,
+                payg_enabled: Some(use_balance),
+                reset_at: None,
+                burn_rate_usd_per_day: None,
+                estimated_depletion_at: None,
+                error: None,
+                checked_at_ms: now_epoch_ms(),
+            };
+            if let Some(message) = missing_subscription(status, &body) {
+                snapshot.status = BudgetStatus::Exhausted;
+                snapshot.error = Some(message);
+                return Ok(snapshot);
+            }
+            if !status.is_success() {
+                return Err(BudgetPollError::Transient(format!(
+                    "opencode-go usage endpoint returned HTTP {}",
+                    status.as_u16()
+                )));
+            }
+            let payload: UsageResponse = serde_json::from_slice(&body).map_err(|e| {
+                BudgetPollError::Transient(format!("failed to parse opencode-go usage: {e}"))
+            })?;
+            if let Some(meter) = payload.usage.binding() {
+                snapshot.status = if meter.is_limited() && !use_balance {
+                    BudgetStatus::Exhausted
+                } else {
+                    BudgetStatus::Ok
+                };
+                snapshot.usage_pct = Some(meter.percent);
+                snapshot.reset_at = meter.resets_at;
+            }
+            Ok(snapshot)
+        }))
     }
 }
 

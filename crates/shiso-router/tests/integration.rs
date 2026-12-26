@@ -8943,3 +8943,151 @@ async fn derived_session_ids_do_not_reach_other_providers() {
         upstream_header_per_request(&router, &token, &mock, &chat_turns(), "x-affinity").await;
     assert_ne!(ids[0], ids[1], "a client without a session still has none");
 }
+
+fn go_meter(status: &str, percent: f64, resets_at: &str) -> serde_json::Value {
+    serde_json::json!({"status": status, "percent": percent, "resetsAt": resets_at})
+}
+
+const GO_NOT_ENTITLED: &str = r#"{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}"#;
+
+#[tokio::test]
+async fn opencode_go_usage_poll() {
+    use shiso_router::providers::BudgetStatus;
+    use shiso_router::providers::runtime::poll_backend_budget;
+
+    let mock = MockServer::start().await;
+    // The usage endpoint sits beside `/openai`, not under it.
+    let (router, _) =
+        router_with_backend("opencode-go", &format!("{}/openai", mock.uri()), None).await;
+    let state = &router.state;
+    let poll = async |response: ResponseTemplate| {
+        mock.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/usage"))
+            .and(header("authorization", "Bearer go-key"))
+            .respond_with(response)
+            .mount(&mock)
+            .await;
+        let backend = std::sync::Arc::clone(state.routing().resolved_backend("b").unwrap());
+        poll_backend_budget(state, &backend).await.expect("polled")
+    };
+    let usage = |rolling, weekly, monthly| {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "usage": {"rolling": rolling, "weekly": weekly, "monthly": monthly}
+        }))
+    };
+    let (soon, later, last) = (
+        "2027-01-01T05:00:00Z",
+        "2027-01-04T00:00:00Z",
+        "2027-01-20T00:00:00Z",
+    );
+
+    // Within limits: the meter closest to its limit is the one reported.
+    let snap = poll(usage(
+        go_meter("ok", 40.0, soon),
+        go_meter("ok", 70.0, later),
+        go_meter("ok", 10.0, last),
+    ))
+    .await;
+    assert_eq!(snap.status, BudgetStatus::Ok);
+    assert_eq!(snap.usage_pct, Some(70.0));
+    assert_eq!(snap.reset_at.as_deref(), Some(later));
+    assert_eq!((snap.remaining_usd, snap.limit_usd), (None, None));
+
+    // At two limits the backend is unusable until the later one resets.
+    let at_limits = || {
+        usage(
+            go_meter("rate-limited", 100.0, soon),
+            go_meter("rate-limited", 100.0, later),
+            go_meter("ok", 60.0, last),
+        )
+    };
+    let snap = poll(at_limits()).await;
+    assert_eq!(snap.status, BudgetStatus::Exhausted);
+    assert_eq!(snap.usage_pct, Some(100.0));
+    assert_eq!(snap.reset_at.as_deref(), Some(later));
+
+    // A lapsed subscription is not a bad key: polling goes on, so a renewed
+    // one is picked up without an admin edit.
+    let snap = poll(ResponseTemplate::new(403).set_body_string(GO_NOT_ENTITLED)).await;
+    assert_eq!(snap.status, BudgetStatus::Exhausted);
+    assert!(snap.error.unwrap().contains("subscription"));
+    assert!(!state.runtime.is_auth_expired("b"));
+    let ok = || go_meter("ok", 1.0, soon);
+    assert_eq!(poll(usage(ok(), ok(), ok())).await.status, BudgetStatus::Ok);
+
+    assert_eq!(
+        poll(ResponseTemplate::new(500)).await.status,
+        BudgetStatus::Error
+    );
+    let empty = ResponseTemplate::new(200).set_body_json(serde_json::json!({"usage": {}}));
+    assert_eq!(poll(empty).await.status, BudgetStatus::Unknown);
+
+    // Opted in to paying past the limit: still eligible at it.
+    let resp = router
+        .client
+        .patch(router.url("/admin/backends/b"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({"provider_config": {"use_balance": true}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let snap = poll(at_limits()).await;
+    assert_eq!(snap.status, BudgetStatus::Ok);
+    assert_eq!(snap.usage_pct, Some(100.0));
+    assert_eq!(snap.payg_enabled, Some(true));
+
+    poll(ResponseTemplate::new(401)).await;
+    assert!(state.runtime.is_auth_expired("b"));
+}
+
+#[tokio::test]
+async fn opencode_go_fails_over_without_subscription() {
+    let go = MockServer::start().await;
+    let other = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(403).set_body_string(GO_NOT_ENTITLED))
+        .mount(&go)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "other"})))
+        .mount(&other)
+        .await;
+    let (router, token) = router_with_backend("opencode-go", &go.uri(), None).await;
+    for (path, body) in [
+        (
+            "/admin/backends",
+            serde_json::json!({"name": "other", "provider_type": "openai",
+                "api_key": "k", "base_url": other.uri()}),
+        ),
+        (
+            "/admin/models",
+            serde_json::json!({"name": "both", "targets": [
+                {"backend": "b", "priority": 0}, {"backend": "other", "priority": 1}]}),
+        ),
+    ] {
+        let resp = router
+            .client
+            .post(router.url(path))
+            .bearer_auth(&router.admin_token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201, "{path}");
+    }
+    let resp = router
+        .client
+        .post(router.url("/v1/chat/completions"))
+        .bearer_auth(&token)
+        .json(
+            &serde_json::json!({"model": "both", "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["id"], "other");
+}

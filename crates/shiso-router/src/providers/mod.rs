@@ -766,6 +766,30 @@ mod tests {
             FailureClass::BudgetExhausted
         );
 
+        // OpenCode Go: 402 and a missing subscription exhaust the backend; a
+        // 403 about the model or the content is the client's to see.
+        let go = ProviderType::OpencodeGo.driver();
+        assert_eq!(
+            go.classify_error(StatusCode::PAYMENT_REQUIRED, &empty, b""),
+            FailureClass::BudgetExhausted
+        );
+        assert_eq!(
+            go.classify_error(
+                StatusCode::FORBIDDEN,
+                &empty,
+                br#"{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}"#,
+            ),
+            FailureClass::BudgetExhausted
+        );
+        assert_eq!(
+            go.classify_error(
+                StatusCode::FORBIDDEN,
+                &empty,
+                br#"{"type":"error","error":{"type":"ModelError","message":"no access"}}"#,
+            ),
+            FailureClass::ClientError
+        );
+
         // Anthropic 400 with credit balance message -> BudgetExhausted; other 400 -> ClientError
         assert_eq!(
             ProviderType::Anthropic.driver().classify_error(
