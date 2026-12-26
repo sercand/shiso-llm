@@ -788,6 +788,9 @@ async function saveBackend() {
       if (pollSecs != null) providerConfig.budget_poll_interval_secs = pollSecs;
     }
 
+    // Prefilled with the provider, so it can outlive unticking the protocol.
+    if (pt === "opencode-go" && !draft.kinds.includes("anthropic")) draft.anthropic_base_url = "";
+
     const body = {
       kinds: draft.kinds,
       base_url: draft.base_url.trim(),

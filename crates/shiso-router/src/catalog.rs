@@ -605,6 +605,34 @@ pub(crate) fn validate_group(g: &GroupDef) -> Result<(), String> {
     Ok(())
 }
 
+/// Go serves the two formats from different paths, so falling back to
+/// `base_url` would post messages to the OpenAI one. The URLs also have to
+/// move together: changing one to a proxy and leaving the other on OpenCode
+/// would keep sending the backend's key, by then perhaps the proxy's, there.
+fn validate_opencode_go_urls(b: &BackendDef) -> Result<(), String> {
+    if !b.kinds.contains(&BackendKind::Anthropic) {
+        return Ok(());
+    }
+    let Some(anthropic) = &b.anthropic_base_url else {
+        return Err(format!(
+            "backend {:?}: opencode-go serves anthropic from its own URL; \
+             set anthropic_base_url or drop the anthropic kind",
+            b.name
+        ));
+    };
+    let on_opencode = |url: &str| {
+        Url::parse(url).is_ok_and(|u| u.host_str() == Some(crate::providers::opencode_go::HOST))
+    };
+    if on_opencode(&b.base_url) != on_opencode(anthropic) {
+        return Err(format!(
+            "backend {:?}: base_url and anthropic_base_url must both be on {} or both off it",
+            b.name,
+            crate::providers::opencode_go::HOST
+        ));
+    }
+    Ok(())
+}
+
 /// Shared by the config-file loader and the admin API so both reject the
 /// same things; the message is surfaced verbatim in either context.
 /// `known_groups` is the exclusive-group id list a member backend may name.
@@ -693,17 +721,8 @@ pub(crate) fn validate_backend(b: &BackendDef, known_groups: &[String]) -> Resul
                     b.name, b.provider_type
                 ));
             }
-            // Go serves the two formats from different paths, so falling
-            // back to `base_url` would post messages to the OpenAI one.
-            if b.provider_type == ProviderType::OpencodeGo
-                && b.kinds.contains(&BackendKind::Anthropic)
-                && b.anthropic_base_url.is_none()
-            {
-                return Err(format!(
-                    "backend {:?}: opencode-go serves anthropic from its own URL; \
-                     set anthropic_base_url or drop the anthropic kind",
-                    b.name
-                ));
+            if b.provider_type == ProviderType::OpencodeGo {
+                validate_opencode_go_urls(b)?;
             }
         }
         ProviderType::Generic => {}

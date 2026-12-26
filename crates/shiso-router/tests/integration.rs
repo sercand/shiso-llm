@@ -8767,6 +8767,70 @@ async fn opencode_go_backend_defaults_and_validation() {
     }))
     .await;
     assert_eq!(status, 400);
+
+    // Moving one URL off OpenCode and leaving the other would keep sending
+    // the key, by then perhaps a proxy's, to the host left behind.
+    let patch = async |body: serde_json::Value| {
+        let resp = router
+            .client
+            .patch(router.url("/admin/backends/go"))
+            .bearer_auth(&router.admin_token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (resp.status().as_u16(), resp.text().await.unwrap())
+    };
+    let proxy = "http://127.0.0.1:1/openai";
+    let (status, body) = patch(serde_json::json!({"base_url": proxy})).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("anthropic_base_url"), "{body}");
+    let (status, _) =
+        patch(serde_json::json!({"anthropic_base_url": "http://127.0.0.1:1/anthropic"})).await;
+    assert_eq!(status, 400);
+    let (status, body) = patch(serde_json::json!({
+        "base_url": proxy, "anthropic_base_url": "http://127.0.0.1:1/anthropic"
+    }))
+    .await;
+    assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
+async fn opencode_go_use_balance_change_applies_at_once() {
+    use shiso_router::providers::BudgetStatus;
+
+    let mock = MockServer::start().await;
+    let full = || go_meter("rate-limited", 100.0, "2027-01-01T05:00:00Z");
+    Mock::given(method("GET"))
+        .and(path("/v1/usage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"usage": {"rolling": full(), "weekly": full(), "monthly": full()}}),
+        ))
+        .mount(&mock)
+        .await;
+    let (router, _) = router_with_backend("opencode-go", &mock.uri(), None).await;
+    // The background poller is not running in this test: only the change
+    // itself can refresh the snapshot.
+    for (use_balance, expected) in [(true, BudgetStatus::Ok), (false, BudgetStatus::Exhausted)] {
+        let resp = router
+            .client
+            .patch(router.url("/admin/backends/b"))
+            .bearer_auth(&router.admin_token)
+            .json(&serde_json::json!({"provider_config": {"use_balance": use_balance}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let mut status = None;
+        for _ in 0..100 {
+            status = router.state.runtime.budget("b").map(|b| b.status);
+            if status == Some(expected) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(status, Some(expected), "use_balance = {use_balance}");
+    }
 }
 
 /// Starts a router whose model `m` is served by one `provider_type` backend

@@ -109,6 +109,9 @@ fn usage_url(base_url: &Url) -> Result<Url, BudgetPollError> {
 /// Default background usage poll interval in seconds for OpenCode Go backends.
 pub const DEFAULT_BUDGET_POLL_INTERVAL_SECS: u64 = 60;
 
+/// Host of the default base URLs.
+pub(crate) const HOST: &str = "opencode.ai";
+
 /// Header naming the conversation. Go routes and caches prompts by it, and
 /// requires it on conversation requests.
 const SESSION_HEADER: &str = "x-opencode-session";
@@ -118,7 +121,8 @@ const ROUTER_USER_AGENT: &str = concat!("shiso-router/", env!("CARGO_PKG_VERSION
 
 /// Lowercased product names, up to the first `/`, that identify an SDK, HTTP
 /// library or browser rather than an agent. Go asks clients not to send these.
-const GENERIC_AGENTS: [&str; 22] = [
+const GENERIC_AGENTS: [&str; 24] = [
+    "ai",
     "ai-sdk",
     "aiohttp",
     "anthropic",
@@ -135,6 +139,7 @@ const GENERIC_AGENTS: [&str; 22] = [
     "okhttp",
     "openai",
     "postmanruntime",
+    "python",
     "python-httpx",
     "python-requests",
     "python-urllib",
@@ -173,7 +178,9 @@ impl ProviderDriver for OpencodeGoDriver {
     fn apply_auth(&self, headers: &mut HeaderMap, ctx: &AuthContext<'_>) {
         apply_standard_auth(headers, ctx);
 
-        let session = ctx.inbound.get(SESSION_HEADER).cloned().or_else(|| {
+        let own = ctx.inbound.get(SESSION_HEADER);
+        let own = own.filter(|v| !v.as_bytes().trim_ascii().is_empty());
+        let session = own.cloned().or_else(|| {
             // `resolved_session_uuid` is random without a session key, and a
             // random id would name a conversation that does not exist.
             let id = match ctx.session_key {
@@ -333,6 +340,14 @@ mod tests {
             Some("ses_abc")
         );
 
+        // Blank is the same as absent, as it is for every session header.
+        let mut blank = HeaderMap::new();
+        blank.insert("x-opencode-session", HeaderValue::from_static(" "));
+        assert_eq!(
+            session(&sent(&blank, None, derived)),
+            Some("ses_00000000-0000-0000-0000-000000000002")
+        );
+
         let none = HeaderMap::new();
         assert_eq!(
             session(&sent(&none, Some("other"), derived)),
@@ -370,6 +385,8 @@ mod tests {
             "Anthropic/JS 0.5",
             "python-requests/2",
             "curl/8",
+            "Python/3.13 aiohttp/3.11",
+            "ai/5.0.1 ai-sdk/provider-utils/3.0.0",
             "node",
             "Mozilla/5.0 (Macintosh)",
         ] {

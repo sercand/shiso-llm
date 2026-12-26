@@ -123,6 +123,15 @@ fn backend_view(state: &AppState, def: &BackendDef) -> BackendView {
     def.view_with_runtime(state.runtime.view(def, Instant::now()))
 }
 
+/// Whether an OpenCode Go backend is used past its limits; `None` for any
+/// other provider.
+fn opencode_go_use_balance(cfg: &ProviderConfig) -> Option<bool> {
+    match cfg {
+        ProviderConfig::OpencodeGo(go) => Some(go.use_balance),
+        _ => None,
+    }
+}
+
 fn mistral_auth_mode(cfg: &ProviderConfig) -> Option<MistralAuthMode> {
     match cfg {
         ProviderConfig::Mistral(m) => Some(m.auth_mode),
@@ -260,6 +269,7 @@ pub(crate) async fn update_backend(
 
     let mut auth_changed = false;
     let mut budget_changed = false;
+    let mut limit_policy_changed = false;
     let mut provider_migrated = false;
 
     if let Some(requested_type) = req.provider_type
@@ -327,6 +337,8 @@ pub(crate) async fn update_backend(
         if mistral_auth_mode(&def.provider_config) != mistral_auth_mode(&new_config) {
             auth_changed = true;
         }
+        limit_policy_changed =
+            opencode_go_use_balance(&def.provider_config) != opencode_go_use_balance(&new_config);
         def.provider_config = new_config;
     }
     if let Some(limit) = req.budget_limit_usd
@@ -371,19 +383,22 @@ pub(crate) async fn update_backend(
     if auth_changed {
         state.runtime.cancel_login(&name);
         state.runtime.clear_backend_state(&name);
-        if let Some(resolved) = state.routing().resolved_backend(&name).cloned()
-            && resolved.api_key.as_deref().is_some_and(|k| !k.is_empty())
-            && resolved
-                .provider_type
-                .driver()
-                .descriptor()
-                .supports_budget_poll
-        {
-            let state_for_budget = state.clone();
-            tokio::spawn(async move {
-                let _ = poll_backend_budget(&state_for_budget, &resolved).await;
-            });
-        }
+    }
+    // The snapshot's status was decided under the old limit policy. Waiting
+    // for the next poll would go on spending balance after an opt-out.
+    if (auth_changed || limit_policy_changed)
+        && let Some(resolved) = state.routing().resolved_backend(&name).cloned()
+        && resolved.api_key.as_deref().is_some_and(|k| !k.is_empty())
+        && resolved
+            .provider_type
+            .driver()
+            .descriptor()
+            .supports_budget_poll
+    {
+        let state_for_budget = state.clone();
+        tokio::spawn(async move {
+            let _ = poll_backend_budget(&state_for_budget, &resolved).await;
+        });
     }
     if budget_changed {
         let db = state.db.clone();
