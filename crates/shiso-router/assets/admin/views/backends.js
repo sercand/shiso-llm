@@ -19,6 +19,15 @@ const SCHEDULING_CLASSES = [
 let selectedBackend = null;
 let drawerState = null;
 
+// A subscription reports only how much of its allowance is used, no dollars.
+function usagePctHtml(snap) {
+  const pct = Math.max(0, Math.min(100, Number(snap.usage_pct)));
+  const cls = pct >= 95 ? "s-meter--bad" : pct >= 75 ? "s-meter--warn" : "";
+  return `<div class="budget-top s-num"><span>${Math.round(pct)}% used</span></div>
+    <div class="s-meter ${cls}"><span style="width:${pct.toFixed(1)}%"></span></div>
+    ${snap.reset_at ? `<div class="s-small s-muted s-num">resets ${esc(fmtDate(snap.reset_at))}</div>` : ""}`;
+}
+
 function backendStatusHtml(b) {
   const rt = b.runtime || {};
   const desc = providerDescriptor(b.provider_type);
@@ -42,7 +51,7 @@ function backendStatusHtml(b) {
   } else if (cooldownSecs > 0) {
     parts.push(`<span class="s-pill s-pill--warn s-pill--dot" title="Rate-limited until ${esc(fmtDate(rt.cooldown_until))}">Cooldown ${cooldownSecs}s</span>`);
   } else if (snap && snap.status === "exhausted") {
-    parts.push(`<span class="s-pill s-pill--bad s-pill--dot">Budget exhausted</span>`);
+    parts.push(`<span class="s-pill s-pill--bad s-pill--dot" title="${esc(snap.error || "")}">Budget exhausted</span>`);
   } else if (snap && snap.status === "error") {
     parts.push(`<span class="s-pill s-pill--warn s-pill--dot" title="${esc(snap.error || "budget poll failed")}">Poll error</span>`);
   } else {
@@ -73,6 +82,8 @@ function backendStatusHtml(b) {
       <div class="s-meter ${cls}"><span style="width:${clamped.toFixed(1)}%"></span></div>
       ${deplParts.length ? `<div class="s-small s-muted s-num" title="${esc(deplTitle)}">${esc(deplParts.join(" · "))}</div>` : ""}
     </div>`);
+  } else if (snap && snap.remaining_usd == null && snap.usage_pct != null) {
+    parts.push(`<div class="budget-box">${usagePctHtml(snap)}</div>`);
   } else if (supportsBudget && snap && snap.remaining_usd != null) {
     parts.push(`<span class="s-small s-num">$${Number(snap.remaining_usd).toFixed(2)} left</span>`);
   } else {
@@ -242,6 +253,7 @@ export function openBackendDrawer(name, { tab = "connection", startLogin = false
     call_source: cfg.call_source || "",
     user_agent: cfg.user_agent || "",
     extra_metadata: cfg.extra_metadata && Object.keys(cfg.extra_metadata).length ? JSON.stringify(cfg.extra_metadata, null, 2) : "",
+    use_balance: !!cfg.use_balance,
     budget_poll_interval_secs: cfg.budget_poll_interval_secs ?? "",
     budget_limit_usd: existing.budget_limit_usd ?? "",
     budget_reset_interval: existing.budget_reset_interval || "monthly",
@@ -267,6 +279,7 @@ export function openBackendDrawer(name, { tab = "connection", startLogin = false
     call_source: "",
     user_agent: "",
     extra_metadata: "",
+    use_balance: false,
     budget_poll_interval_secs: "",
     budget_limit_usd: "",
     budget_reset_interval: "monthly",
@@ -359,6 +372,7 @@ function paintBackendDrawer() {
   const canChangeProvider = isNew || (existing && (existing.provider_type || "generic") === "generic");
   const isMistral = pt === "mistral";
   const isVibe = isMistral && draft.auth_mode === "vibe_login";
+  const isOpencodeGo = pt === "opencode-go";
   const savedVibe = !!(existing && existing.provider_type === "mistral" && isVibe && existing.provider_config?.auth_mode === "vibe_login");
   const supportsBudget = !!(desc && desc.supports_budget_poll);
   const used = isNew ? [] : modelsUsingBackend(draft.name);
@@ -506,7 +520,9 @@ function paintBackendDrawer() {
               </div>
             ` : ""}
           </div>
-        ` : `<span class="s-hint">${supportsBudget ? "No budget snapshot yet." : "Set a local credit limit below to track spend and predict depletion."}</span>`}
+        ` : snap && snap.usage_pct != null ? `
+          <div class="s-field">${usagePctHtml(snap)}</div>
+        ` : `<span class="s-hint">${snap?.error ? esc(snap.error) : supportsBudget ? "No budget snapshot yet." : "Set a local credit limit below to track spend and predict depletion."}</span>`}
         <div class="form-2">
           <div class="s-field">
             <label class="s-label">Local credit limit (USD)</label>
@@ -522,6 +538,13 @@ function paintBackendDrawer() {
           </div>
         </div>
         <span class="s-hint">When spend reaches this limit, routing hard-skips this backend and fails over to the next priority.</span>
+        ${isOpencodeGo ? `
+          <label class="s-switch">
+            <span>Keep using at the limit (spends OpenCode balance)</span>
+            <input id="bf-use-balance" type="checkbox" ${draft.use_balance ? "checked" : ""}>
+          </label>
+          <span class="s-hint">Off: requests fail over to the next priority at a usage limit. On: they continue, if "Use balance" is enabled in your OpenCode account.</span>
+        ` : ""}
         ${supportsBudget ? `
           <div class="s-field">
             <label class="s-label">Remote poll interval (seconds, optional)</label>
@@ -635,6 +658,14 @@ function paintBackendDrawer() {
     if (d?.default_base_url && (isNew || !draft.base_url.trim())) {
       draft.base_url = d.default_base_url;
     }
+    // Only beside the provider's own base URL: on another host the default
+    // would send this backend's key to the wrong place.
+    if (isNew) {
+      draft.anthropic_base_url = d?.default_anthropic_base_url || "";
+    } else if (d?.default_anthropic_base_url && !draft.anthropic_base_url.trim()
+        && draft.base_url === d.default_base_url) {
+      draft.anthropic_base_url = d.default_anthropic_base_url;
+    }
     if (Array.isArray(d?.supported_kinds) && d.supported_kinds.length) {
       if (isNew) {
         draft.kinds = [...d.supported_kinds];
@@ -665,6 +696,7 @@ function paintBackendDrawer() {
   $("#bf-call-src")?.addEventListener("input", e => { draft.call_source = e.target.value; });
   $("#bf-ua")?.addEventListener("input", e => { draft.user_agent = e.target.value; });
   $("#bf-meta")?.addEventListener("input", e => { draft.extra_metadata = e.target.value; });
+  $("#bf-use-balance")?.addEventListener("change", e => { draft.use_balance = e.target.checked; });
   $("#bf-poll")?.addEventListener("input", e => { draft.budget_poll_interval_secs = e.target.value; });
   $("#bf-budget-limit")?.addEventListener("input", e => { draft.budget_limit_usd = e.target.value; });
   $("#bf-budget-interval")?.addEventListener("change", e => { draft.budget_reset_interval = e.target.value; });
@@ -750,7 +782,8 @@ async function saveBackend() {
       }
       const pollSecs = optNum(draft.budget_poll_interval_secs);
       if (pollSecs != null) providerConfig.budget_poll_interval_secs = pollSecs;
-    } else if (pt === "openrouter") {
+    } else if (pt === "openrouter" || pt === "opencode-go") {
+      if (pt === "opencode-go") providerConfig.use_balance = draft.use_balance;
       const pollSecs = optNum(draft.budget_poll_interval_secs);
       if (pollSecs != null) providerConfig.budget_poll_interval_secs = pollSecs;
     }
