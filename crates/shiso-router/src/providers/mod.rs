@@ -14,6 +14,7 @@ pub mod generic;
 pub mod mistral;
 pub mod mistral_login;
 pub mod openai;
+pub mod opencode_go;
 pub mod openrouter;
 pub mod runtime;
 pub mod runware;
@@ -55,6 +56,9 @@ pub enum ProviderType {
     Openrouter,
     /// Mistral AI (API key or Mistral Vibe OAuth login).
     Mistral,
+    /// OpenCode Go coding subscription.
+    #[serde(rename = "opencode-go")]
+    OpencodeGo,
     /// fal.ai media generation endpoints.
     Fal,
     /// Runware image inference task API.
@@ -74,6 +78,7 @@ impl ProviderType {
         match self {
             Self::Openrouter => "openrouter",
             Self::Mistral => "mistral",
+            Self::OpencodeGo => "opencode-go",
             Self::Fal => "fal",
             Self::Runware => "runware",
             Self::Anthropic => "anthropic",
@@ -87,6 +92,7 @@ impl ProviderType {
         match s {
             "openrouter" => Some(Self::Openrouter),
             "mistral" => Some(Self::Mistral),
+            "opencode-go" => Some(Self::OpencodeGo),
             "fal" => Some(Self::Fal),
             "runware" => Some(Self::Runware),
             "anthropic" => Some(Self::Anthropic),
@@ -101,6 +107,7 @@ impl ProviderType {
         &[
             Self::Openrouter,
             Self::Mistral,
+            Self::OpencodeGo,
             Self::Fal,
             Self::Runware,
             Self::Anthropic,
@@ -114,6 +121,7 @@ impl ProviderType {
         match self {
             Self::Openrouter => &openrouter::OpenRouterDriver,
             Self::Mistral => &mistral::MistralDriver,
+            Self::OpencodeGo => &opencode_go::OpencodeGoDriver,
             Self::Fal => &fal::FalDriver,
             Self::Runware => &runware::RunwareDriver,
             Self::Anthropic => &anthropic::AnthropicDriver,
@@ -170,6 +178,22 @@ pub struct OpenRouterConfig {
     pub budget_poll_interval_secs: Option<u64>,
 }
 
+/// Provider-specific configuration for OpenCode Go backends.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpencodeGoConfig {
+    /// Keep routing here once a usage limit is reached.
+    ///
+    /// Only useful with the account's own "Use balance" setting on: requests
+    /// past the limit are then paid from its pay-as-you-go balance. Off by
+    /// default, so that reaching a limit fails over instead of spending.
+    #[serde(default)]
+    pub use_balance: bool,
+    /// Interval in seconds between background usage polls (minimum 10s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_poll_interval_secs: Option<u64>,
+}
+
 /// Typed provider configuration discriminated by [`ProviderType`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum ProviderConfig {
@@ -180,6 +204,8 @@ pub enum ProviderConfig {
     Openrouter(OpenRouterConfig),
     /// Mistral backend configuration.
     Mistral(MistralConfig),
+    /// OpenCode Go backend configuration.
+    OpencodeGo(OpencodeGoConfig),
     /// fal.ai backend with no extra provider settings.
     Fal,
     /// Runware backend with no extra provider settings.
@@ -197,6 +223,7 @@ impl ProviderConfig {
             ProviderType::Generic => Self::Generic,
             ProviderType::Openrouter => Self::Openrouter(OpenRouterConfig::default()),
             ProviderType::Mistral => Self::Mistral(MistralConfig::default()),
+            ProviderType::OpencodeGo => Self::OpencodeGo(OpencodeGoConfig::default()),
             ProviderType::Fal => Self::Fal,
             ProviderType::Runware => Self::Runware,
             ProviderType::Anthropic => Self::Anthropic,
@@ -247,6 +274,12 @@ impl ProviderConfig {
                 validate_poll_interval(cfg.budget_poll_interval_secs)?;
                 Ok(Self::Openrouter(cfg))
             }
+            ProviderType::OpencodeGo => {
+                let cfg: OpencodeGoConfig = serde_json::from_value(normalized)
+                    .map_err(|e| format!("invalid opencode-go provider_config: {e}"))?;
+                validate_poll_interval(cfg.budget_poll_interval_secs)?;
+                Ok(Self::OpencodeGo(cfg))
+            }
             ProviderType::Mistral => {
                 let mut cfg: MistralConfig = serde_json::from_value(normalized)
                     .map_err(|e| format!("invalid mistral provider_config: {e}"))?;
@@ -274,6 +307,9 @@ impl ProviderConfig {
             Self::Mistral(cfg) => {
                 serde_json::to_value(cfg).expect("MistralConfig serializes to JSON")
             }
+            Self::OpencodeGo(cfg) => {
+                serde_json::to_value(cfg).expect("OpencodeGoConfig serializes to JSON")
+            }
         }
     }
 }
@@ -287,6 +323,9 @@ pub struct ProviderDescriptor {
     pub display_name: &'static str,
     /// Default upstream base URL, if the provider has a canonical host.
     pub default_base_url: Option<&'static str>,
+    /// Default base URL for `/v1/messages`, if the provider serves the
+    /// Anthropic API from a different place than [`Self::default_base_url`].
+    pub default_anthropic_base_url: Option<&'static str>,
     /// API wire formats supported by this provider.
     pub supported_kinds: &'static [BackendKind],
     /// Whether this provider supports periodic budget polling.
@@ -390,6 +429,12 @@ pub struct AuthContext<'a> {
     /// body metadata (`metadata.session_id`) share the exact same UUID even
     /// when `session_key` is `None` and a fresh v4 UUID was generated.
     pub resolved_session_uuid: Option<Uuid>,
+    /// Conversation id derived from the request body, for a driver whose
+    /// [`ProviderDriver::derives_conversation_session`] asks for one. `None`
+    /// when the client named its session or the request is not a conversation.
+    pub derived_session_uuid: Option<Uuid>,
+    /// Headers the client sent.
+    pub inbound: &'a HeaderMap,
 }
 
 /// Derives a session UUID from an optional client session key.
@@ -410,7 +455,11 @@ pub fn session_uuid(session_key: Option<&str>) -> Uuid {
     let mut hasher = Sha256::new();
     hasher.update(SESSION_UUID_DOMAIN);
     hasher.update(key.as_bytes());
-    let digest = hasher.finalize();
+    uuid_from_digest(&hasher.finalize().into())
+}
+
+/// Builds an RFC 4122 version-5-shaped UUID from a SHA-256 digest.
+pub(crate) fn uuid_from_digest(digest: &[u8; 32]) -> Uuid {
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     // Set RFC 4122 version 5 (name-based) and variant 1 bits.
@@ -451,6 +500,12 @@ pub trait ProviderDriver: Sync {
 
     /// Populates outbound authentication and provider-specific headers.
     fn apply_auth(&self, headers: &mut HeaderMap, ctx: &AuthContext<'_>);
+
+    /// Returns whether this provider needs a stable conversation id even from
+    /// clients that send no session.
+    fn derives_conversation_session(&self) -> bool {
+        false
+    }
 
     /// Returns whether this driver needs to decorate the JSON request body for
     /// `path` under `provider_config`.
@@ -664,6 +719,8 @@ mod tests {
                 kind: BackendKind::Openai,
                 session_key: Some("sess-1"),
                 resolved_session_uuid: Some(sess),
+                derived_session_uuid: None,
+                inbound: &HeaderMap::new(),
             },
         );
 
@@ -707,6 +764,30 @@ mod tests {
                 b"{}",
             ),
             FailureClass::BudgetExhausted
+        );
+
+        // OpenCode Go: 402 and a missing subscription exhaust the backend; a
+        // 403 about the model or the content is the client's to see.
+        let go = ProviderType::OpencodeGo.driver();
+        assert_eq!(
+            go.classify_error(StatusCode::PAYMENT_REQUIRED, &empty, b""),
+            FailureClass::BudgetExhausted
+        );
+        assert_eq!(
+            go.classify_error(
+                StatusCode::FORBIDDEN,
+                &empty,
+                br#"{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}"#,
+            ),
+            FailureClass::BudgetExhausted
+        );
+        assert_eq!(
+            go.classify_error(
+                StatusCode::FORBIDDEN,
+                &empty,
+                br#"{"type":"error","error":{"type":"ModelError","message":"no access"}}"#,
+            ),
+            FailureClass::ClientError
         );
 
         // Anthropic 400 with credit balance message -> BudgetExhausted; other 400 -> ClientError
@@ -837,6 +918,17 @@ mod tests {
             )
             .is_ok()
         );
+
+        let go = |v: serde_json::Value| ProviderConfig::from_json(ProviderType::OpencodeGo, &v);
+        assert_eq!(
+            go(json!({"use_balance": true})),
+            Ok(ProviderConfig::OpencodeGo(OpencodeGoConfig {
+                use_balance: true,
+                budget_poll_interval_secs: None,
+            }))
+        );
+        assert!(go(json!({"unknown_key": true})).is_err());
+        assert!(go(json!({"budget_poll_interval_secs": 9})).is_err());
 
         // VibeLogin defaults call_source and user_agent
         let parsed =

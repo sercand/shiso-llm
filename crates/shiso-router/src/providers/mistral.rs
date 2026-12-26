@@ -55,6 +55,7 @@ impl ProviderDriver for MistralDriver {
             id: ProviderType::Mistral,
             display_name: "Mistral",
             default_base_url: Some("https://api.mistral.ai"),
+            default_anthropic_base_url: None,
             supported_kinds: &[BackendKind::Openai],
             supports_budget_poll: true,
             supports_oauth_login: true,

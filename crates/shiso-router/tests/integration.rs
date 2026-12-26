@@ -7288,7 +7288,7 @@ async fn admin_providers_and_immutable_provider_type() {
     let mock = MockServer::start().await;
     let router = TestRouter::start("").await;
 
-    // 1. GET /admin/providers returns all 7 descriptors.
+    // 1. GET /admin/providers returns all 8 descriptors.
     let prov_resp = router
         .client
         .get(router.url("/admin/providers"))
@@ -7298,7 +7298,7 @@ async fn admin_providers_and_immutable_provider_type() {
         .unwrap();
     assert_eq!(prov_resp.status(), 200);
     let providers: Vec<serde_json::Value> = prov_resp.json().await.unwrap();
-    assert_eq!(providers.len(), 7);
+    assert_eq!(providers.len(), 8);
     let ids: Vec<&str> = providers
         .iter()
         .map(|p| p["id"].as_str().unwrap())
@@ -7308,6 +7308,7 @@ async fn admin_providers_and_immutable_provider_type() {
         vec![
             "openrouter",
             "mistral",
+            "opencode-go",
             "fal",
             "runware",
             "anthropic",
@@ -8710,4 +8711,447 @@ async fn local_provider_budget_exhaustion_fails_over_and_predicts_depletion() {
     assert_eq!(body3["content"][0]["text"], "fallback-ok");
     assert_eq!(primary_hits.load(Ordering::SeqCst), 2);
     assert_eq!(fallback_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn opencode_go_backend_defaults_and_validation() {
+    let router = TestRouter::start("").await;
+    let create = async |body: serde_json::Value| {
+        let resp = router
+            .client
+            .post(router.url("/admin/backends"))
+            .bearer_auth(&router.admin_token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        (status, resp.text().await.unwrap())
+    };
+
+    let (status, body) = create(serde_json::json!({
+        "name": "go", "provider_type": "opencode-go", "api_key": "k"
+    }))
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let view: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(view["provider_type"], "opencode-go");
+    assert_eq!(view["base_url"], "https://opencode.ai/inference/go/openai");
+    assert_eq!(
+        view["anthropic_base_url"],
+        "https://opencode.ai/inference/go/anthropic"
+    );
+    assert_eq!(view["kinds"], serde_json::json!(["openai", "anthropic"]));
+
+    // A custom host never inherits the production Anthropic URL, which would
+    // be sent this backend's key.
+    let (status, body) = create(serde_json::json!({
+        "name": "half", "provider_type": "opencode-go", "api_key": "k",
+        "base_url": "http://127.0.0.1:1/openai"
+    }))
+    .await;
+    assert_eq!(status, 400);
+    assert!(body.contains("anthropic_base_url"), "{body}");
+
+    let (status, body) = create(serde_json::json!({
+        "name": "openai-only", "provider_type": "opencode-go", "api_key": "k",
+        "base_url": "http://127.0.0.1:1/openai", "kinds": ["openai"]
+    }))
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let view: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(view["anthropic_base_url"].is_null());
+
+    let (status, _) = create(serde_json::json!({
+        "name": "keyless", "provider_type": "opencode-go"
+    }))
+    .await;
+    assert_eq!(status, 400);
+
+    // Moving one URL off OpenCode and leaving the other would keep sending
+    // the key, by then perhaps a proxy's, to the host left behind.
+    let patch = async |body: serde_json::Value| {
+        let resp = router
+            .client
+            .patch(router.url("/admin/backends/go"))
+            .bearer_auth(&router.admin_token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (resp.status().as_u16(), resp.text().await.unwrap())
+    };
+    let proxy = "http://127.0.0.1:1/openai";
+    let (status, body) = patch(serde_json::json!({"base_url": proxy})).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.contains("anthropic_base_url"), "{body}");
+    let (status, _) =
+        patch(serde_json::json!({"anthropic_base_url": "http://127.0.0.1:1/anthropic"})).await;
+    assert_eq!(status, 400);
+    let (status, body) = patch(serde_json::json!({
+        "base_url": proxy, "anthropic_base_url": "http://127.0.0.1:1/anthropic"
+    }))
+    .await;
+    assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
+async fn opencode_go_use_balance_change_applies_at_once() {
+    use shiso_router::providers::BudgetStatus;
+
+    let mock = MockServer::start().await;
+    let full = || go_meter("rate-limited", 100.0, "2027-01-01T05:00:00Z");
+    Mock::given(method("GET"))
+        .and(path("/v1/usage"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"usage": {"rolling": full(), "weekly": full(), "monthly": full()}}),
+        ))
+        .mount(&mock)
+        .await;
+    let (router, _) = router_with_backend("opencode-go", &mock.uri(), None).await;
+    // The background poller is not running in this test: only the change
+    // itself can refresh the snapshot.
+    for (use_balance, expected) in [(true, BudgetStatus::Ok), (false, BudgetStatus::Exhausted)] {
+        let resp = router
+            .client
+            .patch(router.url("/admin/backends/b"))
+            .bearer_auth(&router.admin_token)
+            .json(&serde_json::json!({"provider_config": {"use_balance": use_balance}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let mut status = None;
+        for _ in 0..100 {
+            status = router.state.runtime.budget("b").map(|b| b.status);
+            if status == Some(expected) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(status, Some(expected), "use_balance = {use_balance}");
+    }
+}
+
+/// Starts a router whose model `m` is served by one `provider_type` backend
+/// at `openai_url`, returning it with a client token.
+async fn router_with_backend(
+    provider_type: &str,
+    openai_url: &str,
+    anthropic_url: Option<&str>,
+) -> (TestRouter, String) {
+    let router = TestRouter::start("").await;
+    let mut backend = serde_json::json!({
+        "name": "b", "provider_type": provider_type, "api_key": "go-key",
+        "base_url": openai_url, "kinds": ["openai"]
+    });
+    if let Some(url) = anthropic_url {
+        backend["anthropic_base_url"] = url.into();
+        backend["kinds"] = serde_json::json!(["openai", "anthropic"]);
+    }
+    let model = serde_json::json!({ "name": "m", "targets": [{ "backend": "b" }] });
+    for (path, body) in [("/admin/backends", backend), ("/admin/models", model)] {
+        let resp = router
+            .client
+            .post(router.url(path))
+            .bearer_auth(&router.admin_token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201, "{path}");
+    }
+    let (token, _) = router.create_token().await;
+    (router, token)
+}
+
+/// Posts each body in turn and returns the value of `header` on every
+/// request the mock received.
+async fn upstream_header_per_request(
+    router: &TestRouter,
+    token: &str,
+    mock: &MockServer,
+    requests: &[(&str, serde_json::Value)],
+    header: &str,
+) -> Vec<String> {
+    for (path, body) in requests {
+        let resp = router
+            .client
+            .post(router.url(path))
+            .bearer_auth(token)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{path}");
+        // Read to the end: a response id is recorded as the body passes by.
+        resp.bytes().await.unwrap();
+    }
+    mock.received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            r.headers
+                .get(header)
+                .map_or_else(String::new, |v| v.to_str().unwrap().to_string())
+        })
+        .collect()
+}
+
+fn chat_turns() -> [(&'static str, serde_json::Value); 3] {
+    let chat = "/v1/chat/completions";
+    [
+        (
+            chat,
+            serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        (
+            chat,
+            serde_json::json!({"model": "m", "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "more"}
+            ]}),
+        ),
+        (
+            chat,
+            serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "new"}]}),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn opencode_go_session_is_stable_across_turns() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/openai/v1/chat/completions"))
+        .and(header("authorization", "Bearer go-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "c"})))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/anthropic/v1/messages"))
+        .and(header("x-api-key", "go-key"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "m"})))
+        .mount(&mock)
+        .await;
+    let (router, token) = router_with_backend(
+        "opencode-go",
+        &format!("{}/openai", mock.uri()),
+        Some(&format!("{}/anthropic", mock.uri())),
+    )
+    .await;
+
+    let mut requests = chat_turns().to_vec();
+    requests.push((
+        "/v1/messages",
+        serde_json::json!({"model": "m", "max_tokens": 5,
+            "messages": [{"role": "user", "content": "hi"}]}),
+    ));
+    let ids =
+        upstream_header_per_request(&router, &token, &mock, &requests, "x-opencode-session").await;
+    assert_eq!(ids.len(), 4);
+    assert!(
+        uuid::Uuid::parse_str(ids[0].strip_prefix("ses_").expect("ses_ prefix")).is_ok(),
+        "{ids:?}"
+    );
+    assert_eq!(ids[0], ids[1], "a later turn keeps the id");
+    assert_ne!(ids[0], ids[2], "another conversation has another id");
+    assert!(ids[3].starts_with("ses_"));
+}
+
+#[tokio::test]
+async fn opencode_go_responses_chain_keeps_session() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "resp_1", "object": "response", "status": "completed", "output": []
+        })))
+        .mount(&mock)
+        .await;
+    let (router, token) = router_with_backend("opencode-go", &mock.uri(), None).await;
+
+    let requests = [
+        (
+            "/v1/responses",
+            serde_json::json!({"model": "m", "input": "hi"}),
+        ),
+        (
+            "/v1/responses",
+            serde_json::json!({"model": "m", "previous_response_id": "resp_1", "input": "more"}),
+        ),
+        (
+            "/v1/responses",
+            serde_json::json!({"model": "m", "previous_response_id": "resp_1", "input": "again"}),
+        ),
+    ];
+    let ids =
+        upstream_header_per_request(&router, &token, &mock, &requests, "x-opencode-session").await;
+    assert!(ids[0].starts_with("ses_"), "{ids:?}");
+    assert_eq!(ids[0], ids[1]);
+    assert_eq!(ids[0], ids[2]);
+}
+
+#[tokio::test]
+async fn derived_session_ids_do_not_reach_other_providers() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "c"})))
+        .mount(&mock)
+        .await;
+    let (router, token) = router_with_backend("mistral", &mock.uri(), None).await;
+    let ids =
+        upstream_header_per_request(&router, &token, &mock, &chat_turns(), "x-affinity").await;
+    assert_ne!(ids[0], ids[1], "a client without a session still has none");
+}
+
+fn go_meter(status: &str, percent: f64, resets_at: &str) -> serde_json::Value {
+    serde_json::json!({"status": status, "percent": percent, "resetsAt": resets_at})
+}
+
+const GO_NOT_ENTITLED: &str = r#"{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}"#;
+
+#[tokio::test]
+async fn opencode_go_usage_poll() {
+    use shiso_router::providers::BudgetStatus;
+    use shiso_router::providers::runtime::poll_backend_budget;
+
+    let mock = MockServer::start().await;
+    // The usage endpoint sits beside `/openai`, not under it.
+    let (router, _) =
+        router_with_backend("opencode-go", &format!("{}/openai", mock.uri()), None).await;
+    let state = &router.state;
+    let poll = async |response: ResponseTemplate| {
+        mock.reset().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/usage"))
+            .and(header("authorization", "Bearer go-key"))
+            .respond_with(response)
+            .mount(&mock)
+            .await;
+        let backend = std::sync::Arc::clone(state.routing().resolved_backend("b").unwrap());
+        poll_backend_budget(state, &backend).await.expect("polled")
+    };
+    let usage = |rolling, weekly, monthly| {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "usage": {"rolling": rolling, "weekly": weekly, "monthly": monthly}
+        }))
+    };
+    let (soon, later, last) = (
+        "2027-01-01T05:00:00Z",
+        "2027-01-04T00:00:00Z",
+        "2027-01-20T00:00:00Z",
+    );
+
+    // Within limits: the meter closest to its limit is the one reported.
+    let snap = poll(usage(
+        go_meter("ok", 40.0, soon),
+        go_meter("ok", 70.0, later),
+        go_meter("ok", 10.0, last),
+    ))
+    .await;
+    assert_eq!(snap.status, BudgetStatus::Ok);
+    assert_eq!(snap.usage_pct, Some(70.0));
+    assert_eq!(snap.reset_at.as_deref(), Some(later));
+    assert_eq!((snap.remaining_usd, snap.limit_usd), (None, None));
+
+    // At two limits the backend is unusable until the later one resets.
+    let at_limits = || {
+        usage(
+            go_meter("rate-limited", 100.0, soon),
+            go_meter("rate-limited", 100.0, later),
+            go_meter("ok", 60.0, last),
+        )
+    };
+    let snap = poll(at_limits()).await;
+    assert_eq!(snap.status, BudgetStatus::Exhausted);
+    assert_eq!(snap.usage_pct, Some(100.0));
+    assert_eq!(snap.reset_at.as_deref(), Some(later));
+
+    // A lapsed subscription is not a bad key: polling goes on, so a renewed
+    // one is picked up without an admin edit.
+    let snap = poll(ResponseTemplate::new(403).set_body_string(GO_NOT_ENTITLED)).await;
+    assert_eq!(snap.status, BudgetStatus::Exhausted);
+    assert!(snap.error.unwrap().contains("subscription"));
+    assert!(!state.runtime.is_auth_expired("b"));
+    let ok = || go_meter("ok", 1.0, soon);
+    assert_eq!(poll(usage(ok(), ok(), ok())).await.status, BudgetStatus::Ok);
+
+    assert_eq!(
+        poll(ResponseTemplate::new(500)).await.status,
+        BudgetStatus::Error
+    );
+    let empty = ResponseTemplate::new(200).set_body_json(serde_json::json!({"usage": {}}));
+    assert_eq!(poll(empty).await.status, BudgetStatus::Unknown);
+
+    // Opted in to paying past the limit: still eligible at it.
+    let resp = router
+        .client
+        .patch(router.url("/admin/backends/b"))
+        .bearer_auth(&router.admin_token)
+        .json(&serde_json::json!({"provider_config": {"use_balance": true}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let snap = poll(at_limits()).await;
+    assert_eq!(snap.status, BudgetStatus::Ok);
+    assert_eq!(snap.usage_pct, Some(100.0));
+    assert_eq!(snap.payg_enabled, Some(true));
+
+    poll(ResponseTemplate::new(401)).await;
+    assert!(state.runtime.is_auth_expired("b"));
+}
+
+#[tokio::test]
+async fn opencode_go_fails_over_without_subscription() {
+    let go = MockServer::start().await;
+    let other = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(403).set_body_string(GO_NOT_ENTITLED))
+        .mount(&go)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "other"})))
+        .mount(&other)
+        .await;
+    let (router, token) = router_with_backend("opencode-go", &go.uri(), None).await;
+    for (path, body) in [
+        (
+            "/admin/backends",
+            serde_json::json!({"name": "other", "provider_type": "openai",
+                "api_key": "k", "base_url": other.uri()}),
+        ),
+        (
+            "/admin/models",
+            serde_json::json!({"name": "both", "targets": [
+                {"backend": "b", "priority": 0}, {"backend": "other", "priority": 1}]}),
+        ),
+    ] {
+        let resp = router
+            .client
+            .post(router.url(path))
+            .bearer_auth(&router.admin_token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201, "{path}");
+    }
+    let resp = router
+        .client
+        .post(router.url("/v1/chat/completions"))
+        .bearer_auth(&token)
+        .json(
+            &serde_json::json!({"model": "both", "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["id"], "other");
 }

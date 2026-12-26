@@ -18,6 +18,7 @@ impl ProviderDriver for GenericDriver {
             id: ProviderType::Generic,
             display_name: "Generic",
             default_base_url: None,
+            default_anthropic_base_url: None,
             supported_kinds: &[BackendKind::Openai, BackendKind::Anthropic],
             supports_budget_poll: false,
             supports_oauth_login: false,

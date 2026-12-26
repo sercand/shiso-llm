@@ -19,6 +19,7 @@ use crate::active::ActiveGuard;
 use crate::balancer::{Backend, BilledUsage, RouteQos, Target};
 use crate::catalog::{ImageApi, OnShedWithoutFallback};
 use crate::config::BackendKind;
+use crate::conversation::derive_session_uuid;
 use crate::error::AppError;
 use crate::fal::{self, FalOp};
 use crate::image_inputs::ImageInputs;
@@ -39,6 +40,16 @@ use crate::trace::Tracer;
 /// into the relayed response stream untouched if the response is returned to
 /// the client.
 const ERROR_BODY_CAP: usize = 64 * 1024;
+
+/// Inbound headers that name the client's session, in precedence order: the
+/// router's own spellings, then the ones coding agents send natively.
+const SESSION_HEADERS: [&str; 5] = [
+    "x-session-id",
+    "session_id",
+    "x-opencode-session",
+    "x-claude-code-session-id",
+    "session-id",
+];
 
 /// Session affinity hints extracted from inbound request headers and JSON body.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -111,7 +122,7 @@ struct SessionBodyProbe {
 
 /// Extracts session affinity hints from inbound HTTP headers and optional
 /// raw JSON request body, following the precedence order:
-/// 1. HTTP headers: `x-session-id`, then `session_id`
+/// 1. HTTP headers, in the order of [`SESSION_HEADERS`]
 /// 2. `/v1/responses` & `/v1/responses/input_tokens`: `prompt_cache_key`,
 ///    `conversation`, and `previous_response_id`
 /// 3. `/v1/messages` & `/v1/messages/count_tokens`: `metadata.user_id`
@@ -136,7 +147,7 @@ pub(crate) fn extract_session_hint(
         s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
     };
 
-    let mut session_key = header_str("x-session-id").or_else(|| header_str("session_id"));
+    let mut session_key = SESSION_HEADERS.into_iter().find_map(header_str);
     let mut previous_response_id = None;
 
     let is_responses = matches!(path, "/v1/responses" | "/v1/responses/input_tokens");
@@ -454,6 +465,10 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
         }
     }
     let resolved_uuid = session_uuid(session_key.as_deref());
+    // Derived at most once, and only if a provider that needs it is reached:
+    // it costs a full parse of the body. Deliberately not a `session_key`,
+    // which would make every sessionless client sticky on every provider.
+    let mut derived_session: Option<Option<Uuid>> = None;
 
     let (primary_candidates, fallback_candidates, skipped) = match &dispatch {
         Some(d) => (
@@ -635,6 +650,12 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
         let mut reshape: Option<Reshape> = None;
         let mut direct_url: Option<Url> = None;
         let driver = backend.provider_type.driver();
+        let derived_uuid = if session_key.is_none() && driver.derives_conversation_session() {
+            *derived_session
+                .get_or_insert_with(|| derive_session_uuid(&key.id, model, &path, body.as_ref()))
+        } else {
+            None
+        };
         let needs_decoration = driver.needs_body_decoration(&backend.provider_config, &path);
         let converts_images = matches!(target.image_api, ImageApi::Fal | ImageApi::Runware)
             && matches!(
@@ -730,8 +751,11 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
             backend,
             kind,
             force_flex,
-            session_key.as_deref(),
-            resolved_uuid,
+            SessionIds {
+                key: session_key.as_deref(),
+                resolved: resolved_uuid,
+                derived: derived_uuid,
+            },
         );
         match &mut reshape {
             Some(Reshape::Fal { .. }) => {
@@ -863,7 +887,11 @@ pub(crate) async fn proxy_request(desc: ProxyRequestDesc) -> Result<Response, Ap
                     if !target.fallback_only && path == "/v1/responses" {
                         let runtime = Arc::clone(&state.runtime);
                         let backend_name = backend.name.clone();
-                        let sk = session_key.clone();
+                        // A follow-up that names only this response carries
+                        // no history to derive from, so it inherits the id.
+                        let sk = session_key
+                            .clone()
+                            .or_else(|| derived_uuid.map(|id| id.to_string()));
                         Some(Box::new(move |resp_id: String| {
                             runtime.pin_response(
                                 &resp_id,
@@ -1832,6 +1860,17 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
         || name == header::UPGRADE
 }
 
+/// The ids a request's session is known by, for the headers sent upstream.
+#[derive(Clone, Copy)]
+struct SessionIds<'a> {
+    /// The client's own session key, if it sent one.
+    key: Option<&'a str>,
+    /// UUID form of `key`, or a random one without it.
+    resolved: Uuid,
+    /// Id derived from the conversation's opening, for drivers that ask.
+    derived: Option<Uuid>,
+}
+
 /// Builds the outbound header set from scratch (allowlist) — the client's
 /// credentials are never forwarded, and the backend's key is injected in
 /// the header the wire format being spoken (`kind`) expects. A dual-kind
@@ -1842,8 +1881,7 @@ fn upstream_headers(
     backend: &Backend,
     kind: BackendKind,
     force_flex: bool,
-    session_key: Option<&str>,
-    resolved_uuid: Uuid,
+    session: SessionIds<'_>,
 ) -> HeaderMap {
     let mut out = HeaderMap::new();
 
@@ -1908,8 +1946,10 @@ fn upstream_headers(
         anthropic_version: &backend.anthropic_version,
         provider_config: &backend.provider_config,
         kind,
-        session_key,
-        resolved_session_uuid: Some(resolved_uuid),
+        session_key: session.key,
+        resolved_session_uuid: Some(session.resolved),
+        derived_session_uuid: session.derived,
+        inbound,
     };
     backend
         .provider_type
@@ -2459,7 +2499,12 @@ mod tests {
         kind: BackendKind,
         force_flex: bool,
     ) -> HeaderMap {
-        upstream_headers(inbound, b, kind, force_flex, None, session_uuid(None))
+        let session = SessionIds {
+            key: None,
+            resolved: session_uuid(None),
+            derived: None,
+        };
+        upstream_headers(inbound, b, kind, force_flex, session)
     }
 
     #[test]
@@ -2879,5 +2924,26 @@ mod tests {
             extract_session_hint(&empty, "/v1/messages", Some(anth_body)).session_key,
             Some("user-99".into())
         );
+
+        // 5. Native coding-agent session headers, below the router's own.
+        for name in [
+            "x-opencode-session",
+            "x-claude-code-session-id",
+            "session-id",
+        ] {
+            let mut native = HeaderMap::new();
+            native.insert(name, HeaderValue::from_static("native"));
+            assert_eq!(
+                extract_session_hint(&native, "/v1/messages", Some(anth_body)).session_key,
+                Some("native".into()),
+                "{name}"
+            );
+            native.insert("x-session-id", HeaderValue::from_static("own"));
+            assert_eq!(
+                extract_session_hint(&native, "/v1/messages", None).session_key,
+                Some("own".into()),
+                "{name}"
+            );
+        }
     }
 }

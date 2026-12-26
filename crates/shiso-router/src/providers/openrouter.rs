@@ -55,6 +55,7 @@ impl ProviderDriver for OpenRouterDriver {
             id: ProviderType::Openrouter,
             display_name: "OpenRouter",
             default_base_url: Some("https://openrouter.ai/api"),
+            default_anthropic_base_url: None,
             supported_kinds: &[BackendKind::Openai, BackendKind::Anthropic],
             supports_budget_poll: true,
             supports_oauth_login: false,

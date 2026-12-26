@@ -18,6 +18,7 @@ impl ProviderDriver for FalDriver {
             id: ProviderType::Fal,
             display_name: "fal.ai",
             default_base_url: Some("https://fal.run"),
+            default_anthropic_base_url: None,
             supported_kinds: &[BackendKind::Openai],
             supports_budget_poll: false,
             supports_oauth_login: false,

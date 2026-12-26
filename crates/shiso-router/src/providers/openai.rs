@@ -18,6 +18,7 @@ impl ProviderDriver for OpenAiDriver {
             id: ProviderType::Openai,
             display_name: "OpenAI",
             default_base_url: Some("https://api.openai.com"),
+            default_anthropic_base_url: None,
             supported_kinds: &[BackendKind::Openai],
             supports_budget_poll: false,
             supports_oauth_login: false,
