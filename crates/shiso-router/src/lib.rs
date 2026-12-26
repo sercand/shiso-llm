@@ -188,7 +188,7 @@ pub async fn run(args: cli::RouterArgs) -> anyhow::Result<()> {
     );
 
     let main_srv = axum::serve(listener, app).with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
+        shutdown_signal().await;
         tracing::info!("shutting down");
     });
 
@@ -198,9 +198,8 @@ pub async fn run(args: cli::RouterArgs) -> anyhow::Result<()> {
             .await
             .map_err(|e| anyhow::anyhow!("failed to bind admin listener {admin_addr}: {e}"))?;
         let budget_poller = providers::runtime::spawn_budget_poller(state.clone());
-        let admin_srv = axum::serve(admin_listener, admin_app).with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        });
+        let admin_srv =
+            axum::serve(admin_listener, admin_app).with_graceful_shutdown(shutdown_signal());
         let res = tokio::try_join!(main_srv, admin_srv)
             .map(|_| ())
             .map_err(|e| anyhow::anyhow!("server error: {e}"));
@@ -219,6 +218,34 @@ pub async fn run(args: cli::RouterArgs) -> anyhow::Result<()> {
     let _ = log_writer.await;
 
     serve_result
+}
+
+/// Resolves on the first interrupt or termination signal.
+///
+/// Service managers and container runtimes stop a process with SIGTERM. Both
+/// signals have to drain the same way, or a routine stop would skip the log
+/// writer's flush and lose the rows still buffered in it.
+#[cfg(unix)]
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut terminate = match signal(SignalKind::terminate()) {
+        Ok(stream) => stream,
+        Err(error) => {
+            tracing::warn!(%error, "SIGTERM could not be listened for; interrupt still works");
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        }
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate.recv() => {}
+    }
+}
+
+/// Resolves on the first interrupt.
+#[cfg(not(unix))]
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
 }
 fn admin_routes(state: AppState) -> Router<AppState> {
     Router::new()
