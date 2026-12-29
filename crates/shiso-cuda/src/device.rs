@@ -76,14 +76,111 @@ fn bind_ordinal(bound: &mut Option<u32>, ordinal: u32) -> CoreResult<()> {
 pub(crate) struct OwnedStream(CuStream);
 
 impl OwnedStream {
-    /// Opens a stream.
+    /// Opens a non-blocking stream at default priority.
     pub(crate) fn open() -> SysResult<Self> {
-        nvidia::stream_create().map(Self)
+        nvidia::stream_create_with_priority(0).map(Self)
+    }
+
+    /// Opens a non-blocking stream at `priority`.
+    pub(crate) fn open_with_priority(priority: i32) -> SysResult<Self> {
+        nvidia::stream_create_with_priority(priority).map(Self)
     }
 
     /// The handle, for a call that is about to use it.
     pub(crate) const fn get(&self) -> CuStream {
         self.0
+    }
+}
+
+/// Size of the reusable page-locked staging ring for small H2D descriptor/token copies.
+const SMALL_H2D_RING_BYTES: usize = 1 << 20; // 1 MiB
+/// Maximum single H2D copy routed through the async pinned staging ring.
+const SMALL_H2D_MAX_BYTES: usize = 64 << 10; // 64 KiB
+
+/// Reusable page-locked host staging ring that lets small H2D transfers
+/// (tokens, positions, batch metadata, pointer tables) enqueue via
+/// `cuMemcpyHtoDAsync` without draining `work_stream`.
+#[derive(Debug)]
+struct SmallH2dRing {
+    ptr: crate::sys::PinnedPtr,
+    cursor: Mutex<usize>,
+}
+
+impl SmallH2dRing {
+    fn open() -> SysResult<Self> {
+        let ptr = nvidia::mem_host_alloc(SMALL_H2D_RING_BYTES as u64)?;
+        Ok(Self {
+            ptr,
+            cursor: Mutex::new(0),
+        })
+    }
+
+    fn reset(&self) {
+        *self.cursor.lock() = 0;
+    }
+
+    /// Copies `src` into `dst` on `stream` asynchronously when `src.len() <= SMALL_H2D_MAX_BYTES`,
+    /// falling back to synchronous `memcpy_htod` for larger transfers.
+    ///
+    /// # Safety
+    ///
+    /// `dst .. dst + src.len()` must lie inside a live device allocation.
+    unsafe fn copy_htod(
+        &self,
+        dst: DevicePtr,
+        src: &[u8],
+        stream: CuStream,
+    ) -> SysResult<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        if src.len() > SMALL_H2D_MAX_BYTES {
+            // SAFETY: caller guarantees `dst` is valid for `src.len()` bytes.
+            unsafe { nvidia::memcpy_htod(dst, src, stream) }?;
+            self.reset();
+            return Ok(());
+        }
+        let mut cursor = self.cursor.lock();
+        let mut off = (*cursor + 15) & !15;
+        if off + src.len() > SMALL_H2D_RING_BYTES {
+            // Drain stream before reusing the front of the pinned ring.
+            // SAFETY: `stream` is live.
+            unsafe { nvidia::stream_synchronize(stream) }?;
+            off = 0;
+        }
+        // SAFETY: `self.ptr` is a live `SMALL_H2D_RING_BYTES` pinned allocation,
+        // `off + src.len() <= SMALL_H2D_RING_BYTES`, and nothing queued on `stream`
+        // still reads `[off .. off + src.len())` because `cursor` only wraps after
+        // `stream_synchronize`.
+        unsafe {
+            let slot_ptr = (self.ptr.raw() + off) as *mut u8;
+            std::ptr::copy_nonoverlapping(src.as_ptr(), slot_ptr, src.len());
+            nvidia::memcpy_htod_pinned(
+                dst,
+                crate::sys::PinnedPtr::from_raw(self.ptr.raw() + off),
+                src.len(),
+                stream,
+            )?;
+        }
+        *cursor = off + src.len();
+        Ok(())
+    }
+}
+
+impl Drop for SmallH2dRing {
+    fn drop(&mut self) {
+        // SAFETY: `DeviceCtx` field drop order destroys streams before `h2d_ring`
+        // (or wait: we sync before freeing host memory in `DeviceCtx::drop` via
+        // field order — wait, `SmallH2dRing` is placed before `ctx` and after
+        // `work`? No! `work` must finish before freeing pinned memory, so sync
+        // happens when `h2d_ring` drops AFTER `work`? No: streams don't sync on
+        // destroy, so `h2d_ring` lives right after `ctx`? No, context must outlive
+        // `mem_host_free`!). Therefore we free pinned memory while `ctx` is live.
+        if let Err(err) = unsafe { nvidia::mem_host_free(self.ptr) }
+            && !err.is_teardown_noop()
+        {
+            tracing::error!(error = %err, "pinned H2D ring free failed");
+        }
     }
 }
 
@@ -167,6 +264,8 @@ pub(crate) struct DeviceCtx {
     /// Where the main stream was at the fork, and the branch at its end.
     fork_event: OwnedEvent,
     join_event: OwnedEvent,
+    /// Reusable 1 MiB pinned host ring for async small H2D copies (dropped before `ctx`).
+    h2d_ring: SmallH2dRing,
     ctx: OwnedContext,
     multiprocessors: u32,
     /// Whether the device shares its memory with the host; see
@@ -198,13 +297,22 @@ impl DeviceCtx {
         unsafe { nvidia::ctx_set_current(ctx.ctx) }?;
         let multiprocessors = nvidia::multiprocessor_count(device)?;
         let integrated = nvidia::integrated(device)?;
-        let work = OwnedStream::open()?;
-        let capture = OwnedStream::open()?;
-        let side_work = OwnedStream::open()?;
-        let side_capture = OwnedStream::open()?;
+        let (least_prio, greatest_prio) = nvidia::stream_priority_range().unwrap_or((0, 0));
+        let work = OwnedStream::open_with_priority(greatest_prio)?;
+        let capture = OwnedStream::open_with_priority(greatest_prio)?;
+        let side_work = OwnedStream::open_with_priority(least_prio)?;
+        let side_capture = OwnedStream::open_with_priority(least_prio)?;
         let fork_event = OwnedEvent::open()?;
         let join_event = OwnedEvent::open()?;
-        tracing::debug!(ordinal, multiprocessors, integrated, "opened CUDA device");
+        let h2d_ring = SmallH2dRing::open()?;
+        tracing::debug!(
+            ordinal,
+            multiprocessors,
+            integrated,
+            least_prio,
+            greatest_prio,
+            "opened CUDA device"
+        );
         Ok(Self {
             work,
             capture,
@@ -212,6 +320,7 @@ impl DeviceCtx {
             side_capture,
             fork_event,
             join_event,
+            h2d_ring,
             ctx,
             multiprocessors,
             integrated,
@@ -505,7 +614,12 @@ pub(crate) fn copy_h2d(backend: &CudaBackend, dst: DeviceView<'_>, src: &[u8]) -
     // SAFETY: `resolve` proved the range lies inside a live allocation and the
     // length check above proved `src` is exactly that long. The lock is still
     // held, so nothing can free the allocation under the copy.
-    unsafe { nvidia::memcpy_htod(ptr, src, backend.device.work_stream()) }?;
+    unsafe {
+        backend
+            .device
+            .h2d_ring
+            .copy_htod(ptr, src, backend.device.work_stream())
+    }?;
     Ok(())
 }
 
@@ -654,7 +768,12 @@ pub(crate) fn pack_pointers(
     // SAFETY: `resolve` proved the destination range lies inside a live
     // allocation and is exactly `want` bytes, which is the length of `bytes`.
     // The lock is still held, so nothing can free the allocation under the copy.
-    unsafe { nvidia::memcpy_htod(ptr, &bytes, backend.device.work_stream()) }?;
+    unsafe {
+        backend
+            .device
+            .h2d_ring
+            .copy_htod(ptr, &bytes, backend.device.work_stream())
+    }?;
     Ok(())
 }
 
@@ -683,6 +802,7 @@ pub(crate) fn copy_d2h(
     // length check above proved `dst` is exactly that long. The lock is still
     // held, so nothing can free the allocation under the copy.
     unsafe { nvidia::memcpy_dtoh(dst, ptr, backend.device.work_stream()) }?;
+    backend.device.h2d_ring.reset();
     Ok(())
 }
 
@@ -729,6 +849,7 @@ pub(crate) fn sync(backend: &CudaBackend) -> CoreResult<()> {
     // SAFETY: the work stream is owned by `backend.device` and lives as long as
     // the borrow.
     unsafe { nvidia::stream_synchronize(backend.device.work_stream()) }?;
+    backend.device.h2d_ring.reset();
     Ok(())
 }
 

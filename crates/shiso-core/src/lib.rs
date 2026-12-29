@@ -38,7 +38,7 @@ pub mod profile;
 pub use backend::{
     Backend, BlasBackend, CoopLaunch, DEVICE_POINTER_BYTES, Extent3, FnConst, FnConstValue,
     GemmDType, GemmDesc, GemmOp, GemmReduction, GraphBackend, GraphCapture, GraphKey, HostGemm,
-    HostGemmDesc, KernelArg, KernelRef, LaunchArgs, MemoryInfo, PointerPack,
+    HostGemmDesc, KernelArg, KernelRef, LaunchArgs, MemoryInfo, Mxfp8GemmDesc, PointerPack,
 };
 pub use buffer::{
     DeviceBuffer, DeviceView, HostBytes, RawBuffer, alloc, alloc_tagged, import_host,

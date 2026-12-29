@@ -893,6 +893,17 @@ impl SeqSlot {
     /// that ignored the hint could produce - is taken over the row rebuilt
     /// from the entries with every other id out of reach, and said out loud.
     pub(crate) fn choose_top(&mut self, top: &shiso_core::model::RowTop, vocab: usize) -> TokenId {
+        self.choose_candidates(top, vocab, false)
+    }
+
+    /// A keyed verification can certify a subset for one specific draw
+    /// even if the sequence has no top-k filter.
+    pub(crate) fn choose_candidates(
+        &mut self,
+        top: &shiso_core::model::RowTop,
+        vocab: usize,
+        certified: bool,
+    ) -> TokenId {
         let (ids, values): (Vec<u32>, Vec<f32>) = top
             .ids
             .iter()
@@ -902,7 +913,7 @@ impl SeqSlot {
             .unzip();
         let keyed = self.rule == DrawRule::Keyed;
         let (params, _) = self.draw();
-        let exact = params.is_greedy() && !ids.is_empty()
+        let exact = (certified || params.is_greedy()) && !ids.is_empty()
             || params
                 .top_k
                 .is_some_and(|k| usize::try_from(k.get()).is_ok_and(|k| k <= ids.len()));
@@ -1020,6 +1031,23 @@ impl SeqSlot {
     /// Whether this sequence draws by the keyed rule.
     pub(crate) fn is_keyed(&self) -> bool {
         self.rule == DrawRule::Keyed
+    }
+
+    /// Whether this sequence can use the 1-sync GPU-chained PCA-256 + FP64 Optimal
+    /// Block Verification path (`temperature > 0`, `top_k = None`, `top_p >= 1.0`,
+    /// `min_p >= 0`, no active tool-call scaffold / greedy parser override).
+    pub(crate) fn gpu_spec_eligible(&self) -> bool {
+        if self.scaffold.is_some() || self.draws_argmax() {
+            return false;
+        }
+        let p = self.sampling;
+        p.temperature > 0.0
+            && p.temperature.is_finite()
+            && p.top_k.is_none()
+            && p.top_p >= 1.0
+            && p.top_p.is_finite()
+            && p.min_p >= 0.0
+            && p.min_p < 1.0
     }
 
     /// The half-open range of the prompt this quantum covers.

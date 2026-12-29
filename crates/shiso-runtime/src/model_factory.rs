@@ -637,12 +637,12 @@ fn open_nemochonk_tower(
 fn load_nemochonk(
     backend: &Arc<dyn Backend>,
     path: &Path,
-    ctx: u32,
+    mut opts: EngineOptions,
     args: &ServeOptions,
     defaults: FamilyDefaults,
 ) -> Result<Loaded, FactoryError> {
     use crate::options::ExpertResidencyChoice;
-    use shiso_models::nemochonk::Residency;
+    use shiso_models::nemochonk::{Residency, model::LoadOptions, ops::DecodePacking};
 
     if !path.is_dir() {
         return Err(FactoryError::Load(CoreError::InvalidValue {
@@ -666,6 +666,22 @@ fn load_nemochonk(
         },
     };
     let cfg = NemoChonkConfig::from_dir(path).map_err(FactoryError::Load)?;
+    // The vision tower lives inside the checkpoint's consolidated shards rather
+    // than in a standalone `--vision` file, so `ServeOptions::late_reserve_bytes`
+    // only sees `params.json` (or a directory). Add the tower's resident weight
+    // bytes here (and `--vision-cache-mb` when `--vision` named a directory) so
+    // `kv_fit` / `kv_check` set aside the memory `open_vision_tower` will take.
+    if let Some(vision_path) = args.vision.as_deref() {
+        let mut extra_vision = NemoChonkVisionTower::weight_bytes(&cfg);
+        if !vision_path.is_file() {
+            extra_vision =
+                extra_vision.saturating_add(args.vision_cache_mb.saturating_mul(1 << 20));
+        }
+        opts.kv_fit = opts.kv_fit.map(|fit| fit.with_extra_reserve(extra_vision));
+        opts.kv_check = opts
+            .kv_check
+            .map(|check| check.with_extra_reserve(extra_vision));
+    }
     let pool_pages = args
         .kv_pool_pages()
         .map_err(|error| {
@@ -674,19 +690,37 @@ fn load_nemochonk(
                 value: error.to_string(),
             })
         })?
-        .unwrap_or(shiso_models::nemochonk::ckpt::DEFAULT_POOL_PAGES);
+        .unwrap_or_else(|| {
+            shiso_core::page::pages_for(opts.ctx.min(cfg.max_position_embeddings))
+                .max(opts.kv_pool_pages)
+        });
     let cache_opts = shiso_models::nemochonk::NemoChonkCacheOpts {
         pool_pages,
-        ckpt_slots: args.kv_checkpoints,
+        ckpt_slots: opts.kv_ckpt_slots,
     };
-    let mut model = NemoChonkModel::load_with_cache_opts(
+    let packing = if args.no_pack_halves {
+        DecodePacking::Original
+    } else if std::env::var("SHISO_NEMOCHONK_PACKING")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("lossless"))
+    {
+        DecodePacking::Lossless
+    } else {
+        DecodePacking::Mxfp8
+    };
+    let mut model = NemoChonkModel::load_configured(
         Arc::clone(backend),
         path,
         cfg,
-        ctx,
+        opts.ctx,
         args.spec_k,
-        residency,
-        cache_opts,
+        LoadOptions {
+            residency,
+            cache: cache_opts,
+            packing,
+            kv_fit: opts.kv_fit,
+            kv_check: opts.kv_check,
+        },
     )
     .map_err(FactoryError::Load)?;
     if let Some(edit_path) = args.abliteration_edit.as_deref() {
@@ -814,7 +848,7 @@ pub fn load_model(
     }
 
     if NemoChonkConfig::describes(config) {
-        return load_nemochonk(backend, path, opts.ctx, args, defaults);
+        return load_nemochonk(backend, path, opts, args, defaults);
     }
 
     // The sparse family's directory containers - MLX shards, the reference

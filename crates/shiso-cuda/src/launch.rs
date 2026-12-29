@@ -52,47 +52,96 @@ struct Slot {
     bytes: usize,
 }
 
+/// Inline stack capacity for packed launch arguments (zero heap allocations
+/// on every kernel launch with up to 32 arguments and 64 8-byte words).
+const INLINE_SLOTS: usize = 32;
+const INLINE_WORDS: usize = 64;
+
 /// The packed argument list for one launch.
 ///
 /// Built fresh per launch. It borrows nothing from the buffer table: a device
 /// address is copied into a slot while the table lock is held, so the list is
-/// self-contained by the time the driver sees it.
+/// self-contained by the time the driver sees it. Uses stack storage for the
+/// common case (`<= 32` args / `<= 64` u64 words) so hot decode loops incur
+/// zero heap allocations per launch.
 pub(crate) struct Argv {
-    /// Slot storage. Eight-byte aligned by construction, which is the alignment
-    /// every parameter type this backend passes needs.
-    words: Vec<u64>,
-    slots: Vec<Slot>,
-    /// Rebuilt by [`Argv::params`] from `words`, never kept across a push.
-    params: Vec<*mut c_void>,
+    inline_words: [u64; INLINE_WORDS],
+    inline_slots: [Slot; INLINE_SLOTS],
+    inline_params: [*mut c_void; INLINE_SLOTS],
+    words_len: usize,
+    slots_len: usize,
+    heap_words: Option<Vec<u64>>,
+    heap_slots: Option<Vec<Slot>>,
+    heap_params: Vec<*mut c_void>,
 }
 
 impl Argv {
     /// An empty list, sized for `capacity` arguments.
     fn with_capacity(capacity: usize) -> Self {
+        let heap_slots = (capacity > INLINE_SLOTS).then(|| Vec::with_capacity(capacity));
+        let heap_words = (capacity > INLINE_WORDS).then(|| Vec::with_capacity(capacity));
         Self {
-            words: Vec::with_capacity(capacity),
-            slots: Vec::with_capacity(capacity),
-            params: Vec::with_capacity(capacity),
+            inline_words: [0; INLINE_WORDS],
+            inline_slots: [Slot { start: 0, bytes: 0 }; INLINE_SLOTS],
+            inline_params: [std::ptr::null_mut(); INLINE_SLOTS],
+            words_len: 0,
+            slots_len: 0,
+            heap_words,
+            heap_slots,
+            heap_params: Vec::new(),
+        }
+    }
+
+    fn push_word(&mut self, w: u64) {
+        if let Some(hw) = &mut self.heap_words {
+            hw.push(w);
+        } else if self.words_len < INLINE_WORDS {
+            self.inline_words[self.words_len] = w;
+            self.words_len += 1;
+        } else {
+            let mut hw = Vec::with_capacity(INLINE_WORDS * 2);
+            hw.extend_from_slice(&self.inline_words[..self.words_len]);
+            hw.push(w);
+            self.heap_words = Some(hw);
+        }
+    }
+
+    fn push_slot(&mut self, slot: Slot) {
+        if let Some(hs) = &mut self.heap_slots {
+            hs.push(slot);
+        } else if self.slots_len < INLINE_SLOTS {
+            self.inline_slots[self.slots_len] = slot;
+            self.slots_len += 1;
+        } else {
+            let mut hs = Vec::with_capacity(INLINE_SLOTS * 2);
+            hs.extend_from_slice(&self.inline_slots[..self.slots_len]);
+            hs.push(slot);
+            self.heap_slots = Some(hs);
+        }
+    }
+
+    fn slots_slice(&self) -> &[Slot] {
+        match &self.heap_slots {
+            Some(hs) => hs.as_slice(),
+            None => &self.inline_slots[..self.slots_len],
         }
     }
 
     /// Appends one argument's bytes as a new slot.
     fn push(&mut self, bytes: &[u8]) {
-        let start = self.words.len();
+        let start = match &self.heap_words {
+            Some(hw) => hw.len(),
+            None => self.words_len,
+        };
         for chunk in bytes.chunks(size_of::<u64>()) {
             let mut word = [0_u8; size_of::<u64>()];
             word[..chunk.len()].copy_from_slice(chunk);
-            // Native byte order: the slot is a copy of the value's in-memory
-            // image, and the device shares this host's byte order.
-            self.words.push(u64::from_ne_bytes(word));
+            self.push_word(u64::from_ne_bytes(word));
         }
         if bytes.is_empty() {
-            // A zero-length by-value argument still occupies a parameter slot,
-            // so it gets a word to point at rather than an address that would
-            // collide with the next argument's.
-            self.words.push(0);
+            self.push_word(0);
         }
-        self.slots.push(Slot {
+        self.push_slot(Slot {
             start,
             bytes: bytes.len(),
         });
@@ -100,16 +149,20 @@ impl Argv {
 
     /// Number of parameter slots.
     pub(crate) fn len(&self) -> usize {
-        self.slots.len()
+        self.slots_slice().len()
     }
 
     /// The bytes of one slot, for a caller checking what was packed.
     #[cfg(test)]
     pub(crate) fn slot(&self, index: usize) -> Option<Vec<u8>> {
-        let slot = *self.slots.get(index)?;
+        let slot = *self.slots_slice().get(index)?;
         let words = slot.bytes.div_ceil(size_of::<u64>()).max(1);
+        let word_slice = match &self.heap_words {
+            Some(hw) => hw.as_slice(),
+            None => &self.inline_words[..self.words_len],
+        };
         let mut bytes = Vec::with_capacity(words * size_of::<u64>());
-        for word in self.words.get(slot.start..slot.start + words)? {
+        for word in word_slice.get(slot.start..slot.start + words)? {
             bytes.extend_from_slice(&word.to_ne_bytes());
         }
         bytes.truncate(slot.bytes);
@@ -117,36 +170,38 @@ impl Argv {
     }
 
     /// The pointer array the driver takes.
-    ///
-    /// Built here rather than during packing: `words` grows while arguments are
-    /// appended, and a pointer taken before a reallocation would address memory
-    /// the vector no longer owns. The returned slice borrows `self`, so the
-    /// pointers cannot outlive the storage they address.
     pub(crate) fn params(&mut self) -> &mut [*mut c_void] {
-        let base = self.words.as_mut_ptr();
-        self.params.clear();
-        for slot in &self.slots {
-            // SAFETY: `slot.start` is an index into `words` that `push`
-            // produced and `words` has only grown since, so the offset stays
-            // inside the same allocation.
-            let ptr = unsafe { base.add(slot.start) };
-            self.params.push(ptr.cast::<c_void>());
+        let base = match &mut self.heap_words {
+            Some(hw) => hw.as_mut_ptr(),
+            None => self.inline_words.as_mut_ptr(),
+        };
+        if let Some(hs) = &self.heap_slots {
+            self.heap_params.clear();
+            self.heap_params.reserve(hs.len());
+            for slot in hs {
+                // SAFETY: `slot.start` lies inside `words` which is pinned for this borrow.
+                let ptr = unsafe { base.add(slot.start) };
+                self.heap_params.push(ptr.cast::<c_void>());
+            }
+            &mut self.heap_params
+        } else {
+            let n = self.slots_len;
+            for i in 0..n {
+                // SAFETY: `inline_slots[i].start` lies inside `words` for this borrow.
+                let ptr = unsafe { base.add(self.inline_slots[i].start) };
+                self.inline_params[i] = ptr.cast::<c_void>();
+            }
+            &mut self.inline_params[..n]
         }
-        &mut self.params
     }
 }
 
 impl std::fmt::Debug for Argv {
-    /// The shape of the argument list, not its contents.
-    ///
-    /// Slot contents are device addresses and raw struct images; what a reader
-    /// of a trace wants is how many parameters the launch carried and how wide
-    /// they were, which is also what tells a mismatched kernel signature apart
-    /// from a mismatched value.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let bytes: usize = self.slots.iter().map(|slot| slot.bytes).sum();
+        let slots = self.slots_slice();
+        let bytes: usize = slots.iter().map(|slot| slot.bytes).sum();
         f.debug_struct("Argv")
-            .field("slots", &self.slots.len())
+            .field("slots", &slots.len())
             .field("bytes", &bytes)
             .finish_non_exhaustive()
     }

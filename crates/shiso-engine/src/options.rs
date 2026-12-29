@@ -230,6 +230,21 @@ impl KvCheck {
         })
     }
 
+    /// The bytes set aside for what is allocated after the stack is built.
+    #[must_use]
+    pub const fn reserve_bytes(&self) -> u64 {
+        self.reserve_bytes
+    }
+
+    /// Adds late-allocated bytes the caller could not count from the command
+    /// line alone (for example a vision tower stored inside a checkpoint
+    /// directory).
+    #[must_use]
+    pub const fn with_extra_reserve(mut self, bytes: u64) -> Self {
+        self.reserve_bytes = self.reserve_bytes.saturating_add(bytes);
+        self
+    }
+
     /// Refuses `pool_pages` when they do not fit on a device reporting `info`.
     ///
     /// # Errors
@@ -345,6 +360,15 @@ impl KvFit {
     #[must_use]
     pub const fn reserve_bytes(&self) -> u64 {
         self.reserve_bytes
+    }
+
+    /// Adds late-allocated bytes the caller could not count from the command
+    /// line alone (for example a vision tower stored inside a checkpoint
+    /// directory).
+    #[must_use]
+    pub const fn with_extra_reserve(mut self, bytes: u64) -> Self {
+        self.reserve_bytes = self.reserve_bytes.saturating_add(bytes);
+        self
     }
 
     /// Pages the pool gets on a device reporting `info`.
@@ -483,6 +507,30 @@ mod tests {
             .pool_pages(info, cost, 4096)
             .expect("room for a context");
         assert_eq!(u64::from(pages), (26 * GIB) / COST.page_bytes);
+    }
+
+    #[test]
+    fn extra_reserve_reduces_both_fitted_and_checked_pools() {
+        let info = MemoryInfo {
+            free: 40 * GIB,
+            total: 100 * GIB,
+        };
+        let fit = KvFit::new(0.9, 4, GIB)
+            .expect("a valid share")
+            .with_extra_reserve(3 * GIB);
+        assert_eq!(fit.reserve_bytes(), 4 * GIB);
+        let pages = fit
+            .pool_pages(info, COST, 4096)
+            .expect("room for a context");
+        assert_eq!(u64::from(pages), (25 * GIB) / COST.page_bytes);
+
+        let check = KvCheck::new(4, GIB)
+            .expect("sessions")
+            .with_extra_reserve(3 * GIB);
+        assert_eq!(check.reserve_bytes(), 4 * GIB);
+        // 40 - 1 (sessions) - 4 (reserve) = 35 GiB = 2240 pages of 16 MiB.
+        assert!(check.check(info, COST, 2240).is_ok());
+        assert!(check.check(info, COST, 2241).is_err());
     }
 
     #[test]

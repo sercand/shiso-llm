@@ -1044,6 +1044,34 @@ pub struct GemmDesc<'a> {
     pub reduction: GemmReduction,
 }
 
+/// Block-scaled MXFP8 (`E4M3 x E4M3`, 32-element `UE8M0` `128x4` swizzled scales)
+/// row-major matrix multiply: `Y[M, N] = X[M, K] @ W[N, K]^T + beta * Y[M, N]`.
+#[derive(Debug, Clone, Copy)]
+pub struct Mxfp8GemmDesc<'a> {
+    /// Output rows (`M`).
+    pub m: u32,
+    /// Output columns (`N`).
+    pub n: u32,
+    /// Shared inner dimension (`K`, multiple of 128).
+    pub k: u32,
+    /// Row-major `W[N, K]` (`E4M3`).
+    pub w_fp8: DeviceView<'a>,
+    /// `128x4` swizzled `UE8M0` scale factors for `W`.
+    pub w_scale_lt: DeviceView<'a>,
+    /// Row-major `X[M, K]` (`E4M3`).
+    pub x_fp8: DeviceView<'a>,
+    /// `128x4` swizzled `UE8M0` scale factors for `X`.
+    pub x_scale_lt: DeviceView<'a>,
+    /// Row-major output `Y[M, N]` (`F32` when `out_f32` is true, else `BF16`).
+    pub y: DeviceView<'a>,
+    /// Output row stride in elements (`>= N`).
+    pub ldy: u32,
+    /// Existing accumulator weight (`0.0` or `1.0`).
+    pub beta: f32,
+    /// Output element type: `true` for `F32`, `false` for `BF16`.
+    pub out_f32: bool,
+}
+
 /// A BLAS-capable device.
 pub trait BlasBackend: Send + Sync + fmt::Debug {
     /// Multiplies and accumulates.
@@ -1059,6 +1087,18 @@ pub trait BlasBackend: Send + Sync + fmt::Debug {
     /// [`crate::CoreError::OutOfBounds`] when a view is shorter than the descriptor
     /// claims.
     fn gemm(&self, desc: &GemmDesc<'_>) -> CoreResult<()>;
+
+    /// Block-scaled MXFP8 (`VEC32_UE8M0`) matrix multiply via cuBLASLt.
+    ///
+    /// Returns `Ok(true)` if executed, `Ok(false)` if unsupported on this device/shape
+    /// so callers can cleanly fall back to BF16 [`BlasBackend::gemm`].
+    ///
+    /// # Errors
+    ///
+    /// [`crate::CoreError::Backend`] when the library fails after accepting the shape.
+    fn gemm_mxfp8(&self, _desc: &Mxfp8GemmDesc<'_>) -> CoreResult<bool> {
+        Ok(false)
+    }
 
     /// Device scratch at least `bytes` long, for an operand this tier cannot
     /// read in the form the caller holds it.

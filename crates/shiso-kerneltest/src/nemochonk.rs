@@ -60,6 +60,13 @@ pub const ENTRIES: &[&str] = &[
     "kernel_nemochonk_mqa_fp8_attn_splitk",
     "kernel_nemochonk_mqa_bf16_attn_splitk",
     "kernel_nemochonk_mqa_splitk_reduce",
+    "kernel_nemochonk_mqa_sharedkv_splitk",
+    "kernel_nemochonk_pack12",
+    "kernel_nemochonk_pack8",
+    "kernel_nemochonk_linear_p12",
+    "kernel_nemochonk_linear_i8",
+    "kernel_nemochonk_linear_p12_b16",
+    "kernel_nemochonk_linear_i8_b16",
     "kernel_nemochonk_idx_topk_mb_init",
     "kernel_nemochonk_idx_topk_mb_hist1",
     "kernel_nemochonk_idx_topk_mb_thresh",
@@ -2539,6 +2546,80 @@ pub fn mtp_and_splitk_mqa_match_oracle(gpu: &Gpu) {
         1e-5,
         "mqa_bf16_splitk_vs_single",
     );
+
+    // Graphs take their position from a device scalar. The batched kernel
+    // instead resolves each position and KV base from the row metadata.
+    let shared = [
+        q_rows as u32,
+        mqa_heads as u32,
+        head_dim as u32,
+        0,
+        topk as u32,
+        1,
+        2,
+        scale.to_bits(),
+    ];
+    let pos = upload_bytes(gpu, bytes_of(&(pos0 as u32 - 2)));
+    let meta: Vec<_> = (0..q_rows as u32)
+        .map(|row| [0, pos0 as u32 + row, seq as u32, row])
+        .collect();
+    let rows = upload_bytes(gpu, cast_slice(&meta));
+    let table = alloc(gpu.device(), 8).expect("KV pointer");
+    for (fp8, kv, reference, out) in [
+        (1u32, d_kv_fp8.view(), &d_out_fp8, &d_out_fp8_sk),
+        (0u32, d_kv_bf16.view(), &d_out_bf16, &d_out_bf16_sk),
+    ] {
+        for batched in [0u32, 1] {
+            let (positions, cache) = if batched == 0 {
+                (pos.view(), kv)
+            } else if let Some(pack) = gpu.device().as_pointers() {
+                pack.pack_pointers(table.view(), &[kv]).expect("pack KV");
+                (rows.view(), table.view())
+            } else {
+                continue;
+            };
+            run(
+                gpu,
+                KernelRef::new(MODULE, "kernel_nemochonk_mqa_sharedkv_splitk"),
+                &LaunchArgs::new(
+                    Extent3::new(q_rows as u32, splits, 1),
+                    Extent3::linear(512),
+                    &[
+                        KernelArg::Bytes(cast_slice(&shared)),
+                        KernelArg::Bytes(bytes_of(&fp8)),
+                        KernelArg::Bytes(bytes_of(&batched)),
+                        KernelArg::Buffer(positions),
+                        KernelArg::Buffer(d_q.view()),
+                        KernelArg::Buffer(cache),
+                        KernelArg::Buffer(d_topk.view()),
+                        KernelArg::Buffer(d_p_acc.view()),
+                        KernelArg::Buffer(d_p_ml.view()),
+                    ],
+                ),
+            );
+            run(
+                gpu,
+                KernelRef::new(MODULE, "kernel_nemochonk_mqa_splitk_reduce"),
+                &LaunchArgs::new(
+                    Extent3::new(mqa_heads as u32, q_rows as u32, 1),
+                    Extent3::linear(32),
+                    &[
+                        KernelArg::Bytes(bytes_of(&red)),
+                        KernelArg::Buffer(d_p_acc.view()),
+                        KernelArg::Buffer(d_p_ml.view()),
+                        KernelArg::Buffer(out.view()),
+                    ],
+                ),
+            );
+            drain(gpu);
+            assert_close(
+                &gpu.read_f32(out),
+                &gpu.read_f32(reference),
+                1e-5,
+                "shared split-K versus single",
+            );
+        }
+    }
 }
 
 // ---- 7. Multi-block parallel radix top-k at 1M context ---------------------
@@ -3149,4 +3230,123 @@ pub fn vit_kernels_match_oracle(gpu: &Gpu) {
     );
     // Exact GELU stays within 5e-4 of tanh GELU on [-1, 1].
     assert_close(&gpu.read_f32(&d_gelu_e), &want_gelu_t, 5e-4, "vit_gelu_erf");
+}
+
+/// Checks the lossless decode shadow (including tiles with outliers) bit
+/// for bit against the original projection, and INT8 against a scalar oracle.
+pub fn decode_projection_packing(gpu: &Gpu) {
+    let dim = 768u32;
+    let width = 17u32;
+    let mut w: Vec<u16> = (0..dim * width)
+        .map(|i| {
+            let bits = (i * 173 + 213) % 2048;
+            u16::from(i % 3 == 0) << 15 | (0x3600 + bits as u16)
+        })
+        .collect();
+    // A zero and a distant exponent must invalidate just their own tiles.
+    w[..dim as usize].fill(0);
+    w[dim as usize + 39] = 0x3f80;
+    let weights = upload_bytes(gpu, cast_slice(&w));
+    let x: Vec<f32> = (0..16 * dim)
+        .map(|i| ((i * 97) % 997) as f32 / 500.0 - 1.0)
+        .collect();
+    let input = upload_bytes(gpu, cast_slice(&x));
+    let tiles = dim * width / 256;
+    for int8 in [false, true] {
+        let (packer, grid, arg, bytes) = if int8 {
+            ("kernel_nemochonk_pack8", width, dim, width * (dim + 4))
+        } else {
+            (
+                "kernel_nemochonk_pack12",
+                tiles.div_ceil(8),
+                tiles,
+                tiles * 388,
+            )
+        };
+        let pack = alloc(gpu.device(), u64::from(bytes)).expect("packed weights");
+        run(
+            gpu,
+            KernelRef::new(MODULE, packer),
+            &LaunchArgs::new(
+                Extent3::linear(grid),
+                Extent3::linear(256),
+                &[
+                    KernelArg::Bytes(bytes_of(&arg)),
+                    KernelArg::Buffer(weights.view()),
+                    KernelArg::Buffer(pack.view()),
+                ],
+            ),
+        );
+        for rows in [1u32, 3, 4, 5, 8, 9, 12, 16] {
+            let args = [rows, dim, width, 0, 0, 0, 0, 0];
+            let out = alloc(gpu.device(), u64::from(rows * width) * 4).expect("output");
+            let kernel = match (int8, rows <= 4) {
+                (false, true) => "kernel_nemochonk_linear_p12",
+                (false, false) => "kernel_nemochonk_linear_p12_b16",
+                (true, true) => "kernel_nemochonk_linear_i8",
+                (true, false) => "kernel_nemochonk_linear_i8_b16",
+            };
+            let mut params = vec![
+                KernelArg::Bytes(cast_slice(&args)),
+                KernelArg::Buffer(input.view()),
+                KernelArg::Buffer(weights.view()),
+                KernelArg::Buffer(pack.view()),
+            ];
+            params.extend((0..6).map(|_| KernelArg::Buffer(out.view())));
+            run(
+                gpu,
+                KernelRef::new(MODULE, kernel),
+                &LaunchArgs::new(
+                    Extent3::linear(width.div_ceil(8)),
+                    Extent3::linear(if rows <= 4 { 256 } else { 128 }),
+                    &params,
+                ),
+            );
+            drain(gpu);
+            let got = gpu.read_f32(&out);
+            if int8 {
+                for (r, activations) in x.chunks_exact(dim as usize).take(rows as usize).enumerate()
+                {
+                    for (c, channel) in w.chunks_exact(dim as usize).enumerate() {
+                        let scale = channel
+                            .iter()
+                            .map(|&v| bf16_to_f32(v).abs())
+                            .fold(0.0f32, f32::max)
+                            / 127.0;
+                        let want = if scale > 0.0 {
+                            channel
+                                .iter()
+                                .zip(activations)
+                                .map(|(&v, a)| (bf16_to_f32(v) / scale).round_ties_even() * a)
+                                .sum::<f32>()
+                                * scale
+                        } else {
+                            0.0
+                        };
+                        assert!(
+                            (got[r * width as usize + c] - want).abs() < 1e-4,
+                            "INT8 row {r} channel {c}"
+                        );
+                    }
+                }
+            } else {
+                run(
+                    gpu,
+                    KernelRef::new(MODULE, "kernel_nemochonk_linear_bf16_v8"),
+                    &LaunchArgs::new(
+                        Extent3::new(width.div_ceil(8), rows.div_ceil(4), 1),
+                        Extent3::linear(256),
+                        &[
+                            KernelArg::Bytes(cast_slice(&args[..3])),
+                            KernelArg::Buffer(input.view()),
+                            KernelArg::Buffer(weights.view()),
+                            KernelArg::Buffer(out.view()),
+                        ],
+                    ),
+                );
+                drain(gpu);
+                assert_eq!(got, gpu.read_f32(&out), "lossless row count {rows}");
+            }
+        }
+    }
 }

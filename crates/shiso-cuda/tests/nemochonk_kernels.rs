@@ -64,6 +64,7 @@ macro_rules! nemochonk_cases {
 }
 
 nemochonk_cases!(
+    decode_projection_packing,
     wide_residual_matches_oracle,
     norms_linear_and_argmax_match_oracle,
     gdp_kernels_match_oracle,
@@ -1787,32 +1788,54 @@ fn lm_head_q4_greedy_and_q2_draft_match_bf16_oracle() {
     let part_val = shiso_core::alloc(&backend, 32 * 4).expect("pv");
     let part_idx = shiso_core::alloc(&backend, 32 * 4).expect("pi");
     let step_tokens = upload_u32(&backend, &[0u32, 0u32]);
-    ops::lm_head_q2_draft(
-        backend.as_ref(),
-        LmScreenArgs {
-            rows: 1,
-            vocab,
-            in_dim,
-            has_suppressed: 1,
-        },
-        1,
-        &LmHeadQ2DraftViews {
-            x: x_dev.slice(0, u64::from(in_dim) * 4).expect("x0"),
-            w_bf16: w_dev.view(),
-            q2: q2.view(),
-            s2: s2.view(),
-            suppressed_mask: mask_dev.view(),
-            cand_ids: cand_ids.view(),
-            part_val: part_val.view(),
-            part_idx: part_idx.view(),
-            step_tokens: step_tokens.view(),
-        },
-    )
-    .expect("q2 draft");
-    let step_out = read_i32(&backend, &step_tokens, 2);
-    assert_eq!(
-        step_out[1], want_sup[0],
-        "Q1 draft 512-candidate refinement should match exact row-0 top-1 on 8K vocab"
+    let run_draft = |words: [u32; 4]| {
+        let noise = upload_u32(&backend, &words);
+        ops::lm_head_q2_draft(
+            backend.as_ref(),
+            LmScreenArgs {
+                rows: 1,
+                vocab,
+                in_dim,
+                has_suppressed: 1,
+            },
+            1,
+            &LmHeadQ2DraftViews {
+                noise: noise.view(),
+                x: x_dev.slice(0, u64::from(in_dim) * 4).expect("x0"),
+                w_bf16: w_dev.view(),
+                q2: q2.view(),
+                s2: s2.view(),
+                suppressed_mask: mask_dev.view(),
+                cand_ids: cand_ids.view(),
+                part_val: part_val.view(),
+                part_idx: part_idx.view(),
+                step_tokens: step_tokens.view(),
+            },
+        )
+        .expect("q2 draft");
+        read_i32(&backend, &step_tokens, 2)[1]
+    };
+    let greedy = run_draft([0; 4]);
+    assert_eq!(greedy, want_sup[0]);
+    let logits = read_f32(&backend, &logits_ref, (rows * vocab) as usize);
+    let mut ids: Vec<u32> = read_i32(&backend, &cand_ids, DRAFT_Q2_SCREEN_BLOCKS as usize)
+        .into_iter()
+        .filter_map(|id| u32::try_from(id).ok().filter(|&i| i < vocab))
+        .collect();
+    ids.sort_unstable();
+    let values: Vec<_> = ids.iter().map(|&id| logits[id as usize]).collect();
+    let params = shiso_core::SamplingParams::neutral();
+    let mut changed = false;
+    for pos in 94400..94416 {
+        let want =
+            shiso_engine::keyed_sample_ids(&values, &ids, &params, 0x1234_5678_0000_0009, pos);
+        let got = run_draft([9, 0x1234_5678, pos, params.temperature.to_bits()]);
+        assert_eq!(got.cast_unsigned(), want.get(), "position {pos}");
+        changed |= got != greedy;
+    }
+    assert!(
+        changed,
+        "sampled proposals must follow the seed and position"
     );
 }
 
@@ -3255,6 +3278,11 @@ fn batched_lm_head_q4_and_q1_match_oracle() {
         let pidx_b =
             shiso_core::alloc(&backend, u64::from(rows * ARGMAX_STAGE1_BLOCKS) * 4).expect("pib");
         let toks_b = shiso_core::alloc(&backend, u64::from(rows * 2) * 4).expect("tb");
+        let mut hints = [0u32; 16];
+        for (i, row) in hints.chunks_exact_mut(4).enumerate().skip(1) {
+            row.copy_from_slice(&[42, 0, 200 + i as u32, 1.0f32.to_bits()]);
+        }
+        let noise = upload_u32(&backend, &hints);
         ops::lm_head_q1_draft_batch(
             backend.as_ref(),
             LmScreenArgs {
@@ -3265,6 +3293,7 @@ fn batched_lm_head_q4_and_q1_match_oracle() {
             },
             rows,
             &LmHeadQ1DraftBatchViews {
+                noise: noise.view(),
                 x: x_d.view(),
                 w_bf16: w_d.view(),
                 q1: q1.view(),
@@ -3309,6 +3338,7 @@ fn batched_lm_head_q4_and_q1_match_oracle() {
                 },
                 1,
                 &LmHeadQ2DraftViews {
+                    noise: noise.slice(u64::from(r) * 16, 16).expect("noise row"),
                     x: x_d
                         .slice(u64::from(r * dim) * 4, u64::from(dim) * 4)
                         .expect("xr"),
@@ -5637,6 +5667,79 @@ fn real_checkpoint_cuda_text_mtp_and_vision_smoke() {
     );
     eprintln!("real checkpoint greedy tokens (12, spec_k=3 == base): {spec_tokens:?}");
 
+    // Compare the accelerated pure-temperature path with drawing from the
+    // full, unfiltered logits. Include different keys and temperatures in
+    // the same batch, a suppressed likely token, and a graph replay.
+    use shiso_core::model::{BlockStep, DraftHint, KeptDrafts, SamplingParams};
+    let suppressed = [base_tokens[1]];
+    model.suppress_tokens(&suppressed).expect("suppress");
+    for count in [1usize, 4] {
+        let mut full = Vec::new();
+        let mut compact = Vec::new();
+        for i in 0..count {
+            let hint = DraftHint {
+                key: 0xf123_4567_89ab_cdef + i as u64,
+                sampling: SamplingParams {
+                    temperature: [1.0, 0.5, 0.8, 1.25][i],
+                    ..SamplingParams::neutral()
+                },
+            };
+            for steps in [&mut full, &mut compact] {
+                let session = model.open_session().expect("open sampling session");
+                let first = read_pick(&backend, model.prefill_last(session, &prompt).expect("prefill"));
+                steps.push(BlockStep { session, first, hint, proposal: &[] });
+            }
+        }
+        let mut positions = vec![prompt.len() as u32 + 1; count];
+        let mut saw_subset = false;
+        for _ in 0..4 {
+            let mut reference = model.verify_blocks(&full).expect("verify").expect("full rows");
+            let mut kept = Vec::new();
+            for (i, step) in full.iter().enumerate() {
+                kept.push(KeptDrafts { session: step.session, accepted: i as u32 });
+            }
+            model.settle_blocks(&kept).expect("settle full");
+            let mut actual = model.verify_keyed_blocks(&compact, &positions)
+                .expect("verify keyed").expect("keyed blocks");
+            for i in 0..count {
+                assert_eq!(reference[i].drafts, actual[i].drafts);
+                let hint = full[i].hint;
+                for r in 0..=reference[i].drafts.len() {
+                    let position = positions[i] + r as u32;
+                    let row = reference[i].row_mut(r);
+                    shiso_engine::suppress(row, &suppressed);
+                    let expected = shiso_engine::keyed_sample(row, &hint.sampling, hint.key, position);
+                    let got = if let Some(top) = actual[i].tops.get(r) {
+                        saw_subset = true;
+                        let ids: Vec<_> = top.ids.iter().map(|id| id.get()).collect();
+                        assert!(ids.windows(2).all(|w| w[0] < w[1]));
+                        for (&id, &value) in ids.iter().zip(&top.values) {
+                            assert_eq!(value.to_bits(), row[id as usize].to_bits());
+                        }
+                        shiso_engine::keyed_sample_ids(&top.values, &ids, &hint.sampling, hint.key, position)
+                    } else {
+                        let row = actual[i].row_mut(r);
+                        shiso_engine::suppress(row, &suppressed);
+                        shiso_engine::keyed_sample(row, &hint.sampling, hint.key, position)
+                    };
+                    assert_eq!(got, expected, "keyed draw session {i}, position {position}");
+                    if r == i {
+                        full[i].first = got;
+                        compact[i].first = got;
+                    }
+                }
+                positions[i] += 1 + kept[i].accepted;
+                kept[i].session = compact[i].session;
+            }
+            model.settle_blocks(&kept).expect("settle compact");
+        }
+        assert!(saw_subset, "must exercise compact draws at C={count}");
+        for step in full.iter().chain(&compact) {
+            model.close_session(step.session).expect("close");
+        }
+    }
+    model.suppress_tokens(&[]).expect("clear suppression");
+
     // 3. Native vision tower + multimodal prefill if checkpoint declares vision_encoder.
     if has_vision {
         let tower = NemoChonkVisionTower::load_from_dir(&backend, &dir).expect("load vision tower");
@@ -7559,6 +7662,216 @@ fn nemochonk_checkpoint_reuse_full_matrix() {
         m2.close_session(sb1).expect("close sb1");
         m2.close_session(sb2).expect("close sb2");
         m2.teardown().expect("td mtp 2");
+    }
+
+    // ── F. 2D grid-broken media prefix caching: exact hit, same-image new-question, diff-image isolation ──
+    {
+        use shiso_core::media::{
+            MediaDigest, MediaKey, MediaModel as _, MediaSpan, PadTokens, VisionGrid, VisionPrefill,
+        };
+        use shiso_engine::SaveOutcome;
+
+        let cfg = NemoChonkConfig::from_dir(&ckpt_dir).expect("cfg");
+        let mut cold_ref = NemoChonkModel::load_with_cache_opts(
+            Arc::clone(&backend),
+            &ckpt_dir,
+            cfg.clone(),
+            512,
+            0,
+            Residency::Resident,
+            NemoChonkCacheOpts {
+                pool_pages: 16,
+                ckpt_slots: 0,
+            },
+        )
+        .expect("load cold media ref");
+
+        let media_disk_dir = root.join("disk_media");
+        let mut cached = NemoChonkModel::load_with_cache_opts(
+            Arc::clone(&backend),
+            &ckpt_dir,
+            cfg,
+            512,
+            0,
+            Residency::Resident,
+            NemoChonkCacheOpts {
+                pool_pages: 32,
+                ckpt_slots: 8,
+            },
+        )
+        .expect("load cached media model");
+        cached
+            .kv_enable(&make_disk_cfg(&media_disk_dir, 8, 64))
+            .expect("kv_enable media");
+
+        // 2x3 image rendered with NemoChonk 2D grid breaks:
+        // [IMG, IMG, IMG, IMG_BREAK, IMG, IMG, IMG, IMG_END] = 8 tokens for 6 image rows.
+        let img_pad = TokenId::new(10);
+        let img_break = TokenId::new(12);
+        let img_end = TokenId::new(13);
+        let grid = VisionGrid::new(1, 2, 3);
+        let pads = PadTokens::new(Some(img_pad), None);
+        let sys_lead: Vec<TokenId> = (20u32..32).map(TokenId::new).collect(); // 12 tokens
+        let img_tokens = [
+            img_pad, img_pad, img_pad, img_break, img_pad, img_pad, img_pad, img_end,
+        ];
+        let q1: Vec<TokenId> = (40u32..48).map(TokenId::new).collect(); // 8 tokens
+        let q2: Vec<TokenId> = (60u32..68).map(TokenId::new).collect(); // 8 tokens
+
+        let build_prompt = |tail: &[TokenId]| -> Vec<TokenId> {
+            let mut p = sys_lead.clone();
+            p.extend_from_slice(&img_tokens);
+            p.extend_from_slice(tail);
+            p
+        };
+        let build_key_path = |prompt: &[TokenId], digest: MediaDigest| -> Vec<TokenId> {
+            let mut path = prompt.to_vec();
+            let start = sys_lead.len();
+            let end = start + img_tokens.len();
+            for (k, slot) in path[start..end].iter_mut().enumerate() {
+                *slot = digest.key_id(k as u32);
+            }
+            path
+        };
+
+        let span = MediaSpan::with_len(sys_lead.len() as u32, grid, img_tokens.len() as u32);
+        let digest_a = MediaDigest::new([0xAA; 32]);
+        let digest_b = MediaDigest::new([0xBB; 32]);
+
+        let make_vis_buf = |seed: f32| {
+            let vals: Vec<f32> = (0..(6 * dim))
+                .map(|i| seed + ((i % 17) as f32) * 0.02)
+                .collect();
+            let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let buf = shiso_core::alloc(&backend, bytes.len() as u64).expect("alloc vis");
+            backend.copy_h2d(buf.view(), &bytes).expect("h2d vis");
+            buf
+        };
+        let vis_a = make_vis_buf(0.15);
+        let vis_b = make_vis_buf(-0.35);
+        let grids = [grid];
+
+        let p_a1 = build_prompt(&q1);
+        let p_a2 = build_prompt(&q2);
+        let key_a1 = build_key_path(&p_a1, digest_a);
+        let key_a2 = build_key_path(&p_a2, digest_a);
+        let key_b1 = build_key_path(&p_a1, digest_b);
+
+        // Cold references for (img_a, q1), (img_a, q2), and (img_b, q1).
+        let run_cold = |m: &mut NemoChonkModel, prompt: &[TokenId], vis: &shiso_core::DeviceBuffer| {
+            let s = m.open_session().expect("cold open");
+            let prefill =
+                VisionPrefill::new(vis.view(), &grids, pads, dim as u32).expect("prefill");
+            let logits = m.prefill_media(s, prompt, &prefill).expect("cold pm");
+            let row = read_row(&logits, 0);
+            m.close_session(s).expect("cold close");
+            row
+        };
+        let ref_a1 = run_cold(&mut cold_ref, &p_a1, &vis_a);
+        let ref_a2 = run_cold(&mut cold_ref, &p_a2, &vis_a);
+        let ref_b1 = run_cold(&mut cold_ref, &p_a1, &vis_b);
+
+        // 1. Cold cached prefill_media with keyed 2D grid-broken image A + q1.
+        let s1 = cached.open_session().expect("s1");
+        cached
+            .kv_set_media_key(s1, &p_a1, MediaKey::new(&key_a1, &[span]).expect("key_a1"))
+            .expect("set key_a1");
+        assert!(cached.kv_resume(s1, &p_a1).expect("cold res").is_none());
+        let prefill_a = VisionPrefill::new(vis_a.view(), &grids, pads, dim as u32).expect("pa");
+        let l1 = cached.prefill_media(s1, &p_a1, &prefill_a).expect("pm s1");
+        let row_s1 = read_row(&l1, 0);
+        assert_eq!(argmax_of(&row_s1), argmax_of(&ref_a1));
+        let save_out = cached.kv_save(s1, Reason::Cold).expect("kv_save s1");
+        assert!(
+            !matches!(save_out, SaveOutcome::CarriesMedia),
+            "keyed grid-broken media session must persist: {save_out:?}"
+        );
+        cached.close_session(s1).expect("close s1");
+
+        // 2. Exact repeat of (img_a, q1) -> 100% cache hit with matching logits!
+        let s2 = cached.open_session().expect("s2");
+        cached
+            .kv_set_media_key(s2, &p_a1, MediaKey::new(&key_a1, &[span]).expect("key_a1"))
+            .expect("set key_a1 s2");
+        let info2 = cached
+            .kv_resume(s2, &p_a1)
+            .expect("res s2")
+            .expect("exact hit s2");
+        assert_eq!(info2.tokens_reused, p_a1.len() as u32);
+        let row_s2 = read_row(info2.frontier_logits.as_ref().expect("logits s2"), 0);
+        assert_eq!(row_s2, row_s1, "exact media cache hit must match bit-exact");
+        cached.close_session(s2).expect("close s2");
+
+        // 3. Same image A + DIFFERENT question q2 -> resumes right at span.end() (skips vision + image prefill!)
+        let s3 = cached.open_session().expect("s3");
+        cached
+            .kv_set_media_key(s3, &p_a2, MediaKey::new(&key_a2, &[span]).expect("key_a2"))
+            .expect("set key_a2 s3");
+        let reused3 = cached
+            .kv_resume(s3, &p_a2)
+            .expect("res s3")
+            .expect("same-image hit s3")
+            .tokens_reused;
+        assert_eq!(
+            reused3,
+            span.end(),
+            "same image + new question must resume at span.end()"
+        );
+        let l3 = cached
+            .prefill_last(s3, &p_a2[reused3 as usize..])
+            .expect("tail q2");
+        let row_s3 = read_row(&l3, 0);
+        let max_diff_a2 = max_abs_diff(&row_s3, &ref_a2);
+        assert_eq!(argmax_of(&row_s3), argmax_of(&ref_a2));
+        assert!(
+            max_diff_a2 < 6e-2,
+            "resumed same-image + new-question logits must match cold ref (max_diff={max_diff_a2})"
+        );
+        cached.close_session(s3).expect("close s3");
+
+        // 4. DIFFERENT image B + same system prompt -> stops at span.start(), NEVER reuses image A!
+        let s4 = cached.open_session().expect("s4");
+        cached
+            .kv_set_media_key(s4, &p_a1, MediaKey::new(&key_b1, &[span]).expect("key_b1"))
+            .expect("set key_b1 s4");
+        let reused4 = cached
+            .kv_resume(s4, &p_a1)
+            .expect("res s4")
+            .expect("system prefix hit s4")
+            .tokens_reused;
+        assert_eq!(
+            reused4,
+            span.start(),
+            "different image must stop at span.start(), never past image A"
+        );
+        let prefill_b = VisionPrefill::new(vis_b.view(), &grids, pads, dim as u32).expect("pb");
+        let l4 = cached
+            .prefill_media(s4, &p_a1[reused4 as usize..], &prefill_b)
+            .expect("pm tail b");
+        let row_s4 = read_row(&l4, 0);
+        let max_diff_b1 = max_abs_diff(&row_s4, &ref_b1);
+        assert_eq!(argmax_of(&row_s4), argmax_of(&ref_b1));
+        assert!(
+            max_diff_b1 < 6e-2,
+            "resumed system + different-image logits must match cold ref (max_diff={max_diff_b1})"
+        );
+        assert!(
+            max_abs_diff(&row_s4, &ref_a1) > 1e-2,
+            "different image B must not produce image A logits"
+        );
+        cached.close_session(s4).expect("close s4");
+
+        // 5. Unkeyed media prompt must NEVER be persisted.
+        let s5 = cached.open_session().expect("s5");
+        cached
+            .prefill_media(s5, &p_a1, &prefill_a)
+            .expect("unkeyed pm");
+        let unkeyed_save = cached.kv_save(s5, Reason::Cold).expect("unkeyed save");
+        assert!(matches!(unkeyed_save, SaveOutcome::CarriesMedia));
+        cached.close_session(s5).expect("close s5");
+
+        cached.teardown().expect("td media cached");
+        cold_ref.teardown().expect("td media cold");
     }
 
     let _ = std::fs::remove_dir_all(&root);

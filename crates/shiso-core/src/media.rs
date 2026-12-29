@@ -234,17 +234,41 @@ const fn split_mix(mut x: u64) -> u64 {
 }
 
 /// Where one media item sits in a prompt and what it is laid out as.
+///
+/// Most families lay out an item as `grid.pad_count()` contiguous placeholder
+/// tokens (`token_len == grid.pad_count()`). Families that interleave 2D row
+/// break and image-end markers inside the grid span more tokens than
+/// `grid.pad_count()` and record the full span width via [`MediaSpan::with_len`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MediaSpan {
     start: u32,
     grid: VisionGrid,
+    token_len: u32,
 }
 
 impl MediaSpan {
-    /// The item whose placeholder run begins at absolute position `start`.
+    /// The item whose contiguous placeholder run begins at absolute position `start`.
     #[must_use]
     pub const fn new(start: u32, grid: VisionGrid) -> Self {
-        Self { start, grid }
+        Self {
+            start,
+            grid,
+            token_len: grid.pad_count(),
+        }
+    }
+
+    /// The item beginning at `start` whose rendered tokens occupy `token_len`
+    /// positions (at least `grid.pad_count()`), e.g. when 2D row breaks and an
+    /// image-end marker are interleaved into the grid.
+    #[must_use]
+    pub const fn with_len(start: u32, grid: VisionGrid, token_len: u32) -> Self {
+        let pads = grid.pad_count();
+        let len = if token_len > pads { token_len } else { pads };
+        Self {
+            start,
+            grid,
+            token_len: len,
+        }
     }
 
     /// The run's first position.
@@ -253,10 +277,22 @@ impl MediaSpan {
         self.start
     }
 
+    /// Number of prompt positions occupied by this item.
+    #[must_use]
+    pub const fn len(&self) -> u32 {
+        self.token_len
+    }
+
+    /// Whether the span occupies zero prompt positions.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.token_len == 0
+    }
+
     /// One past the run's last position.
     #[must_use]
     pub const fn end(&self) -> u32 {
-        self.start.saturating_add(self.grid.pad_count())
+        self.start.saturating_add(self.token_len)
     }
 
     /// The item's grid.

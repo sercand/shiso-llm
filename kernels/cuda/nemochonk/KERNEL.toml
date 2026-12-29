@@ -14,7 +14,7 @@
 [build]
 sources = ["nemochonk.cu"]
 
-base_flags = ["-O3", "-g", "-lineinfo"]
+base_flags = ["-O3", "-lineinfo"]
 
 arch = ["compute_80"]
 

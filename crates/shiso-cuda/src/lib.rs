@@ -72,7 +72,8 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use shiso_core::{
     Backend, BlasBackend, CoopLaunch, CoreResult, DeviceView, Extent3, GemmDesc, GraphBackend,
-    GraphCapture, GraphKey, HostBytes, KernelRef, LaunchArgs, PointerPack, RawBuffer,
+    GraphCapture, GraphKey, HostBytes, KernelRef, LaunchArgs, Mxfp8GemmDesc, PointerPack,
+    RawBuffer,
 };
 
 use crate::blas::Blas;
@@ -524,6 +525,10 @@ impl GraphBackend for CudaBackend {
 impl BlasBackend for CudaBackend {
     fn gemm(&self, desc: &GemmDesc<'_>) -> CoreResult<()> {
         blas::gemm_core(self, desc)
+    }
+
+    fn gemm_mxfp8(&self, desc: &Mxfp8GemmDesc<'_>) -> CoreResult<bool> {
+        blas::gemm_mxfp8_core(self, desc)
     }
 
     // `None` is not a refusal here either; see `blas::staging`.

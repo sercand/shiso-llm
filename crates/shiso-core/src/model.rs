@@ -752,9 +752,9 @@ pub struct VerifiedBlock {
     /// Each row's highest entries in place of the row: `drafts.len() + 1` of
     /// them, or empty when `logits` carries the rows.
     ///
-    /// A family hands these only to a caller whose draw has a top-k stage no
-    /// wider than they are (its [`DraftHint`] says so), because over those the
-    /// draw is the whole row's.
+    /// Normally these cover the top-k stage of the caller's [`DraftHint`].
+    /// [`Speculating::verify_keyed_blocks`] may instead supply all candidates
+    /// that can win the exact draw at the given key and position.
     pub tops: Vec<RowTop>,
 }
 
@@ -904,6 +904,48 @@ pub trait Speculating: Model {
     // None: this family has no batched two-phase step.
     fn verify_blocks(&mut self, steps: &[BlockStep<'_>]) -> CoreResult<Option<Vec<VerifiedBlock>>> {
         let _ = steps;
+        Ok(None)
+    }
+
+    /// Verifies a batch for the caller's keyed sampling rule. Entry `i` of
+    /// `positions` is the draw position immediately after `steps[i].first`.
+    ///
+    /// A returned [`RowTop`] includes every possible winner of that specific
+    /// draw, accounting for suppressed tokens. Its values are the original
+    /// logits in token ID order. A caller changing the rule mid-block must
+    /// stop before the next draw and verify again. As with [`Self::verify_blocks`],
+    /// settle the retained prefixes with [`Self::settle_blocks`].
+    ///
+    /// Returns `None` without advancing any session if this optimization is
+    /// unavailable for the requested rules or batch.
+    ///
+    /// # Errors
+    /// As [`Self::verify_blocks`], or a shape error for mismatched positions.
+    fn verify_keyed_blocks(
+        &mut self,
+        steps: &[BlockStep<'_>],
+        positions: &[u32],
+    ) -> CoreResult<Option<Vec<VerifiedBlock>>> {
+        let _ = (steps, positions);
+        Ok(None)
+    }
+
+    /// Drafts, verifies, and commits a batch of sampled (or mixed) sequences on
+    /// device in a single GPU round-trip using exact lossless block verification.
+    ///
+    /// Entry `i` of `positions` is the draw position immediately after
+    /// `steps[i].first`. Returns `Ok(None)` without mutating any session when
+    /// the model cannot handle the requested sampling rules on device, allowing
+    /// the scheduler to fall back to two-phase verification.
+    ///
+    /// # Errors
+    /// As [`Self::speculate_batch`], or a shape error for mismatched positions.
+    fn speculate_sampled_batch(
+        &mut self,
+        steps: &[BlockStep<'_>],
+        positions: &[u32],
+    ) -> CoreResult<Option<Vec<Speculated>>> {
+        let _ = (steps, positions);
         Ok(None)
     }
 

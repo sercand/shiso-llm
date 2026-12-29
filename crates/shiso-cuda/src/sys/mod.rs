@@ -478,6 +478,33 @@ pub(crate) struct GemmCall {
     pub(crate) out_half: bool,
 }
 
+/// Block-scaled MXFP8 (`VEC32_UE8M0`) cuBLASLt matmul arguments.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Mxfp8GemmCall {
+    /// Output rows (`M` in row-major `Y[M, N]`).
+    pub(crate) m: i32,
+    /// Output cols (`N` in row-major `Y[M, N]`).
+    pub(crate) n: i32,
+    /// Shared inner dimension (`K`, multiple of 128).
+    pub(crate) k: i32,
+    /// Row-major `W[N, K]` (`E4M3`, col-major `[K, N]` transposed).
+    pub(crate) w_fp8: DevicePtr,
+    /// `128x4` swizzled UE8M0 scales for `W`.
+    pub(crate) w_scale_lt: DevicePtr,
+    /// Row-major `X[M, K]` (`E4M3`, col-major `[K, M]` non-transposed).
+    pub(crate) x_fp8: DevicePtr,
+    /// `128x4` swizzled UE8M0 scales for `X`.
+    pub(crate) x_scale_lt: DevicePtr,
+    /// Row-major output `Y[M, N]`.
+    pub(crate) y: DevicePtr,
+    /// Output stride in elements (`>= N`).
+    pub(crate) ldy: i32,
+    /// Accumulator scale (`0.0` or `1.0`).
+    pub(crate) beta: f32,
+    /// Whether `y` is `F32` (true) or `BF16` (false).
+    pub(crate) out_f32: bool,
+}
+
 /// The extra arguments a strided-batched multiply needs.
 #[cfg_attr(
     all(not(target_os = "linux"), not(test)),
