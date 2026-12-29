@@ -190,7 +190,7 @@ fn side(pixels: NonZeroU64) -> Result<u32, DemuxError> {
 pub(super) fn timescale(scale: NonZeroU64) -> (NonZeroU32, i64) {
     let nanos = NonZeroU32::new(1_000_000_000).unwrap_or(NonZeroU32::MIN);
     if NANOS_PER_SECOND.is_multiple_of(scale.get())
-        && let Some(per_second) = u32::try_from(NANOS_PER_SECOND / scale.get())
+        && let Some(per_second) = u32::try_from(NANOS_PER_SECOND / scale)
             .ok()
             .and_then(NonZeroU32::new)
     {

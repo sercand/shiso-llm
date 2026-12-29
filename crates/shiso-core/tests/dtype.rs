@@ -178,7 +178,7 @@ fn type_names_are_lowercase_and_distinct() {
     let mut seen: Vec<&str> = Vec::new();
     for dtype in ALL {
         let name = dtype.type_name();
-        assert!(!name.is_empty());
+        assert_ne!(name, "");
         assert_eq!(name, name.to_lowercase(), "{dtype:?} name");
         assert!(!seen.contains(&name), "{name} repeated");
         seen.push(name);

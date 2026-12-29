@@ -686,8 +686,7 @@ fn prune_models_dir(
         let path = entry?.path();
         let file_name = path
             .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
+            .map_or_default(|n| n.to_string_lossy().to_string());
         if path.is_file() {
             if !flat_json {
                 continue;

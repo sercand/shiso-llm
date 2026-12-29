@@ -99,7 +99,7 @@ fn block_group_frames_stay_in_the_buffer() {
     let track = open(&bytes).expect("demuxes");
     assert_eq!(track.codec, VideoCodec::Vp9);
     assert_eq!(track.config.format(), ConfigFormat::MatroskaVp9);
-    assert!(track.config.record().is_empty());
+    assert_eq!(track.config.record(), [0_u8; 0]);
     assert_eq!((track.width, track.height), (64, 48));
     assert_eq!(track.timescale.get(), 1000);
     let frames: Vec<(&[u8], i64, bool)> = track

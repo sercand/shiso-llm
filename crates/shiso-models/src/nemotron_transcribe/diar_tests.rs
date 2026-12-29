@@ -1,11 +1,6 @@
 //! The speaker cache's host-side state: the FIFO's spill into the cache and
 //! the compression, on hand-made activities.
 
-#![expect(
-    clippy::float_cmp,
-    reason = "the embeddings hold their own row index, compared exactly"
-)]
-
 use super::{Advance, CACHE_LEN, State, compress};
 
 const SILENCE: f32 = -1.0;
@@ -92,7 +87,7 @@ fn the_fifo_spills_into_the_cache_past_its_length() {
         speakers: 2,
         silence: &silence,
     });
-    assert!(state.cache.is_empty());
+    assert_eq!(state.cache, Vec::<f32>::new());
     assert_eq!(state.fifo, (102..132).map(|r| r as f32).collect::<Vec<_>>());
     assert_eq!(state.fifo_preds, p80(32, 0.0)[2 * 2..]);
     // Window 2 runs behind the 30 FIFO rows: their activities are rescored
@@ -152,7 +147,7 @@ fn a_compressed_cache_keeps_its_own_activities() {
         speakers: 2,
         silence: &silence,
     });
-    assert!(state.fifo.is_empty());
+    assert_eq!(state.fifo, Vec::<f32>::new());
     assert_eq!(state.cache.len(), CACHE_LEN);
     assert_eq!(state.cache[0], 0.0, "speaker 0's first frame survives");
     assert_eq!(state.cache_preds[..2], [0.9, 0.1]);

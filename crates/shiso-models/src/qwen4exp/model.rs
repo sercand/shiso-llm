@@ -257,6 +257,10 @@ impl Qwen4ExpModel {
     ///
     /// As [`Qwen4ExpModel::load_with`], plus [`CoreError::Unsupported`] when
     /// not even one layer's experts fit beside the other weights.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential GGUF open, placement budget, and weight upload pipeline"
+    )]
     pub fn load_gguf(
         backend: &Arc<dyn Backend>,
         path: &Path,
@@ -552,6 +556,10 @@ impl Qwen4ExpModel {
 
     /// The body of the two streamed-expert exports, which differ only in the
     /// routed codec and in what their dense matrices become.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential streamed-checkpoint open, dense upload, and expert pool setup"
+    )]
     fn load_streamed(
         backend: &Arc<dyn Backend>,
         dir: &Path,

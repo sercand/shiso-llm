@@ -1,11 +1,5 @@
 //! The MXFP8 decode, exact, so compared on bits.
 
-#![expect(
-    clippy::float_cmp,
-    reason = "a power-of-two scale only moves an exponent, so every value here \
-              is exact and a tolerance would hide a wrong scale bias"
-)]
-
 use super::*;
 
 #[test]

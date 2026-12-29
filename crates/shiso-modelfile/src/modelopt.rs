@@ -406,7 +406,6 @@ impl ModeloptFile {
     }
 
     /// Every described tensor, sorted by name.
-    #[must_use]
     pub fn tensors(&self) -> impl ExactSizeIterator<Item = &ModeloptTensor> {
         self.tensors.iter()
     }

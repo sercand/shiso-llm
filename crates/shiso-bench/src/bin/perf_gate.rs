@@ -373,18 +373,14 @@ fn reference(path: &Path) -> Result<Reference> {
     let n_gen = widest("n_gen");
     let args = format!(
         "-m {} -p {} -n {} -ngl {} -o json",
-        first
-            .map(|row| text(row, "model_filename"))
-            .unwrap_or_default(),
+        first.map_or_default(|row| text(row, "model_filename")),
         n_prompt,
         n_gen,
         widest("n_gpu_layers"),
     );
     Ok(Reference {
         tool: "llama-bench".to_owned(),
-        commit: first
-            .map(|row| text(row, "build_commit"))
-            .unwrap_or_default(),
+        commit: first.map_or_default(|row| text(row, "build_commit")),
         decode_tok_s,
         prefill_tok_s,
         args,
@@ -582,10 +578,7 @@ fn check(only: Option<&str>) -> Result<ExitCode> {
                 report.stale.push(Stale::NoBaselineEntry {
                     target,
                     family: family.clone(),
-                    machine: records
-                        .first()
-                        .map(|r| r.machine().to_owned())
-                        .unwrap_or_default(),
+                    machine: records.first().map_or_default(|r| r.machine().to_owned()),
                 });
             }
             continue;

@@ -171,8 +171,7 @@ fn label(s: &str) -> String {
     let s = s.replace('_', " ");
     let mut c = s.chars();
     c.next()
-        .map(|f| f.to_uppercase().chain(c).collect())
-        .unwrap_or_default()
+        .map_or_default(|f| f.to_uppercase().chain(c).collect())
 }
 
 fn short(s: &str, n: usize) -> String {
@@ -238,8 +237,7 @@ impl VariantView {
             .as_ref()
             .and_then(|d| serde_json::to_value(d).ok())
             .and_then(|d| d.as_object().cloned())
-            .map(|o| o.iter().map(|(k, val)| format!("{k} = {val}")).collect())
-            .unwrap_or_default();
+            .map_or_default(|o| o.iter().map(|(k, val)| format!("{k} = {val}")).collect());
         Self {
             key: v.key.to_string(),
             quant: v.quant.clone(),
@@ -587,15 +585,13 @@ impl ModelView {
                 .iter()
                 .map(|v| v.requirements.min_ram_bytes)
                 .min()
-                .map(gib)
-                .unwrap_or_default(),
+                .map_or_default(gib),
             min_disk: r
                 .variants
                 .iter()
                 .map(|v| v.requirements.disk_bytes)
                 .min()
-                .map(gib)
-                .unwrap_or_default(),
+                .map_or_default(gib),
             variants: r
                 .variants
                 .iter()

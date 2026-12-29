@@ -125,13 +125,15 @@ pub(crate) async fn start_login(
     state: &AppState,
     backend: &BackendDef,
 ) -> Result<LoginStatusView, AppError> {
-    let sign_in_api_base = Url::parse(DEFAULT_SIGN_IN_API_BASE)
-        .expect("DEFAULT_SIGN_IN_API_BASE is a valid URL");
+    let sign_in_api_base_raw = state.runtime.mistral_sign_in_api_base();
+    let sign_in_api_base_str = sign_in_api_base_raw.trim_end_matches('/');
+    let sign_in_api_base = Url::parse(sign_in_api_base_str)
+        .map_err(|e| AppError::BadGateway(format!("invalid mistral sign-in API base URL: {e}")))?;
     let sign_in_origin =
         Url::parse(DEFAULT_SIGN_IN_ORIGIN).expect("DEFAULT_SIGN_IN_ORIGIN is a valid URL");
 
     let pkce = generate_pkce_pair();
-    let init_url = format!("{DEFAULT_SIGN_IN_API_BASE}/vibe/sign-in");
+    let init_url = format!("{sign_in_api_base_str}/vibe/sign-in");
     let resp = state
         .http
         .post(&init_url)
@@ -177,7 +179,7 @@ pub(crate) async fn start_login(
         state: state.clone(),
         backend_name: backend.name.clone(),
         generation,
-        sign_in_api_base: DEFAULT_SIGN_IN_API_BASE.to_string(),
+        sign_in_api_base: sign_in_api_base_str.to_string(),
         process_id: init.process_id,
         poll_url,
         code_verifier: pkce.verifier,

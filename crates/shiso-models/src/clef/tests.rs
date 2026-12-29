@@ -1,5 +1,3 @@
-#![expect(clippy::float_cmp, reason = "dequantized values are exact products")]
-
 use super::host::{HostNorm, dequant_row, l2_normalized, mean_rows, softmax};
 use shiso_core::DType;
 

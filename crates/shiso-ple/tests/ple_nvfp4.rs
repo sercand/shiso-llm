@@ -1,10 +1,8 @@
 //! The NVFP4 row codec, graded against the container crate's own `e2m1` and
 //! `e4m3` decoders over every code and every scale byte.
 #![expect(
-    clippy::float_cmp,
     clippy::cast_possible_truncation,
-    reason = "the decode is exact up to one brain-float rounding, so values compare by bits; \
-              fixture indices are below sixteen and the row width is a small literal"
+    reason = "fixture indices are below sixteen and the row width is a small literal"
 )]
 
 use shiso_core::ids::TokenId;

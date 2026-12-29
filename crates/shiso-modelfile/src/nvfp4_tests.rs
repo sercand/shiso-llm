@@ -1,13 +1,5 @@
 //! The NVFP4 codec, graded bit for bit against the checkpoint's own bytes.
 
-#![expect(
-    clippy::float_cmp,
-    reason = "this decode is exact, which is the property these cases exist to \
-              hold: every value is a table entry or a single IEEE product, so a \
-              comparison with a tolerance would stop catching the one-bit \
-              divergences a fused or reordered decode introduces"
-)]
-
 use super::*;
 
 /// Bit-for-bit, because this decode is exact: see the module doc.

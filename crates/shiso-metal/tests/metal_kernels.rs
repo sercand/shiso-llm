@@ -892,9 +892,7 @@ fn kernel_library_compiles_and_unknown_entry_is_named() {
     // `CoreError::Backend`'s own `Display` names the operation and carries the
     // detail as its `source`, which is where the entry point has to appear.
     let message = err.to_string();
-    let detail = std::error::Error::source(&err)
-        .map(ToString::to_string)
-        .unwrap_or_default();
+    let detail = std::error::Error::source(&err).map_or_default(ToString::to_string);
     assert!(
         message.contains("newFunctionWithName"),
         "the error should name the operation, got {message}",
@@ -1679,10 +1677,6 @@ impl Drop for TempFile {
 /// The fixtures carry `f16` bit patterns, so the conversion they rely on is
 /// checked against values that are known independently of any kernel.
 #[test]
-#[expect(
-    clippy::float_cmp,
-    reason = "each constant is exactly representable in f32, so equality is the assertion"
-)]
 fn f16_bits_convert_as_the_kernel_casts_them() {
     assert_eq!(f16_to_f32(0x0000), 0.0);
     assert_eq!(f16_to_f32(ONE_F16), 1.0);
@@ -1697,10 +1691,6 @@ fn f16_bits_convert_as_the_kernel_casts_them() {
 /// The packers have to be the inverse of the kernels' unpack arithmetic, or a
 /// GPU case could pass by both sides being wrong in the same way.
 #[test]
-#[expect(
-    clippy::float_cmp,
-    reason = "unit scales make both sides exact integers, so equality is the assertion"
-)]
 fn q4_k_packers_match_the_kernel_unpack() {
     for row in [0usize, 1, 5] {
         let values = nibbles(row);

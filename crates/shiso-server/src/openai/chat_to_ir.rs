@@ -96,8 +96,7 @@ pub fn to_ir(body: &ChatBody, model_id: &str) -> Result<Request, AppError> {
     request.stop = body
         .stop
         .clone()
-        .map(super::chat_wire::StopField::into_vec)
-        .unwrap_or_default();
+        .map_or_default(super::chat_wire::StopField::into_vec);
     request.stream = body.stream.unwrap_or(false);
     request.response_format = response_format(body.response_format.as_ref());
     request.thinking = thinking(body)?;

@@ -65,11 +65,7 @@ pub fn to_ir(
         ..Sampling::default()
     };
     request.max_tokens = body.max_output_tokens.unwrap_or(0);
-    request.stop = body
-        .stop
-        .clone()
-        .map(StopField::into_vec)
-        .unwrap_or_default();
+    request.stop = body.stop.clone().map_or_default(StopField::into_vec);
     request.stream = body.stream.unwrap_or(false);
     request.thinking = thinking(body.reasoning.as_ref())?;
     request.response_format = response_format(body.text.as_ref());

@@ -1033,8 +1033,7 @@ impl ExpertSource for MlxExperts {
     fn layout(&self) -> Vec<u64> {
         self.arrays
             .first()
-            .map(|row| row.iter().map(|(_, _, bytes)| *bytes).collect())
-            .unwrap_or_default()
+            .map_or_default(|row| row.iter().map(|(_, _, bytes)| *bytes).collect())
     }
 
     fn read(&self, layer: u32, expert: u32, array: usize, dst: &mut [u8]) -> CoreResult<()> {

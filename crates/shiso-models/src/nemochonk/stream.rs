@@ -775,6 +775,11 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::similar_names,
+        reason = "fixture fills masked byte patterns and compares paired reference/output w1/s1/w2/s2 buffers"
+    )]
     fn tiled_scatter_matches_naive_reference_bit_exact() {
         let ld = 96; // > 64 so multiple K_TILE iterations run
         let eh = 128;

@@ -931,8 +931,7 @@ impl TrellisTower {
         let codebook = self
             .stored(&format!("{base}.mul1"))?
             .first_chunk::<4>()
-            .map(|word| u32::from_le_bytes(*word))
-            .unwrap_or_default();
+            .map_or_default(|word| u32::from_le_bytes(*word));
         if codebook != crate::qwen4exp::exl3::CODEBOOK {
             return Err(VisionError::Unsupported {
                 what: "a trellis tower projection quantized against another codebook",

@@ -226,7 +226,7 @@ fn transcripts_match_the_reference() {
     let commas = |s: &str| s.matches(',').count();
     assert_eq!(solo.text.replace(',', ""), reference.replace(',', ""));
     assert!(commas(&solo.text).abs_diff(commas(&reference)) <= 1);
-    assert!(solo.turns.is_empty());
+    assert_eq!(solo.turns, Vec::new());
 
     short_en_words_match(&solo);
 

@@ -443,6 +443,10 @@ impl Gate {
 /// the real sampler picks it: the test then exercises the sampling path rather
 /// than bypassing it, and a change that breaks argmax fails here too.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "test double with independent feature toggles for scripted model behavior"
+)]
 pub(crate) struct FakeModel {
     info: ModelInfo,
     backend: Arc<dyn Backend>,

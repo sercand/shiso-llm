@@ -267,7 +267,7 @@ mod tests {
     #[test]
     fn a_blank_wording_reaches_the_layout_as_none() {
         let schema = schema_question(&choice());
-        assert!(schema.wording.is_empty());
+        assert_eq!(schema.wording, "");
         assert!(matches!(schema.answer, SchemaAnswer::Choice(ref options) if options.len() == 2));
     }
 

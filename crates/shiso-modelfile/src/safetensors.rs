@@ -524,7 +524,6 @@ impl SafetensorsFile {
     }
 
     /// Every translated tensor, in checkpoint order.
-    #[must_use]
     pub fn tensors(&self) -> impl ExactSizeIterator<Item = &TensorDesc> {
         self.entries.iter().map(|entry| &entry.desc)
     }

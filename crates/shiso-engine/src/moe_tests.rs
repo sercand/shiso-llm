@@ -291,7 +291,7 @@ fn the_router_s_shared_memory_is_one_float_per_expert() {
     // Five buffers and scalars, no by-value struct: this entry takes its two
     // widths as `uint32_t` parameters, unlike the ones this family wrote.
     assert_eq!(route.buffers(), 3);
-    assert!(route.args.is_empty());
+    assert_eq!(route.args, Vec::<u8>::new());
 }
 
 #[test]

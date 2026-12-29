@@ -104,10 +104,6 @@ fn the_document_is_recognised() {
     }
 }
 
-#[expect(
-    clippy::float_cmp,
-    reason = "JSON constants narrowed from f64 to f32, compared bit-exact on purpose"
-)]
 #[test]
 fn the_shape_is_e4b() {
     // The document carries `text_config`, so the container is never opened and

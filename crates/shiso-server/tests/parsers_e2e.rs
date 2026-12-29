@@ -240,11 +240,9 @@ async fn gemma4_parsers_e2e() {
     let finish_reason_a = choice_a["finish_reason"].as_str().unwrap_or_default();
     assert_eq!(finish_reason_a, "tool_calls", "full answer: {ans_a:?}");
     let tool_calls = &choice_a["message"]["tool_calls"];
-    assert!(
-        !tool_calls
-            .as_array()
-            .expect("array of tool calls")
-            .is_empty()
+    assert_ne!(
+        tool_calls.as_array().expect("array of tool calls"),
+        &Vec::<Value>::new()
     );
     assert_eq!(tool_calls[0]["function"]["name"], "get_weather");
     let args_str = tool_calls[0]["function"]["arguments"]

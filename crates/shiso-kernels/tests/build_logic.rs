@@ -93,7 +93,7 @@ fn defaults_flow_down_and_directory_keys_win() {
     // Overridden, and the override replaces rather than extends.
     assert_eq!(beta.build.arch, ["compute_80"]);
     assert_eq!(beta.build.defines, ["BETA=1"]);
-    assert!(alpha.build.defines.is_empty());
+    assert_eq!(alpha.build.defines, Vec::<String>::new());
 
     // `[modules]` maps a stem; an unlisted stem is its own module name.
     assert_eq!(alpha.module_of("one"), "alpha_one");
@@ -274,7 +274,7 @@ fn an_identical_job_compiles_once_and_is_copied_once() {
         2,
         "a different define is a different job"
     );
-    assert!(jobs.copy.is_empty());
+    assert_eq!(jobs.copy, Vec::new());
 }
 
 #[test]

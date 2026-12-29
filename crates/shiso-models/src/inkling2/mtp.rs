@@ -12,7 +12,6 @@
     clippy::similar_names,
     clippy::doc_markdown,
     clippy::missing_panics_doc,
-    clippy::needless_range_loop,
     reason = "MTP drafter executes parallel block attention and sequential RNN refinement"
 )]
 

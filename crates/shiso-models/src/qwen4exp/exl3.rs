@@ -626,8 +626,7 @@ impl Loader<'_> {
         let mul = self.ck.bytes(&format!("{base}.mul1"), "I32", &[])?;
         let codebook = mul
             .first_chunk::<4>()
-            .map(|word| u32::from_le_bytes(*word))
-            .unwrap_or_default();
+            .map_or_default(|word| u32::from_le_bytes(*word));
         if codebook != CODEBOOK {
             return Err(CoreError::InvalidValue {
                 key: "trellis codebook",

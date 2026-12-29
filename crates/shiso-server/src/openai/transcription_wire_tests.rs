@@ -42,7 +42,7 @@ fn refused(fields: Vec<Field>, param: &str) {
 fn a_bare_request_takes_the_documented_defaults() {
     let form = parse(vec![file(), field("model", "nemotron")]).expect("accepted");
     assert_eq!(form.response_format, ResponseFormat::Json);
-    assert!(form.granularities.is_empty());
+    assert_eq!(form.granularities, Vec::new());
     assert!(!form.stream);
     assert!(form.language.is_none());
     assert_eq!(&form.file[..], b"RIFF....WAVE");

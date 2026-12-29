@@ -84,10 +84,9 @@ fn an_offset_too_large_for_the_host_is_a_refusal_and_not_a_wrapped_span() {
 #[test]
 fn an_empty_section_at_the_very_end_is_in_bounds() {
     let file = vec![7u8; 16];
-    assert!(
-        slice_section(&file, &plain("tail", 16, 0))
-            .expect("empty and in bounds")
-            .is_empty()
+    assert_eq!(
+        slice_section(&file, &plain("tail", 16, 0)).expect("empty and in bounds"),
+        [0_u8; 0]
     );
 }
 

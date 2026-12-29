@@ -49,7 +49,7 @@ fn speaker_turns_keep_untagged_lead_text() {
         vec![(None, "so".to_owned()), (Some(2), "right then".to_owned())]
     );
     assert_eq!(speaker_turns("no tags"), vec![(None, "no tags".to_owned())]);
-    assert!(speaker_turns("  ").is_empty());
+    assert_eq!(speaker_turns("  "), Vec::new());
 }
 
 #[test]

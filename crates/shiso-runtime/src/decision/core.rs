@@ -1607,10 +1607,6 @@ mod tests {
     // `check_temperature` passes the caller's value through unchanged and the
     // default is a constant, so exact equality is the contract here, not an
     // accident of arithmetic.
-    #[expect(
-        clippy::float_cmp,
-        reason = "the temperature is returned as given and the default is a literal, so the exact values are the point"
-    )]
     fn check_temperature_defaults_and_refuses_non_positive() {
         assert_eq!(check_temperature(None).expect("the default is valid"), 1.0);
         assert_eq!(

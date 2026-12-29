@@ -585,14 +585,12 @@ fn capture(
         "model_file".to_owned(),
         args.model
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+            .map_or_default(|n| n.to_string_lossy().into_owned()),
     );
     headers.insert(
         "model_bytes".to_owned(),
         std::fs::metadata(&args.model)
-            .map(|m| m.len())
-            .unwrap_or_default()
+            .map_or_default(|m| m.len())
             .to_string(),
     );
     let file = VecFile {

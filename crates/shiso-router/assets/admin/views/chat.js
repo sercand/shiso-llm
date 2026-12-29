@@ -51,20 +51,39 @@ function ensureSelection() {
   if (!paths.some(e => e.path === c.path)) c.path = paths.length ? paths[0].path : "";
 }
 
+function endsWithApiVersion(rawBase) {
+  try {
+    const seg = new URL(rawBase).pathname.replace(/\/+$/, "").split("/").pop() || "";
+    return /^v\d+$/.test(seg);
+  } catch {
+    return /\/v\d+$/.test(rawBase.replace(/\/+$/, ""));
+  }
+}
+
+function joinUrl(rawBase, path) {
+  const base = rawBase.replace(/\/+$/, "");
+  let rel = path.replace(/^\/+/, "");
+  if (endsWithApiVersion(rawBase)) {
+    rel = rel.replace(/^v1\//, "");
+  }
+  return `${base}/${rel}`;
+}
+
 function previewLine() {
   const c = state.chat;
   const b = backendNamed(c.backend);
   if (!b || !c.model || !c.path) return `<span style="color:var(--shiso-warn)">Pick a provider, model, and API type.</span>`;
   const t = targetFor(c.model, c.backend);
   const upstream = (t && t.model) || c.model;
-  const base = b.base_url.replace(/\/$/, "");
-  let endpoint = (t && t.url) ? t.url : `${base}${c.path}`;
+  const ep = CHAT_ENDPOINTS.find(e => e.path === c.path);
+  const rawBase = (ep && ep.kind === "anthropic" && b.anthropic_base_url) ? b.anthropic_base_url : b.base_url;
+  let endpoint = (t && t.url) ? t.url : joinUrl(rawBase, c.path);
   if (c.path === IMAGES && t && (t.image_api === "fal" || b.provider_type === "fal")) {
     endpoint = c.images.length ? (t.edit_url || "no fal edit_url") : (t.url || "no fal url");
   } else if (c.path === IMAGES && t && (t.image_api === "runware" || b.provider_type === "runware")) {
-    endpoint = t.url || b.base_url;
+    endpoint = t.url || rawBase;
   } else if (c.path === IMAGES && t && t.image_api === "openai") {
-    endpoint = t.url || `${base}${c.images.length ? "/v1/images/edits" : "/v1/images/generations"}`;
+    endpoint = t.url || joinUrl(rawBase, c.images.length ? "/v1/images/edits" : "/v1/images/generations");
   }
   return `POST ${esc(endpoint)} · model ${esc(upstream)}${upstream !== c.model ? ` (from ${esc(c.model)})` : ""}`;
 }

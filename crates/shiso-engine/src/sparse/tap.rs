@@ -166,7 +166,7 @@ mod tests {
             .expect("another point");
         assert_eq!(tap.records().len(), 2);
         tap.restart();
-        assert!(tap.records().is_empty());
+        assert_eq!(tap.records(), []);
         assert!(ResidualTap::new(0, 3).is_err());
     }
 }

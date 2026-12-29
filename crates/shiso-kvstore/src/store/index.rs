@@ -959,7 +959,7 @@ mod tests {
         // The first job is dropped before its entry lands: its pages stay for
         // the second.
         let gone = index.release(&keys.entry_at(8).expect("inside"));
-        assert!(gone.is_empty());
+        assert_eq!(gone, Vec::<std::path::PathBuf>::new());
         assert_eq!(index.pages[&long[0]].state, PageState::Sent);
         assert_eq!(index.pages[&long[1]].state, PageState::Queued);
     }

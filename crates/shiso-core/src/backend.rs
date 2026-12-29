@@ -1339,7 +1339,7 @@ mod tests {
         let plain = Arc::new(PlainBackend::default());
         let device: Arc<dyn Backend> = plain.clone();
         device.submit().expect("submit");
-        assert!(plain.h2d().is_empty());
+        assert_eq!(plain.h2d(), Vec::new());
         assert_eq!(
             *plain
                 .launches

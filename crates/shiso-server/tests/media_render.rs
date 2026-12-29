@@ -239,7 +239,7 @@ fn a_text_only_turn_produces_no_media_and_no_pad_expansion() {
     let prepared = preprocess(&[], &[Message::user("just words")], &MediaPolicy::default())
         .expect("text alone cannot fail");
     assert!(prepared.media.is_empty());
-    assert!(prepared.pad_counts.is_empty());
+    assert_eq!(prepared.pad_counts, Vec::<usize>::new());
 
     let tokens: Vec<TokenId> = (1..5).map(TokenId::new).collect();
     let expanded = expand_vision_pads(
@@ -786,7 +786,7 @@ fn a_text_only_render_has_no_spans() {
         .render(&request)
         .expect("a text prompt renders");
     assert!(prompt.media.is_empty());
-    assert!(prompt.media_spans.is_empty());
+    assert_eq!(prompt.media_spans, Vec::new());
 }
 
 /// A template that writes tool descriptions, string call arguments raw and

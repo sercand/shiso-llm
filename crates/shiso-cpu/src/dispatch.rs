@@ -515,9 +515,8 @@ pub(crate) fn execute(
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    clippy::float_cmp,
     clippy::unnecessary_wraps,
-    reason = "fixtures: small indices become floats, the bits are what the tests compare, and group fns must match the table's fallible signature"
+    reason = "fixtures: small indices become floats and group fns must match the table's fallible signature"
 )]
 mod tests {
     use shiso_core::RawBuffer;

@@ -679,10 +679,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "the floor drops no mass here, so the two sums must be the same bits; a tolerance would accept a perturbed sum, which names a different token"
-    )]
     fn a_floor_narrows_the_candidates_without_moving_the_sum() {
         // p / sum is about 0.952, 0.047 and 0.00012 here, so a 0.2 floor leaves
         // one survivor while the sum stays the whole row's: the draw is scaled by

@@ -186,8 +186,7 @@ impl Planner {
     /// The silence rule's cuts over `rows`, from their first.
     fn cuts(&self, rows: &[f32], n_mels: usize) -> Vec<usize> {
         MelFrames::from_rows(rows.to_vec(), n_mels)
-            .map(|mel| silence_cuts(&mel, self.max, self.search, self.window))
-            .unwrap_or_default()
+            .map_or_default(|mel| silence_cuts(&mel, self.max, self.search, self.window))
     }
 
     /// The first of [`Self::cuts`] over rows that run past the first mark's

@@ -63,7 +63,7 @@ fn the_frame_count_is_always_a_whole_number_of_groups() {
 #[test]
 fn indices_are_in_range_and_strictly_increasing() {
     let got = sample_indices(100, 30.0, 2.0, 4, 768, 2);
-    assert!(!got.is_empty());
+    assert_ne!(got, Vec::<usize>::new());
     for pair in got.windows(2) {
         assert!(
             pair[0] < pair[1],
@@ -125,7 +125,7 @@ fn degenerate_rates_fall_back_rather_than_exploding() {
 
 #[test]
 fn an_empty_clip_samples_to_nothing() {
-    assert!(sample_indices(0, 30.0, 2.0, 4, 768, 2).is_empty());
+    assert_eq!(sample_indices(0, 30.0, 2.0, 4, 768, 2), Vec::<usize>::new());
 }
 
 /// A single frame cannot fill a two-frame group. Sampling reports what it has

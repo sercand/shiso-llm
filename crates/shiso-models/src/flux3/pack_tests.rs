@@ -1,10 +1,6 @@
 //! Ids, token order and the padded length against the reference's rules.
 
 #![expect(
-    clippy::float_cmp,
-    reason = "the ids are small multiples of one half, exact in f32, and the reference's integers"
-)]
-#![expect(
     clippy::cast_precision_loss,
     reason = "reference indices are at most ten, exact in f32"
 )]

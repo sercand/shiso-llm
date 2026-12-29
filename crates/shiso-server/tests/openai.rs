@@ -741,7 +741,7 @@ async fn a_request_renders_to_the_prompt_the_template_describes() {
             "<|system|>w1<|end|><|user|>w2<|end|><|assistant|>",
         )
     );
-    assert!(!prompt.tokens.is_empty());
+    assert_ne!(prompt.tokens, Vec::new());
     assert!(prompt.media.is_empty());
 }
 

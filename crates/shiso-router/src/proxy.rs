@@ -26,7 +26,8 @@ use crate::image_inputs::ImageInputs;
 use crate::logging::{LogRow, LogSink};
 use crate::multipart;
 use crate::providers::{
-    AuthContext, FailureClass, ProviderConfig, ProviderDriver, poll_backend_budget, session_uuid,
+    AuthContext, FailureClass, ProviderConfig, ProviderDriver, join_v1_url, poll_backend_budget,
+    session_uuid,
 };
 use crate::runware::{self, Progress};
 use crate::sched::SlotGuard;
@@ -1379,16 +1380,7 @@ fn canonical_path(path: &str) -> &str {
 }
 
 fn join_url(base: &Url, path: &str) -> Result<Url, AppError> {
-    // Preserve any path prefix on the base URL (e.g. http://host/proxy).
-    let base = base.as_str().trim_end_matches('/');
-    let mut path = path.trim_start_matches('/');
-    // A base URL that already ends in /v1 (as most provider URLs are
-    // written) must not produce /v1/v1/responses.
-    if base.ends_with("/v1") {
-        path = path.strip_prefix("v1/").unwrap_or(path);
-    }
-    let joined = format!("{base}/{path}");
-    Url::parse(&joined).map_err(|e| AppError::Internal(format!("bad upstream url: {e}")))
+    join_v1_url(base, path).map_err(|e| AppError::Internal(format!("bad upstream url: {e}")))
 }
 
 /// Everything one candidate needs rewritten into the outbound body. All of
@@ -2537,28 +2529,51 @@ mod tests {
     }
 
     #[test]
-    fn join_url_does_not_double_the_v1_prefix() {
-        for base in ["https://api.openai.com/v1", "https://api.openai.com/v1/"] {
+    fn join_url_does_not_add_v1_after_version_segment() {
+        for (base, expected_prefix) in [
+            ("https://api.openai.com/v1", "https://api.openai.com/v1"),
+            ("https://api.openai.com/v1/", "https://api.openai.com/v1"),
+            ("https://api.example.com/v2", "https://api.example.com/v2"),
+            ("https://api.example.com/v2/", "https://api.example.com/v2"),
+            (
+                "https://ark.example.com/api/v3",
+                "https://ark.example.com/api/v3",
+            ),
+            (
+                "https://api.z.ai/api/paas/v4",
+                "https://api.z.ai/api/paas/v4",
+            ),
+            (
+                "https://api.z.ai/api/paas/v4/",
+                "https://api.z.ai/api/paas/v4",
+            ),
+            ("http://host/v10", "http://host/v10"),
+        ] {
             let base = Url::parse(base).unwrap();
             assert_eq!(
                 join_url(&base, "/v1/responses").unwrap().as_str(),
-                "https://api.openai.com/v1/responses"
+                format!("{expected_prefix}/responses")
             );
             assert_eq!(
                 join_url(&base, "/v1/messages").unwrap().as_str(),
-                "https://api.openai.com/v1/messages"
+                format!("{expected_prefix}/messages")
             );
             assert_eq!(
                 join_url(&base, "/v1/chat/completions").unwrap().as_str(),
-                "https://api.openai.com/v1/chat/completions"
+                format!("{expected_prefix}/chat/completions")
             );
         }
-        // Only an exact trailing /v1 segment counts.
-        let base = Url::parse("http://host/v10").unwrap();
-        assert_eq!(
-            join_url(&base, "/v1/responses").unwrap().as_str(),
-            "http://host/v10/v1/responses"
-        );
+        // Only an exact trailing /v<digits> path segment suppresses /v1.
+        for (base, expected) in [
+            ("http://host/v", "http://host/v/v1/responses"),
+            ("http://host/v1alpha", "http://host/v1alpha/v1/responses"),
+            ("http://host/rev1", "http://host/rev1/v1/responses"),
+            ("http://host/v1/proxy", "http://host/v1/proxy/v1/responses"),
+            ("http://v1", "http://v1/v1/responses"),
+        ] {
+            let base = Url::parse(base).unwrap();
+            assert_eq!(join_url(&base, "/v1/responses").unwrap().as_str(), expected);
+        }
     }
 
     #[test]

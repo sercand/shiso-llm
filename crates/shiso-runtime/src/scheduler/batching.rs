@@ -621,7 +621,7 @@ mod tests {
     fn a_flex_sequence_is_left_out_while_a_standard_prompt_is_read() {
         let facts = [flex(decoding()), prefilling(1000)];
         let plan = plan(&facts, &cfg());
-        assert!(plan.decode.is_empty());
+        assert_eq!(plan.decode, Vec::<usize>::new());
         assert_eq!(
             plan.prefill,
             Some(PrefillStep {
@@ -650,7 +650,7 @@ mod tests {
                 last: false
             })
         );
-        assert!(plan.paused.is_empty());
+        assert_eq!(plan.paused, Vec::<usize>::new());
     }
 
     /// A tick with something paused is never idle, which is what keeps the
@@ -659,7 +659,7 @@ mod tests {
     fn a_plan_that_pauses_something_is_not_idle() {
         let facts = [flex(decoding()), decoding()];
         let plan = plan(&facts, &cfg());
-        assert!(!plan.paused.is_empty());
+        assert_ne!(plan.paused, Vec::<usize>::new());
         assert!(!plan.is_idle());
     }
 
@@ -736,7 +736,7 @@ mod tests {
                 last: false
             })
         );
-        assert!(plan.decode.is_empty());
+        assert_eq!(plan.decode, Vec::<usize>::new());
     }
 
     /// The quantum never overruns the prompt, and the chunk that reaches the end
@@ -839,7 +839,7 @@ mod tests {
     fn a_prompt_that_is_not_a_score_at_the_front_reads_alone() {
         let facts = [prefilling(300), scoring(10), scoring(10)];
         let plan = plan(&facts, &cfg());
-        assert!(plan.prefill_batch.is_empty());
+        assert_eq!(plan.prefill_batch, Vec::new());
         assert_eq!(plan.prefill.map(|step| step.slot), Some(0));
     }
 
@@ -888,7 +888,7 @@ mod tests {
     fn one_score_alone_reads_as_it_always_did() {
         let facts = [scoring(40), prefilling(300)];
         let plan = plan(&facts, &cfg());
-        assert!(plan.prefill_batch.is_empty());
+        assert_eq!(plan.prefill_batch, Vec::new());
         assert_eq!(
             plan.prefill,
             Some(PrefillStep {
@@ -905,7 +905,7 @@ mod tests {
     fn a_lead_with_no_tail_past_the_shared_point_reads_alone() {
         let facts = [scoring_from(0, 128), scoring(10), scoring(10)];
         let plan = plan(&facts, &cfg());
-        assert!(plan.prefill_batch.is_empty());
+        assert_eq!(plan.prefill_batch, Vec::new());
         assert_eq!(plan.prefill.map(|step| step.slot), Some(0));
     }
 
@@ -920,7 +920,7 @@ mod tests {
     fn a_score_whose_tail_outgrows_the_quantum_reads_alone_in_quanta() {
         let facts = [scoring(900), scoring(10)];
         let plan = plan(&facts, &cfg());
-        assert!(plan.prefill_batch.is_empty());
+        assert_eq!(plan.prefill_batch, Vec::new());
         assert_eq!(
             plan.prefill,
             Some(PrefillStep {
@@ -990,6 +990,6 @@ mod tests {
         let facts = [prefilling(400)];
         let base = plan(&facts, &cfg());
         let batch = super::plan_gen_prefill_batch(&facts, &base, &cfg());
-        assert!(batch.is_empty());
+        assert_eq!(batch, Vec::new());
     }
 }

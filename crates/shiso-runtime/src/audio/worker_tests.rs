@@ -619,7 +619,7 @@ async fn a_job_streams_its_text_and_ends_in_the_whole_transcript() {
         .collect();
     assert_eq!(deltas.trim_end(), transcript.text);
     assert!(transcript.text.starts_with("a b a"), "{}", transcript.text);
-    assert!(!transcript.words.is_empty());
+    assert_ne!(transcript.words, Vec::new());
     assert!((transcript.duration - 2.0).abs() < 1e-9);
     assert!(!transcript.diarized);
 }

@@ -101,6 +101,7 @@ fn state_with(generator: Recording) -> (AppState, Arc<Recording>) {
         model_id: "mock".to_owned(),
         max_queue: 4,
         profile: None,
+        cutout: None,
     })
     .expect("starts");
     (
@@ -377,6 +378,7 @@ async fn an_operator_cap_lowers_the_reference_limit() {
             model_id: "mock".to_owned(),
             max_queue: 4,
             profile: None,
+            cutout: None,
         })
         .expect("starts")
         .with_max_references(cap.and_then(NonZeroU32::new))

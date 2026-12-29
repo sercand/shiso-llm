@@ -56,9 +56,7 @@ impl CharEncoder {
                 } else if (100..100 + small(WORDS.len())).contains(&id) {
                     WORDS[(id - 100) as usize].to_owned()
                 } else {
-                    char::from_u32(id - CHAR_BASE)
-                        .map(String::from)
-                        .unwrap_or_default()
+                    char::from_u32(id - CHAR_BASE).map_or_default(String::from)
                 }
             })
             .collect()

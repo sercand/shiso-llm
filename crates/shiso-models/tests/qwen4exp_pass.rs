@@ -816,7 +816,10 @@ fn a_pass_wholly_past_the_budget_attends_in_one_launch() {
         .expect("the path grows");
     let pass = model.plan_chunk(session, &tokens(0, 4), 4).expect("plans");
     assert!(pass.selected);
-    assert!(rows_of(&pass, "q4e_qsa_attention_split_kernel", 'x').is_empty());
+    assert_eq!(
+        rows_of(&pass, "q4e_qsa_attention_split_kernel", 'x'),
+        Vec::<u32>::new()
+    );
     assert_eq!(
         rows_of(&pass, "q4e_qsa_attention_tc_exact_kernel", 'z'),
         vec![4; fixture::ATTN_SLOTS]
@@ -985,7 +988,7 @@ fn operands_of(
     match step {
         Step::Blas { a, b, c, .. } => vec![*a, *b, *c],
         Step::Kernel { args, .. } | Step::Trellis { args, .. } => {
-            args.operands().map(<[_]>::to_vec).unwrap_or_default()
+            args.operands().map_or_default(<[_]>::to_vec)
         }
         _ => Vec::new(),
     }

@@ -311,13 +311,12 @@ async fn the_decisions_route_reads_the_same_rows_at_the_callers_temperature() {
     );
     let got: Vec<f64> = body["answers"][0]["probabilities"]
         .as_array()
-        .map(|values| {
+        .map_or_default(|values| {
             values
                 .iter()
                 .filter_map(|entry| entry["probability"].as_f64())
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     assert_eq!(got.len(), 3, "{body}");
     for (got, want) in got.iter().zip(&want) {
         assert!((got - want).abs() < 1e-6, "{got} vs {want}: {body}");
