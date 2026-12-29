@@ -156,10 +156,6 @@ fn the_projected_width_comes_from_the_container() {
 /// would re-record them rather than fail.
 /// The halves are written by the spec constructor, not computed, so an
 /// epsilon would accept a spec mutated by rounding and call it the same.
-#[expect(
-    clippy::float_cmp,
-    reason = "0.5 is exactly representable and the spec stores the literal, so equality is the assertion"
-)]
 #[test]
 fn the_preprocess_spec_is_the_towers_own_geometry_under_the_grid_unit_rule() {
     let dims = tiny();

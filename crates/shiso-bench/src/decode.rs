@@ -520,8 +520,7 @@ fn present(path: &Path, config: &Path) -> Result<(), RigError> {
 /// The checkpoint file's own name, as the record spells it.
 fn file_name(path: &Path) -> String {
     path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
+        .map_or_default(|n| n.to_string_lossy().into_owned())
 }
 
 /// The geometry, read from the recorded config beside the test vectors.

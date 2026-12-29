@@ -254,10 +254,6 @@ pub fn decode_iq3_s_block(block: &[u8; 110], out: &mut [f32; QK_K]) {
         ];
         // `h` indexes `db` but also the `qh` byte, the `qs` half and the
         // `signs` half of the pair, so the loop stays index-shaped.
-        #[expect(
-            clippy::needless_range_loop,
-            reason = "h indexes four parallel arrays, not just db"
-        )]
         for h in 0..2 {
             let qh = u32::from(b.qh[2 * g + h]);
             let qbase = 8 * (2 * g + h);

@@ -95,7 +95,7 @@ pub enum VisionError {
     #[error(
         "no video decoder in this build handled {container}{}; tried: {}. Enable the \
          `decode-ffmpeg` feature and pass --ffmpeg-path, or use a platform with an OS decoder",
-        codec.as_deref().map(|c| format!(" ({c})")).unwrap_or_default(),
+        codec.as_deref().map_or_default(|c| format!(" ({c})")),
         if tried.is_empty() { "nothing".to_owned() } else { tried.join(", ") }
     )]
     NoVideoDecoder {

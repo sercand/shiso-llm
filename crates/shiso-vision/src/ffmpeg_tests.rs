@@ -245,7 +245,7 @@ fn an_hevc_clip_decodes_too_when_the_encoder_is_available() {
         return;
     };
     let frames = decode_frames(&clip, 2.0, &enabled()).expect("decode hevc");
-    assert!(!frames.is_empty());
+    assert_ne!(frames, Vec::new());
     assert_eq!((frames[0].width(), frames[0].height()), (160, 120));
 }
 
@@ -302,10 +302,9 @@ fn a_hanging_decoder_is_killed_at_its_deadline() {
 
 #[test]
 fn an_empty_stream_splits_to_nothing() {
-    assert!(
-        split_png_stream(b"")
-            .expect("an empty stream is not an error")
-            .is_empty()
+    assert_eq!(
+        split_png_stream(b"").expect("an empty stream is not an error"),
+        Vec::new()
     );
 }
 

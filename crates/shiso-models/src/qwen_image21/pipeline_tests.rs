@@ -176,7 +176,7 @@ fn swap_mode_releases_the_encoder_before_importing_the_transformer() {
         let image = model
             .generate(&job_for(&model, prompt), None)
             .expect("the job finishes");
-        assert!(!image.bytes.is_empty());
+        assert_ne!(image.bytes, Vec::<u8>::new());
         eprintln!("job {i}: {:.2} s", began.elapsed().as_secs_f64());
     }
     let events = model.events();

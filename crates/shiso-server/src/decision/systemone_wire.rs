@@ -249,10 +249,7 @@ impl SystemOneBody {
 
     /// The state as the prompt and the response echo see it: absent is blank.
     pub(crate) fn state_text(&self) -> String {
-        self.state
-            .as_ref()
-            .map(wire_common::render_text)
-            .unwrap_or_default()
+        self.state.as_ref().map_or_default(wire_common::render_text)
     }
 }
 

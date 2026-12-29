@@ -686,6 +686,10 @@ impl Coordinator {
     }
 
     /// Gives a request whose stream is answered a session and a slot.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "session admission: media validation, KV-prefix matching, slot allocation, and initial scheduling"
+    )]
     fn open(&mut self, request: GenerateRequest, sink: mpsc::Sender<StreamEvent>) {
         self.profile_begin();
         // What a server without the right tower would refuse is refused before
@@ -1387,17 +1391,14 @@ impl Coordinator {
         // Where its siblings part, and where each of its pictures begins: a
         // later request that keeps this text and sends a new picture - an
         // agent's next step - stands on the state just before it.
-        let mut hints: Vec<u32> = slot
-            .pending_media()
-            .map(|pending| {
-                pending
-                    .spans
-                    .iter()
-                    .map(MediaSpan::start)
-                    .filter(|start| *start > 0)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut hints: Vec<u32> = slot.pending_media().map_or_default(|pending| {
+            pending
+                .spans
+                .iter()
+                .map(MediaSpan::start)
+                .filter(|start| *start > 0)
+                .collect()
+        });
         if shared > 0 {
             hints.push(shared);
         }
@@ -2347,6 +2348,10 @@ impl Coordinator {
     }
 
     /// One bounded quantum of one sequence's prompt.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "prefill quantum dispatch across multimodal, non-final, and final logits paths"
+    )]
     fn prefill_step(&mut self, step: PrefillStep) {
         let Some(quantum) = self.ready_step(step) else {
             return;

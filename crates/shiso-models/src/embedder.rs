@@ -406,7 +406,7 @@ mod tests {
         assert_eq!(spec(1.0, 32).sample(3, 30.0), vec![0]);
         // 40 one-second samples cut to 4: linspace(0, 39, 4) = 0, 13, 26, 39.
         assert_eq!(spec(1.0, 4).sample(40, 1.0), vec![0, 13, 26, 39]);
-        assert!(spec(1.0, 4).sample(0, 1.0).is_empty());
+        assert_eq!(spec(1.0, 4).sample(0, 1.0), Vec::<usize>::new());
     }
 
     #[test]

@@ -90,10 +90,6 @@ fn a_zero_seed_is_replaced_rather_than_stuck_at_zero() {
     assert_eq!(first, next_state(0).wrapping_mul(MULTIPLIER));
 }
 
-#[expect(
-    clippy::float_cmp,
-    reason = "exactness is the assertion: the draw is 24 bits scaled by 2^24, so the product is an integer the float path holds exactly, and an epsilon here would hide the low-bit drift this test exists to catch"
-)]
 #[test]
 fn the_float_draw_is_the_top_24_bits_over_two_to_the_24th() {
     for state in [1_u64, 42, 12_345, 0] {
@@ -189,10 +185,6 @@ fn a_top_k_beyond_the_vocabulary_is_clamped_not_wrapped() {
     assert!(probs.iter().all(|p| *p >= 0.0), "no entry goes negative");
 }
 
-#[expect(
-    clippy::float_cmp,
-    reason = "a removed entry is written rather than computed, so it is exactly zero; a denormal or a surviving NaN is the failure this asserts"
-)]
 #[test]
 fn non_finite_entries_are_removed_from_the_row() {
     let logits = vec![f32::NAN, f32::INFINITY, 1.0, 0.5];

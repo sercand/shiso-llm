@@ -38,9 +38,15 @@ const MEL_SECS: f64 = 0.01;
 
 #[test]
 fn a_short_clip_has_no_cut() {
-    assert!(silence_cuts(&mel(2_000, &[500]), MAX, SEARCH, WINDOW).is_empty());
+    assert_eq!(
+        silence_cuts(&mel(2_000, &[500]), MAX, SEARCH, WINDOW),
+        Vec::<usize>::new()
+    );
     // A clip of exactly one chunk needs no cut either.
-    assert!(silence_cuts(&mel(3_000, &[]), MAX, SEARCH, WINDOW).is_empty());
+    assert_eq!(
+        silence_cuts(&mel(3_000, &[]), MAX, SEARCH, WINDOW),
+        Vec::<usize>::new()
+    );
 }
 
 #[test]
@@ -80,10 +86,10 @@ fn a_long_turn_is_cut_inside_at_its_quiet_window() {
 fn a_flicker_under_half_a_second_does_not_cut() {
     // 0.4 s of speaker 1 inside speaker 0's turn is a cough, not a turn.
     let a = activity(2, &[(Some(0), 40), (Some(1), 5), (Some(0), 45)]);
-    assert!(turn_cuts(&a, &mel(720, &[]), MEL_SECS).is_empty());
+    assert_eq!(turn_cuts(&a, &mel(720, &[]), MEL_SECS), Vec::<usize>::new());
     // Six frames last 0.48 s: still short. Seven (0.56 s) are a turn.
     let a = activity(2, &[(Some(0), 40), (Some(1), 6), (Some(0), 44)]);
-    assert!(turn_cuts(&a, &mel(720, &[]), MEL_SECS).is_empty());
+    assert_eq!(turn_cuts(&a, &mel(720, &[]), MEL_SECS), Vec::<usize>::new());
     let a = activity(2, &[(Some(0), 40), (Some(1), 7), (Some(0), 43)]);
     assert_eq!(turn_cuts(&a, &mel(720, &[]), MEL_SECS), vec![320, 376]);
     // At a real turn change a third voice's flicker joins the longer
@@ -179,10 +185,9 @@ fn offline_spans_cover_the_clip_exactly() {
     assert_tiles(&spans, 12_000, 3_500);
     // An empty clip has nothing to cover.
     let empty = MelFrames::from_rows(Vec::new(), N_MELS).expect("no rows");
-    assert!(
-        plan_offline(&empty, None, MEL_SECS, &rule(true))
-            .expect("a plan")
-            .is_empty()
+    assert_eq!(
+        plan_offline(&empty, None, MEL_SECS, &rule(true)).expect("a plan"),
+        Vec::new()
     );
 }
 

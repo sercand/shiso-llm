@@ -478,8 +478,8 @@ fn a_fresh_request_states_no_preference_the_server_would_have_to_override() {
     let request = Request::new("m", vec![Message::user("hi")]);
     assert_eq!(request.sampling.temperature, None);
     assert_eq!(request.seed, None);
-    assert!(request.system.is_empty());
-    assert!(request.tools.is_empty());
+    assert_eq!(request.system, Vec::new());
+    assert_eq!(request.tools, Vec::new());
     assert_eq!(request.tool_choice, None);
     assert!(!request.stream);
 }

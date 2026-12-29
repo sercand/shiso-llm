@@ -323,7 +323,7 @@ mod tests {
         pool.add_holder(outside); // ignored, and it must not create a count
         pool.unref(outside);
         assert_eq!(pool.n_free(), 2);
-        assert!(pool.leak_report().is_empty());
+        assert_eq!(pool.leak_report(), Vec::new());
     }
 
     /// The allocation order is a test knob, not a rule: reversing it must not
@@ -358,6 +358,6 @@ mod tests {
         }
         assert_eq!(pool.n_free(), 8);
         assert_eq!(pool.n_used(), 0);
-        assert!(pool.leak_report().is_empty());
+        assert_eq!(pool.leak_report(), Vec::new());
     }
 }

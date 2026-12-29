@@ -334,11 +334,7 @@ fn to_ir(body: &CompletionBody, model_id: &str) -> Request {
         ..Sampling::default()
     };
     request.max_tokens = body.max_tokens.unwrap_or(0);
-    request.stop = body
-        .stop
-        .clone()
-        .map(StopField::into_vec)
-        .unwrap_or_default();
+    request.stop = body.stop.clone().map_or_default(StopField::into_vec);
     request.stream = body.stream.unwrap_or(false);
     // The format predates thinking and has no place to put a trace, so the
     // directive is explicit rather than left unspecified: a server default that

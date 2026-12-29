@@ -16,6 +16,12 @@ use shiso_router::config::Config;
 use shiso_router::state::AppState;
 use shiso_router::tokens::Db;
 
+/// Caps concurrent live `TestRouter` instances so the parallel integration
+/// test suite stays comfortably under macOS's default 256-FD soft limit.
+const MAX_CONCURRENT_ROUTERS: usize = 4;
+static ROUTER_SLOTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_CONCURRENT_ROUTERS);
+
 struct TestRouter {
     addr: SocketAddr,
     admin_token: String,
@@ -23,6 +29,16 @@ struct TestRouter {
     sqlite_path: PathBuf,
     state: AppState,
     _tmp: tempfile::TempDir,
+    server_tasks: Vec<tokio::task::AbortHandle>,
+    _slot: tokio::sync::SemaphorePermit<'static>,
+}
+
+impl Drop for TestRouter {
+    fn drop(&mut self) {
+        for task in &self.server_tasks {
+            task.abort();
+        }
+    }
 }
 #[derive(serde::Deserialize, Default)]
 struct TestSeed {
@@ -214,6 +230,18 @@ impl TestRouter {
     /// Boots the router in-process on an ephemeral port with a temp SQLite
     /// database and the given config body (listen/sqlite_path prepended).
     async fn start(config_body: &str) -> Self {
+        Self::start_with_permits(config_body, 1).await
+    }
+
+    /// Like `start`, but reserves every concurrent router slot so tests that
+    /// open dozens of simultaneous loopback sockets do not push the process
+    /// past macOS's default 256-FD soft limit.
+    async fn start_exclusive(config_body: &str) -> Self {
+        Self::start_with_permits(config_body, MAX_CONCURRENT_ROUTERS as u32).await
+    }
+
+    async fn start_with_permits(config_body: &str, permits: u32) -> Self {
+        let slot = ROUTER_SLOTS.acquire_many(permits).await.unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let sqlite_path: PathBuf = tmp.path().join("tokens.db");
         let admin_token = "test-admin-token".to_string();
@@ -234,9 +262,10 @@ impl TestRouter {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        let server_task = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
-        });
+        })
+        .abort_handle();
         TestRouter {
             addr,
             admin_token,
@@ -244,12 +273,15 @@ impl TestRouter {
             sqlite_path,
             state,
             _tmp: tmp,
+            server_tasks: vec![server_task],
+            _slot: slot,
         }
     }
 
     /// Like `start`, but with `admin_listen` configured: the admin surface
     /// is served on a second ephemeral listener whose address is returned.
     async fn start_with_admin_listener(config_body: &str) -> (Self, SocketAddr) {
+        let slot = ROUTER_SLOTS.acquire_many(1).await.unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let sqlite_path: PathBuf = tmp.path().join("tokens.db");
         let admin_token = "test-admin-token".to_string();
@@ -274,14 +306,16 @@ impl TestRouter {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        let main_task = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
-        });
+        })
+        .abort_handle();
         let admin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let admin_addr = admin_listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        let admin_task = tokio::spawn(async move {
             axum::serve(admin_listener, admin_app).await.unwrap();
-        });
+        })
+        .abort_handle();
 
         (
             TestRouter {
@@ -291,6 +325,8 @@ impl TestRouter {
                 sqlite_path,
                 state,
                 _tmp: tmp,
+                server_tasks: vec![main_task, admin_task],
+                _slot: slot,
             },
             admin_addr,
         )
@@ -3600,7 +3636,7 @@ async fn grouped_backends_never_generate_at_the_same_time() {
            [[models]]\nname = \"qwen-dense\"\n[[models.targets]]\nbackend = \"dense-local\"\n\
            [[models]]\nname = \"embed\"\n[[models.targets]]\nbackend = \"embed-local\"\n";
 
-    let router = TestRouter::start(&config).await;
+    let router = TestRouter::start_exclusive(&config).await;
     let (token, _) = router.create_token().await;
 
     let call = |model: &'static str| {
@@ -3619,8 +3655,10 @@ async fn grouped_backends_never_generate_at_the_same_time() {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), 200);
-            resp.text().await.unwrap()
+            let status = resp.status();
+            let body = resp.text().await.unwrap();
+            assert_eq!(status, 200, "unexpected status {status}: {body}");
+            body
         }
     };
 
@@ -6939,7 +6977,7 @@ async fn mistral_pkce_login_round_trip_persists_key_and_clears_expiry() {
             *challenge_for_init.lock().unwrap() = Some(challenge);
             ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "process_id": "proc-123",
-                "sign_in_url": "https://chat.mistral.ai/vibe/sign-in?process_id=proc-123",
+                "sign_in_url": "https://console.mistral.ai/codestral/cli/authenticate?process_id=proc-123",
                 "poll_url": format!("{mock_uri}/vibe/sign-in/proc-123/poll"),
                 "expires_at": "2099-01-01T00:00:00Z"
             }))
@@ -7015,6 +7053,10 @@ async fn mistral_pkce_login_round_trip_persists_key_and_clears_expiry() {
         .state
         .runtime
         .set_login_poll_interval(Duration::from_millis(50));
+    router
+        .state
+        .runtime
+        .set_mistral_sign_in_api_base(mock.uri());
 
     // Create mistral vibe_login backend with no key.
     let create_resp = router
@@ -7050,7 +7092,7 @@ async fn mistral_pkce_login_round_trip_persists_key_and_clears_expiry() {
     assert_eq!(started["status"], "pending");
     assert_eq!(
         started["sign_in_url"],
-        "https://chat.mistral.ai/vibe/sign-in?process_id=proc-123"
+        "https://console.mistral.ai/codestral/cli/authenticate?process_id=proc-123"
     );
 
     // Poll GET /admin/backends/mv/login/status until completed.
@@ -7117,6 +7159,10 @@ async fn mistral_pkce_login_handles_410_expired_and_cancel_and_restart() {
         .state
         .runtime
         .set_login_poll_interval(Duration::from_millis(50));
+    router
+        .state
+        .runtime
+        .set_mistral_sign_in_api_base(mock.uri());
 
     // Create mistral vibe_login backend.
     let create_resp = router
@@ -7160,7 +7206,7 @@ async fn mistral_pkce_login_handles_410_expired_and_cancel_and_restart() {
         .and(path("/vibe/sign-in"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "process_id": "proc-410",
-            "sign_in_url": "https://chat.mistral.ai/vibe/sign-in?process_id=proc-410",
+            "sign_in_url": "https://console.mistral.ai/codestral/cli/authenticate?process_id=proc-410",
             "poll_url": format!("{}/vibe/sign-in/proc-410/poll", mock.uri()),
             "expires_at": "2099-01-01T00:00:00Z"
         })))
@@ -7209,7 +7255,7 @@ async fn mistral_pkce_login_handles_410_expired_and_cancel_and_restart() {
         .and(path("/vibe/sign-in"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "process_id": "proc-first",
-            "sign_in_url": "https://chat.mistral.ai/vibe/sign-in?process_id=proc-first",
+            "sign_in_url": "https://console.mistral.ai/codestral/cli/authenticate?process_id=proc-first",
             "poll_url": format!("{}/vibe/sign-in/proc-first/poll", mock.uri()),
             "expires_at": "2099-01-01T00:00:00Z"
         })))
@@ -7235,7 +7281,7 @@ async fn mistral_pkce_login_handles_410_expired_and_cancel_and_restart() {
         .unwrap();
     assert_eq!(
         s1["sign_in_url"],
-        "https://chat.mistral.ai/vibe/sign-in?process_id=proc-first"
+        "https://console.mistral.ai/codestral/cli/authenticate?process_id=proc-first"
     );
 
     mock.reset().await;
@@ -7243,7 +7289,7 @@ async fn mistral_pkce_login_handles_410_expired_and_cancel_and_restart() {
         .and(path("/vibe/sign-in"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "process_id": "proc-second",
-            "sign_in_url": "https://chat.mistral.ai/vibe/sign-in?process_id=proc-second",
+            "sign_in_url": "https://console.mistral.ai/codestral/cli/authenticate?process_id=proc-second",
             "poll_url": format!("{}/vibe/sign-in/proc-second/poll", mock.uri()),
             "expires_at": "2099-01-01T00:00:00Z"
         })))
@@ -7270,7 +7316,7 @@ async fn mistral_pkce_login_handles_410_expired_and_cancel_and_restart() {
     assert_eq!(s2["status"], "pending");
     assert_eq!(
         s2["sign_in_url"],
-        "https://chat.mistral.ai/vibe/sign-in?process_id=proc-second"
+        "https://console.mistral.ai/codestral/cli/authenticate?process_id=proc-second"
     );
 
     let cancelled: serde_json::Value = router

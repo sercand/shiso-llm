@@ -579,7 +579,7 @@ impl PerLayerGeometry {
     pub fn row_bytes_for(&self, dtype: DType) -> u64 {
         u64::from(self.layers)
             .saturating_mul(u64::from(dtype.block_bytes().get()))
-            .saturating_mul(u64::from(self.dim / dtype.block_elems().get()))
+            .saturating_mul(u64::from(self.dim / dtype.block_elems()))
     }
 
     /// Elements of one prepared block: one `dim`-wide span per layer slot.

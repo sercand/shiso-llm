@@ -424,7 +424,7 @@ async fn decision_pass_beside_batched_generation_prompts_reaches_decision_head()
             .expect("decision request must not hang")
             .expect("decision task did not panic")
             .expect("decision request answered cleanly");
-        assert!(outcome.label_logprobs.is_empty());
+        assert_eq!(outcome.label_logprobs, Vec::<f64>::new());
         assert_eq!(outcome.option_logits, expected_logits);
 
         assert!(drain(holder).await > 0);

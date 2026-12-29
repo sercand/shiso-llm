@@ -363,7 +363,7 @@ impl BenchLog {
     }
 
     pub(crate) fn lines(&self) -> Vec<String> {
-        self.0.lock().map(|l| l.clone()).unwrap_or_default()
+        self.0.lock().map_or_default(|l| l.clone())
     }
 }
 

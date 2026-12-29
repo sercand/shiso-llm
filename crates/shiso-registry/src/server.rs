@@ -495,7 +495,7 @@ async fn bench_status_handler(
     State(state): State<Arc<ServerState>>,
 ) -> Result<Json<BenchStatus>, (StatusCode, String)> {
     let job = state.bench.lock().map_err(internal_error)?.clone();
-    let log = job.as_ref().map(|j| j.log.lines()).unwrap_or_default();
+    let log = job.as_ref().map_or_default(|j| j.log.lines());
     Ok(Json(BenchStatus { job, log }))
 }
 

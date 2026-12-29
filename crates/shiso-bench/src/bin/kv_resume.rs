@@ -269,7 +269,7 @@ fn write_record(record: &Record, model: &Path) -> Result<()> {
     let machine = read_command("sysctl", &["-n", "hw.model"]).unwrap_or_else(|| "unknown".into());
     let entry = serde_json::json!({
         "machine": machine,
-        "model": model.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        "model": model.file_name().map_or_default(|n| n.to_string_lossy().into_owned()),
         "ctx": CTX,
         "prompt_tokens": record.prompt_tokens,
         "cold_prefill_ms": record.cold_prefill_ms,

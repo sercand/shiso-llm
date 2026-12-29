@@ -2567,7 +2567,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "simdgroup count fits i16")]
     fn a_simdgroup_count_that_cannot_be_a_short_is_a_bug() {
-        assert!(plain_consts(u32::from(u16::MAX)).is_empty());
+        assert_eq!(plain_consts(u32::from(u16::MAX)).as_slice(), []);
     }
 
     /// The nine mixed i-quant formats of the Saluki export, each with the tag

@@ -382,6 +382,10 @@ pub async fn list_models(State(state): State<Arc<AppState>>) -> Json<ModelListRe
 /// a server that refuses the question while it has an answer makes the client
 /// retry for information it could have had.
 #[must_use]
+#[expect(
+    clippy::too_many_lines,
+    reason = "assembles the /v1/models response across language, vision, audio, image, and rerank slots"
+)]
 pub fn model_listing(state: &AppState) -> ModelListResponse {
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

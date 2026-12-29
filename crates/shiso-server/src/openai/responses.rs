@@ -215,7 +215,7 @@ mod tests {
     #[test]
     fn continuing_nothing_starts_from_an_empty_transcript() {
         let state = state();
-        assert!(resolve_prior(&state, None).expect("no prior").is_empty());
+        assert_eq!(resolve_prior(&state, None).expect("no prior"), Vec::new());
     }
 
     #[test]

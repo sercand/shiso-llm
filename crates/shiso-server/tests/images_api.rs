@@ -1063,7 +1063,7 @@ async fn a_fixed_schedule_refuses_other_step_counts_and_supplies_its_own() {
     assert_eq!(body["error"]["param"], "steps", "{body}");
     let message = body["error"]["message"].as_str().unwrap_or_default();
     assert!(message.contains("fixed at 8 steps"), "{body}");
-    assert!(log.recorded().is_empty());
+    assert_eq!(log.recorded(), Vec::new());
 
     let (state, log) = state_with_limits(false, fixed);
     let (status, body) = post_json(
@@ -1102,7 +1102,7 @@ async fn a_coarse_grid_model_reads_an_explicit_size_exactly() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     let message = body["error"]["message"].as_str().unwrap_or_default();
     assert!(message.contains("multiples of 32"), "{body}");
-    assert!(log.recorded().is_empty());
+    assert_eq!(log.recorded(), Vec::new());
 
     let (state, log) = state_with_limits(false, COARSE);
     let (status, body) = post_json(
@@ -1406,7 +1406,7 @@ async fn a_generation_without_a_prompt_is_still_a_400() {
     let (state, generator) = state_with_cutout();
     let (status, body) = post_json(state, "/v1/images", json!({"model": "mock-flux"})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(generator.recorded().is_empty());
+    assert_eq!(generator.recorded(), Vec::new());
 }
 
 #[tokio::test]

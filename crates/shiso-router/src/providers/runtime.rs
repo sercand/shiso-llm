@@ -286,6 +286,7 @@ pub struct ProviderRuntime {
     affinity: Mutex<SessionAffinity>,
     logins: Mutex<LoginStore>,
     login_poll_interval_ms: AtomicU64,
+    mistral_sign_in_api_base: RwLock<Option<String>>,
 }
 
 impl ProviderRuntime {
@@ -296,6 +297,7 @@ impl ProviderRuntime {
             affinity: Mutex::new(SessionAffinity::new(session_ttl)),
             logins: Mutex::new(LoginStore::default()),
             login_poll_interval_ms: AtomicU64::new(DEFAULT_LOGIN_POLL_INTERVAL_MS),
+            mistral_sign_in_api_base: RwLock::new(None),
         }
     }
 
@@ -308,6 +310,26 @@ impl ProviderRuntime {
     pub fn set_login_poll_interval(&self, interval: Duration) {
         let ms = interval.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
         self.login_poll_interval_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Returns the configured Mistral console sign-in API base URL, falling
+    /// back to [`crate::providers::mistral_login::DEFAULT_SIGN_IN_API_BASE`].
+    pub fn mistral_sign_in_api_base(&self) -> String {
+        self.mistral_sign_in_api_base
+            .read()
+            .expect("mistral sign-in base lock poisoned")
+            .clone()
+            .unwrap_or_else(|| {
+                crate::providers::mistral_login::DEFAULT_SIGN_IN_API_BASE.to_string()
+            })
+    }
+
+    /// Overrides the Mistral console sign-in API base URL (primarily for tests).
+    pub fn set_mistral_sign_in_api_base(&self, base_url: impl Into<String>) {
+        *self
+            .mistral_sign_in_api_base
+            .write()
+            .expect("mistral sign-in base lock poisoned") = Some(base_url.into());
     }
 
     /// Returns the current interactive login status for `backend`.

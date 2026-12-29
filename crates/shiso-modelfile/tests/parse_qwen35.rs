@@ -228,7 +228,7 @@ fn typed_block_access_works_on_real_payloads() {
     // A K-quant projection, and the wrong format is refused rather than cast.
     let qkv = file.require("blk.0.attn_qkv.weight").expect("qkv");
     let qkv_blocks: &[BlockQ5K] = qkv.blocks().expect("q5_k blocks");
-    assert!(!qkv_blocks.is_empty());
+    assert_ne!(qkv_blocks, []);
     assert!(matches!(
         qkv.blocks::<BlockQ4K>(),
         Err(GgufError::TypeMismatch { .. })

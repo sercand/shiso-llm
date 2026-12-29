@@ -1859,7 +1859,7 @@ const _: fn(&shiso_engine::moe_biased::RowIq4NlStack) -> u64 =
     shiso_engine::moe_biased::RowIq4NlStack::expert_bytes;
 
 type LoadNemoChonk = fn(
-    std::sync::Arc<dyn shiso_core::Backend>,
+    std::sync::Arc<dyn Backend>,
     &std::path::Path,
     shiso_models::nemochonk::NemoChonkConfig,
     u32,

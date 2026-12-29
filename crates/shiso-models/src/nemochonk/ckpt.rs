@@ -760,6 +760,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end disk-tier lifecycle test covering persist, isolation, eviction, and corruption recovery"
+    )]
     fn disk_tier_persists_isolates_configs_evicts_and_recovers_from_corruption() {
         use shiso_cpu::{CpuBackend, CpuOptions};
         use shiso_engine::Reason;

@@ -116,10 +116,6 @@ fn fixture_describes_the_multimodal_wrapper() {
     assert_eq!(architectures, ["Qwen3_5ForConditionalGeneration"]);
 }
 
-#[expect(
-    clippy::float_cmp,
-    reason = "two JSON constants narrowed from f64 to f32, compared bit-exact on purpose"
-)]
 #[test]
 fn fixture_parses_to_the_pinned_qwen35_shape() {
     let config = HfConfig::from_file(&fixture_path()).expect("fixture parses");

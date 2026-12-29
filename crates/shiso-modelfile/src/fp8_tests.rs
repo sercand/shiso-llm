@@ -8,11 +8,6 @@
 //! accumulates in a tensor core, which is a different measurement on different
 //! data.
 
-#![expect(
-    clippy::float_cmp,
-    reason = "this decode is exact; see the module note above"
-)]
-
 use super::{E4M3_MAX, Fp8Layout, dequant_fp8, e4m3, quantize_activations, to_e4m3};
 use crate::reader::GgufError;
 

@@ -36,7 +36,7 @@ fn compression_keeps_each_speakers_best_frames_grouped_and_time_ordered() {
         .position(|f| *f == silence)
         .expect("a silence frame");
     let speaker0 = &kept[..first_silence];
-    assert!(!speaker0.is_empty());
+    assert_ne!(speaker0, [0_usize; 0]);
     assert!(speaker0.windows(2).all(|w| w[0] < w[1]), "time-ordered");
     assert!(speaker0.iter().all(|f| *f < 150), "only speaker 0's frames");
     let rest = &kept[first_silence + 1..];

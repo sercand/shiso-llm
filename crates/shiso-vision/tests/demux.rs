@@ -298,7 +298,7 @@ const FIXTURES: [&[u8]; 9] = [
 fn sound(bytes: &[u8]) -> Result<(), DemuxError> {
     let track = demux::open(bytes)?;
     assert!(track.samples().len() <= MAX_SAMPLES);
-    assert!(!track.samples().is_empty());
+    assert_ne!(track.samples(), []);
     for index in 0..track.samples().len() {
         assert!(track.sample_bytes(index).is_some(), "sample {index}");
     }

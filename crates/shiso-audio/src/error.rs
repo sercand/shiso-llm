@@ -21,7 +21,7 @@ pub enum AudioError {
     #[error(
         "no audio decoder in this build handled {container}{}; WAV is always accepted, \
          other containers need the `decode-native` feature or --ffmpeg-path",
-        codec.as_deref().map(|c| format!(" ({c})")).unwrap_or_default()
+        codec.as_deref().map_or_default(|c| format!(" ({c})"))
     )]
     UnsupportedContainer {
         /// The sniffed container name, e.g. `mp3`.

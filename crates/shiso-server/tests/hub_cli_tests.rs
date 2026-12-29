@@ -103,6 +103,7 @@ fn apply_recipe_defaults_precedence() {
         gpu_memory_utilization: Some(0.88),
         solo_prefill_chunk: Some(4096),
         kv_cache_dtype: Some(shiso_hub::recipe::KvCacheDtype::Fp8),
+        abliteration_always: None,
     };
 
     apply_recipe_defaults(&mut args, Some(serve_matches), &defaults);

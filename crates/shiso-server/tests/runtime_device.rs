@@ -603,7 +603,7 @@ fn images_smoke() {
         images.images[0].bytes.len(),
         images.images[0].media_type
     ));
-    assert!(!images.images[0].bytes.is_empty());
+    assert_ne!(images.images[0].bytes, Vec::<u8>::new());
 }
 
 /// The process's physical footprint (`vmmap -summary`), in MiB, or `None` where

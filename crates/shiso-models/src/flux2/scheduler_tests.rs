@@ -1,10 +1,6 @@
 use super::scheduler::*;
 
 #[test]
-#[expect(
-    clippy::float_cmp,
-    reason = "the two mu values come from different interpolation branches; equality would mean the shift is length-independent"
-)]
 fn empirical_mu_calculation() {
     let mu_1024 = compute_empirical_mu(4096, 4);
     assert!(mu_1024 > 0.0);

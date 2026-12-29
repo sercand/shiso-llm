@@ -904,10 +904,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "1.0 is the scale exactly, and a tolerance would hide a scale that is not"
-    )]
     fn scale_values() {
         assert_eq!(AttnScale::One.value(512), 1.0);
         assert!((AttnScale::InvSqrtHeadDim.value(256) - 0.0625).abs() < 1e-7);

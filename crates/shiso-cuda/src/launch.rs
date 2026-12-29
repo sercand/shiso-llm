@@ -447,7 +447,7 @@ mod tests {
         let table = BufferTable::new();
         let mut argv = pack_args(&table, &[]).expect("packing");
         assert_eq!(argv.len(), 0);
-        assert!(argv.params().is_empty());
+        assert_eq!(argv.params(), []);
         assert_eq!(argv.slot(0), None);
     }
 

@@ -263,8 +263,8 @@ mod tests {
             av1_config_obus(&[0x81, 0, 0x0c, 0, 0x0a, 0x0b]),
             &[0x0a, 0x0b]
         );
-        assert!(av1_config_obus(&[0x81, 0, 0x0c]).is_empty());
+        assert_eq!(av1_config_obus(&[0x81, 0, 0x0c]), []);
         assert_eq!(av1_config_obus(&[0x0a, 0x0b]), &[0x0a, 0x0b]);
-        assert!(av1_config_obus(&[]).is_empty());
+        assert_eq!(av1_config_obus(&[]), []);
     }
 }

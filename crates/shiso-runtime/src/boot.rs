@@ -476,19 +476,17 @@ pub(crate) fn suppress_control_tokens(
     kept: &KeptTokens,
 ) -> Result<Arc<[shiso_core::TokenId]>, BootError> {
     let width = model.info().vocab;
-    let suppressed = vocabulary
-        .map(|vocabulary| {
-            let mut tags = shiso_parsers::generated_tags(reasoning, tools);
-            tags.extend(kept.tags.iter().map(String::as_str));
-            vocabulary
-                .generation_suppressed(model.info().stop_tokens, &tags)
-                .into_iter()
-                // A placeholder with no logit is one the model cannot pick,
-                // and no suppression list can name it.
-                .filter(|id| !(kept.placeholders.contains(id) && id.get() >= width))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let suppressed = vocabulary.map_or_default(|vocabulary| {
+        let mut tags = shiso_parsers::generated_tags(reasoning, tools);
+        tags.extend(kept.tags.iter().map(String::as_str));
+        vocabulary
+            .generation_suppressed(model.info().stop_tokens, &tags)
+            .into_iter()
+            // A placeholder with no logit is one the model cannot pick,
+            // and no suppression list can name it.
+            .filter(|id| !(kept.placeholders.contains(id) && id.get() >= width))
+            .collect::<Vec<_>>()
+    });
     model
         .suppress_tokens(&suppressed)
         .context("keeping the model's own picks off the control tokens")?;
@@ -555,6 +553,10 @@ pub type EngineThread = std::thread::JoinHandle<Result<(), scheduler::EngineFail
 ///
 /// A checkpoint, tokenizer, projector or checkpoint tier that will not load, a
 /// configuration the checkpoint cannot serve, or a device that will not open.
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential language-model boot sequence: device, config, weights, tokenizer, scheduler"
+)]
 pub fn boot_language_model(
     args: &ServeOptions,
     model_path: &std::path::Path,

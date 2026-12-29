@@ -250,6 +250,6 @@ mod tests {
             assert_eq!(pool.leak_report().len(), 3);
         }
         assert_eq!(pool.n_free(), 6, "dropping is the release");
-        assert!(pool.leak_report().is_empty());
+        assert_eq!(pool.leak_report(), Vec::new());
     }
 }

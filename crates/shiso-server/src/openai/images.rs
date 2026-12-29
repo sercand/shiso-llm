@@ -244,7 +244,7 @@ impl Job {
 
 /// The blocking answer: one JSON body for every image.
 fn buffered(images: Images) -> Response {
-    let size = images.images.first().map(size_of).unwrap_or_default();
+    let size = images.images.first().map_or_default(size_of);
     let body = ImageGenerationResponse {
         created: images.created,
         background: background_name(images.background),

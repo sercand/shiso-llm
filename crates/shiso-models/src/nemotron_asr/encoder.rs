@@ -509,14 +509,13 @@ impl<'a> Encoder<'a> {
         let d = self.config.d_model;
         // Subsampling: three stages, each consuming the last one's rows.
         let (mut cur, mut cur_rows) = self.stage(0, &mut state.stages[0], mel, n_mel, finishing)?;
-        for s in 1..3 {
+        for (s, stage) in state.stages.iter_mut().enumerate().skip(1) {
             let view = if cur_rows > 0 {
-                Some(rows(&cur, 0, cur_rows, state.stages[s].width)?)
+                Some(rows(&cur, 0, cur_rows, stage.width)?)
             } else {
                 None
             };
-            let (next, next_rows) =
-                self.stage(s, &mut state.stages[s], view, cur_rows, finishing)?;
+            let (next, next_rows) = self.stage(s, stage, view, cur_rows, finishing)?;
             cur = next;
             cur_rows = next_rows;
         }

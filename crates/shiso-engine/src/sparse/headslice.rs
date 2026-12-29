@@ -353,10 +353,19 @@ mod tests {
     #[test]
     fn a_slice_that_would_keep_everything_is_no_slice_at_all() {
         let text = counts(&[(0, 1), (200, 1)]);
-        assert!(blocks_from_counts(&text, 2 * BLOCK, 2 * BLOCK).is_empty());
-        assert!(blocks_from_counts(&text, 2 * BLOCK, 4 * BLOCK).is_empty());
-        assert!(blocks_from_counts("# nothing\n", 2 * BLOCK, BLOCK).is_empty());
-        assert!(blocks_from_counts(&text, 0, BLOCK).is_empty());
+        assert_eq!(
+            blocks_from_counts(&text, 2 * BLOCK, 2 * BLOCK),
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            blocks_from_counts(&text, 2 * BLOCK, 4 * BLOCK),
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            blocks_from_counts("# nothing\n", 2 * BLOCK, BLOCK),
+            Vec::<u32>::new()
+        );
+        assert_eq!(blocks_from_counts(&text, 0, BLOCK), Vec::<u32>::new());
     }
 
     /// An id past the head is dropped rather than folded into a block that does

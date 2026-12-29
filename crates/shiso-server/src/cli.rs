@@ -211,7 +211,7 @@ pub fn apply_recipe_defaults(
     matches: Option<&clap::ArgMatches>,
     defaults: &ServerDefaults,
 ) {
-    let explicit = matches.map(explicitly_set).unwrap_or_default();
+    let explicit = matches.map_or_default(explicitly_set);
     apply_recipe_defaults_unless_set(args, &explicit, defaults);
 }
 

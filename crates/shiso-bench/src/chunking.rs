@@ -185,6 +185,6 @@ mod tests {
 
     #[test]
     fn an_empty_prompt_has_no_runs() {
-        assert!(runs(0, 512).is_empty());
+        assert_eq!(runs(0, 512), Vec::new());
     }
 }

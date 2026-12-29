@@ -381,5 +381,5 @@ fn deepstack_mergers_name_six_tensors_per_tap() {
     assert_eq!(taps[0].norm.weight.shape(), &[folded]);
     assert_eq!(taps[0].fc1.weight.shape(), &[folded, folded]);
     assert_eq!(taps[0].fc2.weight.shape(), &[out, folded]);
-    assert!(deepstack_mergers(SIDECAR_PREFIX, dims, 0).is_empty());
+    assert_eq!(deepstack_mergers(SIDECAR_PREFIX, dims, 0), Vec::new());
 }

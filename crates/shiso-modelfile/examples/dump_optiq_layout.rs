@@ -127,8 +127,7 @@ fn header_table(shard: &[u8]) -> Result<(BTreeMap<String, RawEntry>, u64), GgufE
         let shape = value
             .get("shape")
             .and_then(serde_json::Value::as_array)
-            .map(|dims| dims.iter().filter_map(serde_json::Value::as_u64).collect())
-            .unwrap_or_default();
+            .map_or_default(|dims| dims.iter().filter_map(serde_json::Value::as_u64).collect());
         table.insert(name, RawEntry { dtype, shape });
     }
     Ok((table, header_bytes))

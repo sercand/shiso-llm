@@ -1135,6 +1135,10 @@ const DEFAULT_IMAGE_MAX_UPLOAD_MB: NonZeroU32 = NonZeroU32::new(64).expect("64 i
 
 impl Default for ServeOptions {
     /// The values the command line gives a flag nobody passed.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "struct literal listing every CLI option's default value"
+    )]
     fn default() -> Self {
         Self {
             model: None,
@@ -1940,7 +1944,7 @@ impl ServeOptions {
 
 /// Resolves a tokenizer or chat-template companion file beside `config`,
 /// falling back to `tokenizer-compat/<name>` when the top-level file is absent
-/// (as published by checkpoints whose HuggingFace tokenizer lives in a
+/// (as published by checkpoints whose `HuggingFace` tokenizer lives in a
 /// compatibility subdirectory).
 fn beside_config_or_compat(config: &Path, name: &str) -> PathBuf {
     let dir = config.parent().unwrap_or_else(|| Path::new("."));

@@ -81,7 +81,7 @@ fn unspecialized_entry_point_is_a_distinct_key() {
     const PLAIN: KernelRef = KernelRef::new("generic", ENTRY);
     const SPEC: KernelRef = KernelRef::specialized("generic", ENTRY, &MUL_MV_CONSTS);
 
-    assert!(PLAIN.consts.is_empty());
+    assert_eq!(PLAIN.consts, []);
     assert_ne!(hash(&PLAIN), hash(&SPEC));
 }
 

@@ -300,7 +300,7 @@ async fn generations_stay_text_only_and_at_the_text_default_size() {
     let (status, answer) = send(state, "/v1/images/generations", "application/json", body).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     let jobs = mock.jobs.lock().expect("lock").clone();
-    assert!(jobs[0].input_references.is_empty());
+    assert_eq!(jobs[0].input_references, Vec::new());
     assert_eq!((jobs[0].width, jobs[0].height), (1024, 1024));
 }
 

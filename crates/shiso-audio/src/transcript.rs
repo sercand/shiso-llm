@@ -395,8 +395,7 @@ pub fn srt(segments: &[Segment]) -> String {
     for (i, s) in segments.iter().enumerate() {
         let who = s
             .speaker
-            .map(|k| format!("{}: ", speaker_label(k)))
-            .unwrap_or_default();
+            .map_or_default(|k| format!("{}: ", speaker_label(k)));
         write!(
             out,
             "{}\n{} --> {}\n{who}{}\n\n",
@@ -424,8 +423,7 @@ pub fn vtt(segments: &[Segment]) -> String {
     for s in segments {
         let who = s
             .speaker
-            .map(|k| format!("<v {}>", speaker_label(k)))
-            .unwrap_or_default();
+            .map_or_default(|k| format!("<v {}>", speaker_label(k)));
         write!(
             out,
             "{} --> {}\n{who}{}\n\n",

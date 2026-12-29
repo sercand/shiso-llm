@@ -391,8 +391,7 @@ impl Inkling2Model {
             config
                 .mtp
                 .as_ref()
-                .map(|m| m.target_layer_ids.clone())
-                .unwrap_or_default()
+                .map_or_default(|m| m.target_layer_ids.clone())
         } else {
             Vec::new()
         };
