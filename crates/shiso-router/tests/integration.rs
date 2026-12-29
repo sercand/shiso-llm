@@ -726,6 +726,50 @@ async fn prefixless_aliases_and_v1_suffixed_base_url() {
     assert_eq!(paths, ["/v1/messages", "/v1/responses", "/v1/responses"]);
 }
 
+#[tokio::test]
+async fn version_suffixed_base_url_does_not_prepend_v1() {
+    let mock = MockServer::start().await;
+    // A provider whose base URL already ends with a version segment like /v4/
+    // or /v2 must receive /chat/completions directly, never /v4/v1/chat/completions.
+    Mock::given(method("POST"))
+        .and(path("/api/paas/v4/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": "v4"})))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v2/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": "v2"})))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let config = format!(
+        "[[backends]]\nname = \"zai\"\nkind = \"openai\"\nbase_url = {:?}\napi_key = \"k1\"\n\
+         [[backends]]\nname = \"v2gw\"\nkind = \"openai\"\nbase_url = {:?}\napi_key = \"k2\"\n\
+         [[models]]\nname = \"glm\"\n[[models.targets]]\nbackend = \"zai\"\n\
+         [[models]]\nname = \"m2\"\n[[models.targets]]\nbackend = \"v2gw\"\n",
+        format!("{}/api/paas/v4/", mock.uri()),
+        format!("{}/v2", mock.uri()),
+    );
+    let router = TestRouter::start(&config).await;
+    let (token, _) = router.create_token().await;
+
+    for (model, expected) in [("glm", "v4"), ("m2", "v2")] {
+        let resp = router
+            .client
+            .post(router.url("/v1/chat/completions"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({"model": model, "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "model {model}");
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["ok"], expected);
+    }
+}
+
 /// The scoring endpoints ride the proxy like any other JSON endpoint:
 /// both path spellings reach the upstream as the canonical path, and the
 /// usage row parses from each wire's `input_tokens`.

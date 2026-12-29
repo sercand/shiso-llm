@@ -581,15 +581,36 @@ pub(crate) fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
         .map(|d| d.min(MAX_RETRY_AFTER))
 }
 
-/// Joins a `/v1/...` API path onto `base`, avoiding a doubled `/v1/v1` segment
-/// when `base` already ends with `/v1`.
-pub(crate) fn join_v1_path(base: &Url, path: &str) -> Result<Url, String> {
-    let base = base.as_str().trim_end_matches('/');
+/// True when `base`'s path already ends with an API version segment (`/v1`,
+/// `/v2`, `/v4`, … — `v` followed by one or more ASCII digits), ignoring
+/// trailing slashes.
+pub(crate) fn ends_with_api_version(base: &Url) -> bool {
+    let path = base.path().trim_end_matches('/');
+    let Some(segment) = path.rsplit('/').next() else {
+        return false;
+    };
+    segment
+        .strip_prefix('v')
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Joins a `/v1/...` API path onto `base`, omitting the leading `v1/` when
+/// `base` already ends with an API version segment (`/v1`, `/v2`, `/v4`, …)
+/// so providers like `https://api.z.ai/api/paas/v4/` do not receive
+/// `/v4/v1/chat/completions`.
+pub(crate) fn join_v1_url(base: &Url, path: &str) -> Result<Url, url::ParseError> {
+    // Preserve any path prefix on the base URL (e.g. http://host/proxy).
+    let base_str = base.as_str().trim_end_matches('/');
     let mut path = path.trim_start_matches('/');
-    if base.ends_with("/v1") {
+    if ends_with_api_version(base) {
         path = path.strip_prefix("v1/").unwrap_or(path);
     }
-    Url::parse(&format!("{base}/{path}")).map_err(|e| format!("invalid budget url: {e}"))
+    Url::parse(&format!("{base_str}/{path}"))
+}
+
+/// Joins a `/v1/...` API path onto `base` for provider budget polls.
+pub(crate) fn join_v1_path(base: &Url, path: &str) -> Result<Url, String> {
+    join_v1_url(base, path).map_err(|e| format!("invalid budget url: {e}"))
 }
 
 /// Returns the current wall-clock time as Unix epoch milliseconds.
@@ -1001,5 +1022,35 @@ mod tests {
         assert!(!driver.needs_body_decoration(&vibe_cfg, "/v1/images/generations"));
         assert!(!driver.needs_body_decoration(&api_key_cfg, "/v1/chat/completions"));
         assert!(!driver.needs_body_decoration(&api_key_cfg, "/v1/responses"));
+    }
+
+    #[test]
+    fn join_v1_path_omits_v1_after_version_segment() {
+        for (base, expected) in [
+            ("https://api.mistral.ai", "https://api.mistral.ai/v1/key"),
+            (
+                "https://openrouter.ai/api/v1",
+                "https://openrouter.ai/api/v1/key",
+            ),
+            (
+                "https://openrouter.ai/api/v1/",
+                "https://openrouter.ai/api/v1/key",
+            ),
+            (
+                "https://api.example.com/v2",
+                "https://api.example.com/v2/key",
+            ),
+            (
+                "https://api.z.ai/api/paas/v4/",
+                "https://api.z.ai/api/paas/v4/key",
+            ),
+            ("http://v1", "http://v1/v1/key"),
+        ] {
+            let base = Url::parse(base).expect("valid url");
+            assert_eq!(
+                join_v1_path(&base, "/v1/key").expect("valid join").as_str(),
+                expected
+            );
+        }
     }
 }
