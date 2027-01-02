@@ -4,12 +4,14 @@
 //! under themselves without holding the router's master admin token. Child
 //! keys are strictly 1 level deep, may only be granted models allowed to
 //! their parent, and are isolated to their owning parent on every read,
-//! update, delete, and usage query.
+//! update, delete, and usage query. The same top-level keys may regenerate
+//! their own secret and their children's; a child key may not, not even its
+//! own.
 //!
-//! Create, update and delete authorize the caller a second time, inside the
-//! key-change lock: between the middleware and that point its key may have
-//! been replaced, disabled or deleted, and a stale caller must not be handed
-//! a new secret.
+//! Create, update, delete and regenerate authorize the caller a second time,
+//! inside the key-change lock: between the middleware and that point its key
+//! may have been replaced, disabled or deleted, and a stale caller must not
+//! be handed a new secret.
 
 use std::sync::Arc;
 
@@ -20,8 +22,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::admin::keys::{
-    blocking, some_option, usage_snapshot_json, validate_credit_limit, validate_name,
-    validate_token_limit,
+    RegeneratedResponse, blocking, regenerated_response, some_option, usage_snapshot_json,
+    validate_credit_limit, validate_name, validate_token_limit,
 };
 use crate::admin::logs::parse_rfc3339_ms;
 use crate::admin::usage::{Filters, Grouping, UsageBucket, query_usage, usage_windows};
@@ -86,6 +88,18 @@ fn require_top_level(caller: &KeyRecord) -> Result<(), AppError> {
     if caller.parent_id.is_some() {
         return Err(AppError::Forbidden(
             "child API keys cannot manage child keys".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Regeneration hands out a working secret, so it takes the permission that
+/// creating a key does. Withdrawing that permission must end a service's
+/// ability to obtain new secrets, unlike its edits and deletes.
+fn require_regeneration(caller: &KeyRecord) -> Result<(), AppError> {
+    if caller.parent_id.is_some() || !caller.can_create_children {
+        return Err(AppError::Forbidden(
+            "API key is not allowed to regenerate keys".into(),
         ));
     }
     Ok(())
@@ -325,6 +339,44 @@ pub(crate) async fn delete_child_key(
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v1/keys/self/regenerate`: give `caller` itself a new secret. The
+/// caller's old secret is dead once this answers, so a lost response cannot
+/// be retried; only an administrator can recover the key then.
+pub(crate) async fn regenerate_self(
+    State(state): State<AppState>,
+    Extension(caller): Extension<CallerHash>,
+) -> Result<RegeneratedResponse, AppError> {
+    let token = generate_token();
+    let hash = hash_token(&token);
+    let done = key_changes::run(&state, move |state| {
+        let caller = caller.authorize(&state.token_cache)?;
+        require_regeneration(&caller)?;
+        key_changes::regenerate(state, &caller.id, (*caller).clone(), hash)
+    })
+    .await?;
+    Ok(regenerated_response(&done, &token))
+}
+
+/// `POST /v1/keys/{id}/regenerate`: give a child key owned by `caller` a new
+/// secret. A disabled child stays disabled.
+pub(crate) async fn regenerate_child_key(
+    State(state): State<AppState>,
+    Extension(caller): Extension<CallerHash>,
+    Path(id): Path<String>,
+) -> Result<RegeneratedResponse, AppError> {
+    let token = generate_token();
+    let hash = hash_token(&token);
+    let done = key_changes::run(&state, move |state| {
+        let caller = caller.authorize(&state.token_cache)?;
+        // Before the lookup, so that a refused caller cannot probe for ids.
+        require_regeneration(&caller)?;
+        let target = owned_child(state, &caller, &id)?;
+        key_changes::regenerate(state, &caller.id, target, hash)
+    })
+    .await?;
+    Ok(regenerated_response(&done, &token))
 }
 
 /// `GET /v1/keys/usage`: usage aggregates strictly scoped to `caller` and its

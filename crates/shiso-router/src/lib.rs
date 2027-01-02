@@ -120,6 +120,15 @@ pub fn build_router(state: AppState) -> Router {
                 .patch(client_keys::update_child_key)
                 .delete(client_keys::delete_child_key),
         )
+        // `self` cannot shadow a key: ids are UUIDs.
+        .route(
+            "/v1/keys/self/regenerate",
+            post(client_keys::regenerate_self),
+        )
+        .route(
+            "/v1/keys/{id}/regenerate",
+            post(client_keys::regenerate_child_key),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_client_token,
@@ -260,6 +269,10 @@ fn admin_routes(state: AppState) -> Router<AppState> {
             get(admin::get_token)
                 .patch(admin::update_token)
                 .delete(admin::delete_token),
+        )
+        .route(
+            "/admin/tokens/{id}/regenerate",
+            post(admin::regenerate_token),
         )
         .route(
             "/admin/models",

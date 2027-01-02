@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::error::AppError;
 use crate::state::AppState;
-use crate::tokens::KeyRecord;
+use crate::tokens::{KeyRecord, now_rfc3339};
 
 /// Runs `change` on a blocking thread while holding the key-change lock.
 ///
@@ -59,6 +59,49 @@ pub(crate) fn update(
             .warm_key(&state.db, record, time::OffsetDateTime::now_utc())?;
     }
     Ok(())
+}
+
+/// A key after [`regenerate`].
+pub(crate) struct Regenerated {
+    pub(crate) record: KeyRecord,
+    /// Child keys of the key, none of which was changed.
+    pub(crate) child_count: usize,
+}
+
+/// Gives `target` the secret whose hash is `new_hash`. Call inside [`run`],
+/// with `target` read in the same call.
+///
+/// Once this returns, the router accepts no new request with the old secret;
+/// a request it already accepted finishes. Between the database commit and
+/// the cache update the old secret still works for an instant. A crash in
+/// that instant, or before the response arrives, leaves a key whose new
+/// secret nobody has seen: it has to be regenerated again. All of this holds
+/// for one router process per database, since another has its own cache.
+///
+/// Usage counters are keyed by id and are left alone, so a spent budget stays
+/// spent. `caller` is who asked, for the log; the secret itself never gets
+/// this far.
+pub(crate) fn regenerate(
+    state: &AppState,
+    caller: &str,
+    mut target: KeyRecord,
+    new_hash: [u8; 32],
+) -> Result<Regenerated, AppError> {
+    let child_count = state.db.list_children(&target.id)?.len();
+    let now = now_rfc3339();
+    let old_hash = state
+        .db
+        .replace_hash(&target.id, &new_hash, &now)?
+        .ok_or(AppError::NotFound)?;
+    target.secret_regenerated_at = Some(now);
+    state
+        .token_cache
+        .replace(&old_hash, new_hash, Arc::new(target.clone()));
+    tracing::info!(caller, key_id = %target.id, child_count, "API key secret regenerated");
+    Ok(Regenerated {
+        record: target,
+        child_count,
+    })
 }
 
 /// Stops accepting a key already deleted from the database. Call inside

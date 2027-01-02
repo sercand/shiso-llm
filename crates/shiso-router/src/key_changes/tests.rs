@@ -95,6 +95,23 @@ fn service_delete(s: &AppState, caller: &str, id: &str) -> Pending {
     Box::pin(f.map(|r| r.map(drop)))
 }
 
+fn admin_regenerate(s: &AppState, id: &str) -> Pending {
+    let f = admin::regenerate_token(State(s.clone()), Path(id.into()));
+    Box::pin(f.map(|r| r.map(drop)))
+}
+
+fn self_regenerate(s: &AppState, caller: &str) -> Pending {
+    let caller = Extension(CallerHash::of(caller));
+    let f = client_keys::regenerate_self(State(s.clone()), caller);
+    Box::pin(f.map(|r| r.map(drop)))
+}
+
+fn service_regenerate(s: &AppState, caller: &str, id: &str) -> Pending {
+    let caller = Extension(CallerHash::of(caller));
+    let f = client_keys::regenerate_child_key(State(s.clone()), caller, Path(id.into()));
+    Box::pin(f.map(|r| r.map(drop)))
+}
+
 /// Starts `waiting`, lets `first` win the lock against it, and returns what
 /// `waiting` answers afterwards.
 async fn after(
@@ -115,12 +132,22 @@ async fn after(
     waiting.await
 }
 
-/// What the regeneration endpoint will do inside its own change.
+/// What the regeneration routes do inside their own change, with a secret
+/// the test knows.
 fn replace(s: &AppState, id: &str, token: &str) {
-    let new = hash_token(token);
-    let old = s.db.replace_hash(id, &new).unwrap().unwrap();
-    let record = s.db.get(id).unwrap().unwrap();
-    s.token_cache.replace(&old, new, Arc::new(record));
+    let target = s.db.get(id).unwrap().unwrap();
+    regenerate(s, "test", target, hash_token(token)).unwrap();
+}
+
+/// When key `id` last got a new secret, which must be RFC 3339 in UTC.
+fn regenerated_at(s: &AppState, id: &str) -> Option<String> {
+    let at = s.db.get(id).unwrap().unwrap().secret_regenerated_at;
+    if let Some(at) = &at {
+        let format = &time::format_description::well_known::Rfc3339;
+        let parsed = time::OffsetDateTime::parse(at, format).unwrap();
+        assert!(parsed.offset().is_utc());
+    }
+    at
 }
 
 fn delete(s: &AppState, id: &str) {
@@ -185,10 +212,17 @@ async fn an_edit_behind_a_replacement_keeps_the_new_secret_only() {
         } else {
             admin_edit(&s, "c", patch)
         };
-        let got = after(&s, waiting, |s| replace(s, "c", NEW)).await;
+        let mut date = None;
+        let got = after(&s, waiting, |s| {
+            replace(s, "c", NEW);
+            date = regenerated_at(s, "c");
+        })
+        .await;
         assert_eq!(status(got), 200, "service={service}");
         assert_eq!(auth(&s, CHILD), 401);
         assert_eq!(auth(&s, NEW), 200);
+        assert!(date.is_some());
+        assert_eq!(regenerated_at(&s, "c"), date, "the edit keeps the date");
         assert_eq!(s.token_cache.get_by_id("c").unwrap().name, "x");
         assert_in_sync(&s);
     }
@@ -196,21 +230,78 @@ async fn an_edit_behind_a_replacement_keeps_the_new_secret_only() {
 
 #[tokio::test]
 async fn a_replacement_behind_an_edit_keeps_the_edit() {
-    let Fixture { state: s, _dir } = fixture();
-    let replacing = s.clone();
-    let waiting: Pending = Box::pin(async move {
-        run(&replacing, |s| {
-            replace(s, "p", NEW);
-            Ok(())
+    type Start = fn(&AppState) -> Pending;
+    let routes: [(&str, &str, Start); 3] = [
+        ("p", PARENT, |s| admin_regenerate(s, "p")),
+        ("p", PARENT, |s| self_regenerate(s, PARENT)),
+        ("c", CHILD, |s| service_regenerate(s, PARENT, "c")),
+    ];
+    for (id, old, start) in routes {
+        let Fixture { state: s, _dir } = fixture();
+        let got = after(&s, start(&s), |s| {
+            edit(s, id, |r| {
+                r.name = "x".into();
+                r.token_limit = Some(7);
+            });
         })
-        .await
-    });
-    let got = after(&s, waiting, |s| edit(s, "p", |r| r.name = "x".into())).await;
+        .await;
+        assert_eq!(status(got), 200);
+        assert_eq!(auth(&s, old), 401);
+        if id == "p" {
+            assert_eq!(auth(&s, CHILD), 200, "children survive the replacement");
+        }
+        let record = s.token_cache.get_by_id(id).unwrap();
+        assert_eq!(record.name, "x");
+        assert_eq!(record.token_limit, Some(7));
+        assert!(regenerated_at(&s, id).is_some());
+        assert_in_sync(&s);
+    }
+}
+
+#[tokio::test]
+async fn a_regeneration_behind_a_delete_does_not_revive_the_key() {
+    for service in [false, true] {
+        let Fixture { state: s, _dir } = fixture();
+        let waiting = if service {
+            service_regenerate(&s, PARENT, "c")
+        } else {
+            admin_regenerate(&s, "c")
+        };
+        let got = after(&s, waiting, |s| delete(s, "c")).await;
+        assert_eq!(status(got), 404, "service={service}");
+        assert!(s.token_cache.get_by_id("c").is_none());
+        assert!(s.db.get("c").unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_second_regeneration_replaces_the_first() {
+    let Fixture { state: s, _dir } = fixture();
+    let got = after(&s, admin_regenerate(&s, "p"), |s| replace(s, "p", NEW)).await;
     assert_eq!(status(got), 200);
     assert_eq!(auth(&s, PARENT), 401);
-    assert_eq!(auth(&s, NEW), 200);
-    assert_eq!(auth(&s, CHILD), 200, "children survive the replacement");
-    assert_eq!(s.token_cache.get_by_id("p").unwrap().name, "x");
+    assert_eq!(auth(&s, NEW), 401, "only the later secret works");
+    assert_eq!(s.db.load_all().unwrap().len(), 2);
+    assert_in_sync(&s);
+}
+
+#[tokio::test]
+async fn a_storage_failure_leaves_the_old_secret_working() {
+    let Fixture { state: s, _dir } = fixture();
+    s.db.with_write(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER broken BEFORE UPDATE ON tokens
+             BEGIN SELECT RAISE(ABORT, 'disk failure'); END",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(status(admin_regenerate(&s, "p").await), 500);
+    assert_eq!(status(self_regenerate(&s, PARENT).await), 500);
+    assert_eq!(status(service_regenerate(&s, PARENT, "c").await), 500);
+    assert_eq!(auth(&s, PARENT), 200);
+    assert_eq!(auth(&s, CHILD), 200);
+    assert_eq!(regenerated_at(&s, "p"), None);
     assert_in_sync(&s);
 }
 
@@ -267,11 +358,13 @@ async fn a_waiting_service_caller_is_checked_again() {
         ("disabled", |s| edit(s, "p", |r| r.disabled = true), 403),
     ];
     for (what, change, want) in changes {
-        for op in ["create", "edit", "delete"] {
+        for op in ["create", "edit", "delete", "self", "regenerate"] {
             let Fixture { state: s, _dir } = fixture();
             let waiting = match op {
                 "create" => service_create(&s, PARENT),
                 "edit" => service_edit(&s, PARENT, "c", json!({"name": "x"})),
+                "self" => self_regenerate(&s, PARENT),
+                "regenerate" => service_regenerate(&s, PARENT, "c"),
                 _ => service_delete(&s, PARENT, "c"),
             };
             let got = after(&s, waiting, change).await;
@@ -279,19 +372,41 @@ async fn a_waiting_service_caller_is_checked_again() {
             let left = s.db.list().unwrap();
             assert_eq!(left.len(), if what == "deleted" { 0 } else { 2 });
             assert!(left.iter().all(|r| r.name != "x" && r.name != "made"));
+            if what == "replaced" {
+                assert_eq!(auth(&s, NEW), 200, "{op} leaves the newest secret");
+            }
+            if what != "deleted" {
+                assert_eq!(regenerated_at(&s, "c"), None);
+            }
             assert_in_sync(&s);
         }
     }
 }
 
 #[tokio::test]
-async fn a_waiting_create_uses_the_callers_current_permissions() {
+async fn a_waiting_request_uses_the_callers_current_permissions() {
     let Fixture { state: s, _dir } = fixture();
     let got = after(&s, service_create(&s, PARENT), |s| {
         edit(s, "p", |r| r.can_create_children = false);
     })
     .await;
     assert_eq!(status(got), 403);
+
+    for own in [false, true] {
+        let Fixture { state: s, _dir } = fixture();
+        let waiting = if own {
+            self_regenerate(&s, PARENT)
+        } else {
+            service_regenerate(&s, PARENT, "c")
+        };
+        let got = after(&s, waiting, |s| {
+            edit(s, "p", |r| r.can_create_children = false);
+        })
+        .await;
+        assert_eq!(status(got), 403, "own={own}");
+        assert_eq!(auth(&s, PARENT), 200);
+        assert_eq!(auth(&s, CHILD), 200);
+    }
 
     // An inherited allowlist is the one in force when the child is made.
     let Fixture { state: s, _dir } = fixture();
@@ -367,6 +482,18 @@ async fn a_disconnect_never_splits_database_and_cache() {
         assert_eq!(auth(&s, CHILD), 403);
         assert_in_sync(&s);
 
+        edit(&s, "c", |r| r.disabled = false);
+        assert_eq!(auth(&s, CHILD), 200);
+        let request = if service {
+            service_regenerate(&s, PARENT, "c")
+        } else {
+            admin_regenerate(&s, "c")
+        };
+        disconnected(&s, request, |s| regenerated_at(s, "c").is_some()).await;
+        assert_eq!(auth(&s, CHILD), 401);
+        assert_in_sync(&s);
+        replace(&s, "c", CHILD);
+
         let request = if service {
             service_delete(&s, PARENT, "c")
         } else {
@@ -375,6 +502,15 @@ async fn a_disconnect_never_splits_database_and_cache() {
         disconnected(&s, request, |s| s.db.get("c").unwrap().is_none()).await;
         assert_eq!(auth(&s, CHILD), 401);
         assert!(s.token_cache.get_by_id("c").is_none());
+
+        let request = if service {
+            self_regenerate(&s, PARENT)
+        } else {
+            admin_regenerate(&s, "p")
+        };
+        disconnected(&s, request, |s| regenerated_at(s, "p").is_some()).await;
+        assert_eq!(auth(&s, PARENT), 401);
+        assert_in_sync(&s);
     }
 }
 
