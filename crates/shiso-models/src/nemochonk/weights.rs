@@ -656,12 +656,18 @@ pub struct MoeFfnWeights {
     pub w_gate_down: DeviceBuffer,
     /// Byte offsets `(start, len)` for `[gate, down_proj]` inside `w_gate_down`.
     pub w_gate_down_slices: [(u64, u64); 2],
+    /// Optional lossless 12-bit BF16 SoA `gate` (`[num_experts, dim]`).
+    pub(crate) p12_gate: Option<ops::Bf16P12Weight>,
+    /// Optional lossless 12-bit BF16 SoA `down_proj` (`[latent_dim, dim]`).
+    pub(crate) p12_down: Option<ops::Bf16P12Weight>,
     /// Score-space router load-balancing bias (`F32 [num_experts]`).
     pub router_biases: DeviceBuffer,
     /// Latent RMSNorm (`BF16 [latent_dim]`).
     pub routed_expert_norm: DeviceBuffer,
     /// Latent up projection (`BF16 [dim, latent_dim]`).
     pub up_proj: DeviceBuffer,
+    /// Optional lossless 12-bit BF16 SoA `up_proj` (`[dim, latent_dim]`).
+    pub(crate) p12_up: Option<ops::Bf16P12Weight>,
     /// Shared expert W1 (`BF16 [expert_hidden_dim, dim]`).
     pub shared_w1: DeviceBuffer,
     /// Optional MXFP8 decode shadow for `shared_w1`.
@@ -697,7 +703,7 @@ pub enum FfnWeights {
         /// FFN RMSNorm (`BF16 [dim]`).
         norm: DeviceBuffer,
         /// Dense projections.
-        weights: DenseFfnWeights,
+        weights: Box<DenseFfnWeights>,
     },
     /// Shortcut latent MXFP4 MoE sublayer.
     Moe {
@@ -754,38 +760,37 @@ pub(crate) struct PcaDraftHead {
 }
 
 impl PcaDraftHead {
-    /// Shortlist candidate count (`num_tiles * 16`, `4096` for `vocab = 262144`).
+    /// Shortlist candidate count (`num_tiles * 8`, `2048` for `vocab = 262144`).
     #[must_use]
     pub(crate) const fn k_short(&self) -> u32 {
-        self.num_tiles * 16
+        self.num_tiles * 8
     }
 
-    /// Builds a rank-256 PCA draft head on GPU directly from `lm_head` BF16 weights
-    /// via 2-iteration randomized SVD (`~0.2s` on Blackwell, `~66.5 MiB` VRAM).
     #[expect(
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation,
         reason = "SVD geometry dimensions fit cleanly in usize/u32 and f32/f64"
     )]
+    /// Builds a vocab-mean-centered rank-256 PCA draft head on GPU from `lm_head` BF16 weights
+    /// (`~1.3s` on Blackwell, `~66.5 MiB` VRAM). Returns `None` when disabled or when the backend
+    /// lacks the required BLAS / PCA packing kernels.
     pub(crate) fn build_on_gpu(
         backend: &Arc<dyn Backend>,
         lm_head_bf16: DeviceView<'_>,
         vocab: u32,
         dim: u32,
     ) -> CoreResult<Option<Self>> {
-        if std::env::var("SHISO_NC_DISABLE_PCA")
-            .ok()
-            .is_some_and(|v| v == "1")
-        {
+        const RANK: usize = 256;
+        const OVERSAMPLE: usize = 16;
+        const K: usize = RANK + OVERSAMPLE;
+        const CHUNK_ROWS: u32 = 32_768;
+
+        if std::env::var("SHISO_NC_DISABLE_PCA").is_ok_and(|v| v == "1") {
             return Ok(None);
         }
         let Some(blas) = backend.as_blas() else {
             return Ok(None);
         };
-        const RANK: usize = 256;
-        const OVERSAMPLE: usize = 16;
-        const K: usize = RANK + OVERSAMPLE;
-        const CHUNK_ROWS: u32 = 32_768;
 
         if vocab < 4096 || dim < 512 || !dim.is_multiple_of(32) || (dim as usize) < K {
             return Ok(None);
@@ -863,77 +868,21 @@ impl PcaDraftHead {
 
         // Temporary GPU staging buffers (dropped on return)
         let q_bf16 = alloc_tagged(backend, MemTag::Activations, (K * d * 2) as u64)?;
-        let y_f32 = alloc_tagged(backend, MemTag::Activations, u64::from(chunk) * (K as u64) * 4)?;
-        let y_bf16 = alloc_tagged(backend, MemTag::Activations, u64::from(chunk) * (K as u64) * 2)?;
+        let y_f32 = alloc_tagged(
+            backend,
+            MemTag::Activations,
+            u64::from(chunk) * (K as u64) * 4,
+        )?;
         let b_f32 = alloc_tagged(backend, MemTag::Activations, (K * d * 4) as u64)?;
+        let b_bf16 = alloc_tagged(backend, MemTag::Activations, (K * d * 2) as u64)?;
         let g_f32 = alloc_tagged(backend, MemTag::Activations, (K * K * 4) as u64)?;
+        let gram_f32 = alloc_tagged(backend, MemTag::Activations, (d * d * 4) as u64)?;
+        let gram_bf16 = alloc_tagged(backend, MemTag::Activations, (d * d * 2) as u64)?;
+        let mu_dev = alloc_tagged(backend, MemTag::Activations, (d * 4) as u64)?;
+        let mu_proj_dev = alloc_tagged(backend, MemTag::Activations, (RANK * 4) as u64)?;
 
-        let mut q_u16 = vec![0u16; K * d];
-        let upload_q = |host_f32: &[f32], buf_u16: &mut [u16], dst: &DeviceBuffer| -> CoreResult<()> {
-            for (dst_u, &v) in buf_u16.iter_mut().zip(host_f32) {
-                *dst_u = f32_to_bf16_u16(v);
-            }
-            backend.copy_h2d(dst.view(), bytemuck::cast_slice(buf_u16))
-        };
-
-        // 2 power iterations of B = (W^T W) Q^T -> QR(B)
-        for _iter in 0..2 {
-            upload_q(&q_host, &mut q_u16, &q_bf16)?;
-            let mut r0 = 0u32;
-            while r0 < vocab {
-                let nr = chunk.min(vocab - r0);
-                let w_off = u64::from(r0) * u64::from(dim) * 2;
-                let w_len = u64::from(nr) * u64::from(dim) * 2;
-                let w_chunk = lm_head_bf16.slice(w_off, w_len)?;
-                let y_f = y_f32.slice(0, u64::from(nr) * (K as u64) * 4)?;
-                let y_b = y_bf16.slice(0, u64::from(nr) * (K as u64) * 2)?;
-
-                // Y[nr, K] = W_chunk[nr, D] @ Q[K, D]^T
-                blas.gemm(&GemmDesc {
-                    op_a: GemmOp::Transposed,
-                    op_b: GemmOp::AsStored,
-                    m: K as u32,
-                    n: nr,
-                    k: dim,
-                    lda: dim,
-                    ldb: dim,
-                    ldc: K as u32,
-                    a: q_bf16.view(),
-                    b: w_chunk,
-                    c: y_f,
-                    alpha: 1.0,
-                    beta: 0.0,
-                    dtype: GemmDType::BF16,
-                    reduction: GemmReduction::Fastest,
-                })?;
-                ops::f32_to_bf16(backend.as_ref(), nr * (K as u32), y_f, y_b)?;
-
-                // B[K, D] += Y[nr, K]^T @ W_chunk[nr, D]
-                blas.gemm(&GemmDesc {
-                    op_a: GemmOp::AsStored,
-                    op_b: GemmOp::Transposed,
-                    m: dim,
-                    n: K as u32,
-                    k: nr,
-                    lda: dim,
-                    ldb: K as u32,
-                    ldc: dim,
-                    a: w_chunk,
-                    b: y_b,
-                    c: b_f32.view(),
-                    alpha: 1.0,
-                    beta: if r0 == 0 { 0.0 } else { 1.0 },
-                    dtype: GemmDType::BF16,
-                    reduction: GemmReduction::Fastest,
-                })?;
-                r0 += nr;
-            }
-            backend.copy_d2h(b_f32.view(), bytemuck::cast_slice_mut(&mut q_host))?;
-            mgs_orthonormalize(&mut q_host, K, d);
-        }
-
-        // Small Gram matrix G[K, K] = Q (W^T W) Q^T = sum_chunks Y_chunk^T @ Y_chunk
-        upload_q(&q_host, &mut q_u16, &q_bf16)?;
+        // 1. Exact vocab column mean `mu [D]` and raw Gram `W^T W [D, D]` in a single pass over `lm_head`.
+        ops::bf16_col_mean(backend.as_ref(), vocab, dim, lm_head_bf16, mu_dev.view())?;
         let mut r0 = 0u32;
         while r0 < vocab {
             let nr = chunk.min(vocab - r0);
@@ -941,38 +890,18 @@ impl PcaDraftHead {
                 u64::from(r0) * u64::from(dim) * 2,
                 u64::from(nr) * u64::from(dim) * 2,
             )?;
-            let y_f = y_f32.slice(0, u64::from(nr) * (K as u64) * 4)?;
-            let y_b = y_bf16.slice(0, u64::from(nr) * (K as u64) * 2)?;
-            blas.gemm(&GemmDesc {
-                op_a: GemmOp::Transposed,
-                op_b: GemmOp::AsStored,
-                m: K as u32,
-                n: nr,
-                k: dim,
-                lda: dim,
-                ldb: dim,
-                ldc: K as u32,
-                a: q_bf16.view(),
-                b: w_chunk,
-                c: y_f,
-                alpha: 1.0,
-                beta: 0.0,
-                dtype: GemmDType::BF16,
-                reduction: GemmReduction::Fastest,
-            })?;
-            ops::f32_to_bf16(backend.as_ref(), nr * (K as u32), y_f, y_b)?;
             blas.gemm(&GemmDesc {
                 op_a: GemmOp::AsStored,
                 op_b: GemmOp::Transposed,
-                m: K as u32,
-                n: K as u32,
+                m: dim,
+                n: dim,
                 k: nr,
-                lda: K as u32,
-                ldb: K as u32,
-                ldc: K as u32,
-                a: y_b,
-                b: y_b,
-                c: g_f32.view(),
+                lda: dim,
+                ldb: dim,
+                ldc: dim,
+                a: w_chunk,
+                b: w_chunk,
+                c: gram_f32.view(),
                 alpha: 1.0,
                 beta: if r0 == 0 { 0.0 } else { 1.0 },
                 dtype: GemmDType::BF16,
@@ -980,6 +909,99 @@ impl PcaDraftHead {
             })?;
             r0 += nr;
         }
+        let mut mu_host = vec![0.0f32; d];
+        let mut gram_host = vec![0.0f32; d * d];
+        backend.copy_d2h(mu_dev.view(), bytemuck::cast_slice_mut(&mut mu_host))?;
+        backend.copy_d2h(gram_f32.view(), bytemuck::cast_slice_mut(&mut gram_host))?;
+
+        // 2. Centered Gram `G_c = W^T W - V * mu * mu^T` (exact under softmax, cancels vocab mean shift).
+        let v_f64 = f64::from(vocab);
+        let mut centered_bf16 = vec![0u16; d * d];
+        for i in 0..d {
+            let mui = f64::from(mu_host[i]);
+            for j in 0..d {
+                let raw = 0.5 * (f64::from(gram_host[i * d + j]) + f64::from(gram_host[j * d + i]));
+                let centered = raw - v_f64 * mui * f64::from(mu_host[j]);
+                centered_bf16[i * d + j] = f32_to_bf16_u16(centered as f32);
+            }
+        }
+        backend.copy_h2d(gram_bf16.view(), bytemuck::cast_slice(&centered_bf16))?;
+
+        let mut q_u16 = vec![0u16; K * d];
+        let upload_q =
+            |host_f32: &[f32], buf_u16: &mut [u16], dst: &DeviceBuffer| -> CoreResult<()> {
+                for (dst_u, &v) in buf_u16.iter_mut().zip(host_f32) {
+                    *dst_u = f32_to_bf16_u16(v);
+                }
+                backend.copy_h2d(dst.view(), bytemuck::cast_slice(buf_u16))
+            };
+
+        // 3. 6 GPU power iterations on the compact `[D, D]` centered Gram (`~2 ms` total!).
+        for _iter in 0..6 {
+            upload_q(&q_host, &mut q_u16, &q_bf16)?;
+            blas.gemm(&GemmDesc {
+                op_a: GemmOp::AsStored,
+                op_b: GemmOp::AsStored,
+                m: dim,
+                n: K as u32,
+                k: dim,
+                lda: dim,
+                ldb: dim,
+                ldc: dim,
+                a: gram_bf16.view(),
+                b: q_bf16.view(),
+                c: b_f32.view(),
+                alpha: 1.0,
+                beta: 0.0,
+                dtype: GemmDType::BF16,
+                reduction: GemmReduction::Fastest,
+            })?;
+            backend.copy_d2h(b_f32.view(), bytemuck::cast_slice_mut(&mut q_host))?;
+            mgs_orthonormalize(&mut q_host, K, d);
+        }
+
+        // 4. Projected small Gram `S[K, K] = Q @ G_c @ Q^T` on GPU (`0.5 ms`).
+        upload_q(&q_host, &mut q_u16, &q_bf16)?;
+        blas.gemm(&GemmDesc {
+            op_a: GemmOp::AsStored,
+            op_b: GemmOp::AsStored,
+            m: dim,
+            n: K as u32,
+            k: dim,
+            lda: dim,
+            ldb: dim,
+            ldc: dim,
+            a: gram_bf16.view(),
+            b: q_bf16.view(),
+            c: b_f32.view(),
+            alpha: 1.0,
+            beta: 0.0,
+            dtype: GemmDType::BF16,
+            reduction: GemmReduction::Fastest,
+        })?;
+        ops::f32_to_bf16(
+            backend.as_ref(),
+            (K * d) as u32,
+            b_f32.view(),
+            b_bf16.view(),
+        )?;
+        blas.gemm(&GemmDesc {
+            op_a: GemmOp::Transposed,
+            op_b: GemmOp::AsStored,
+            m: K as u32,
+            n: K as u32,
+            k: dim,
+            lda: dim,
+            ldb: dim,
+            ldc: K as u32,
+            a: q_bf16.view(),
+            b: b_bf16.view(),
+            c: g_f32.view(),
+            alpha: 1.0,
+            beta: 0.0,
+            dtype: GemmDType::BF16,
+            reduction: GemmReduction::Fastest,
+        })?;
         let mut g_host_f32 = vec![0.0f32; K * K];
         backend.copy_d2h(g_f32.view(), bytemuck::cast_slice_mut(&mut g_host_f32))?;
 
@@ -987,7 +1009,8 @@ impl PcaDraftHead {
         let mut a = vec![0.0f64; K * K];
         for i in 0..K {
             for j in 0..K {
-                a[i * K + j] = 0.5 * (f64::from(g_host_f32[i * K + j]) + f64::from(g_host_f32[j * K + i]));
+                a[i * K + j] =
+                    0.5 * (f64::from(g_host_f32[i * K + j]) + f64::from(g_host_f32[j * K + i]));
             }
         }
         let mut eigvecs = vec![0.0f64; K * K];
@@ -1009,23 +1032,23 @@ impl PcaDraftHead {
                     let app = a[p * K + p];
                     let aqq = a[q * K + q];
                     let tau = (aqq - app) / (2.0 * apq);
-                    let t = if tau >= 0.0 {
+                    let tan_theta = if tau >= 0.0 {
                         1.0 / (tau + (1.0 + tau * tau).sqrt())
                     } else {
                         -1.0 / (-tau + (1.0 + tau * tau).sqrt())
                     };
-                    let c = 1.0 / (1.0 + t * t).sqrt();
-                    let s = t * c;
-                    a[p * K + p] = app - t * apq;
-                    a[q * K + q] = aqq + t * apq;
+                    let cos_theta = 1.0 / (1.0 + tan_theta * tan_theta).sqrt();
+                    let sin_theta = tan_theta * cos_theta;
+                    a[p * K + p] = app - tan_theta * apq;
+                    a[q * K + q] = aqq + tan_theta * apq;
                     a[p * K + q] = 0.0;
                     a[q * K + p] = 0.0;
                     for r in 0..K {
                         if r != p && r != q {
                             let arp = a[r * K + p];
                             let arq = a[r * K + q];
-                            let nrp = c * arp - s * arq;
-                            let nrq = s * arp + c * arq;
+                            let nrp = cos_theta * arp - sin_theta * arq;
+                            let nrq = sin_theta * arp + cos_theta * arq;
                             a[r * K + p] = nrp;
                             a[p * K + r] = nrp;
                             a[r * K + q] = nrq;
@@ -1035,8 +1058,8 @@ impl PcaDraftHead {
                     for r in 0..K {
                         let vrp = eigvecs[r * K + p];
                         let vrq = eigvecs[r * K + q];
-                        eigvecs[r * K + p] = c * vrp - s * vrq;
-                        eigvecs[r * K + q] = s * vrp + c * vrq;
+                        eigvecs[r * K + p] = cos_theta * vrp - sin_theta * vrq;
+                        eigvecs[r * K + q] = sin_theta * vrp + cos_theta * vrq;
                     }
                 }
             }
@@ -1052,8 +1075,9 @@ impl PcaDraftHead {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        // V_r[RANK, D] = E_top[RANK, K] @ Q[K, D]
+        // V_r[RANK, D] = E_top[RANK, K] @ Q[K, D] and projected mean `mu_proj[RANK] = mu @ V_r^T`
         let mut vr_u16 = vec![0u16; RANK * d];
+        let mut mu_proj = vec![0.0f32; RANK];
         for (row_out, &eig_col) in order.iter().take(RANK).enumerate() {
             let mut acc = vec![0.0f64; d];
             for k_i in 0..K {
@@ -1064,13 +1088,19 @@ impl PcaDraftHead {
                 }
             }
             let dst = &mut vr_u16[row_out * d..(row_out + 1) * d];
+            let mut mdot = 0.0f64;
             for c in 0..d {
-                dst[c] = f32_to_bf16_u16(acc[c] as f32);
+                let bf = f32_to_bf16_u16(acc[c] as f32);
+                dst[c] = bf;
+                let rounded_f32 = f32::from_bits(u32::from(bf) << 16);
+                mdot += f64::from(mu_host[c]) * f64::from(rounded_f32);
             }
+            mu_proj[row_out] = mdot as f32;
         }
 
         let v_r = alloc_tagged(backend, tag, (RANK * d * 2) as u64)?;
         backend.copy_h2d(v_r.view(), bytemuck::cast_slice(&vr_u16))?;
+        backend.copy_h2d(mu_proj_dev.view(), bytemuck::cast_slice(&mu_proj))?;
 
         let strided_tiles = vocab.is_multiple_of(1024);
         let num_tiles = vocab.div_ceil(1024);
@@ -1113,6 +1143,7 @@ impl PcaDraftHead {
                     strided_tiles: u32::from(strided_tiles),
                 },
                 u_chunk,
+                mu_proj_dev.view(),
                 u_r_fp8.view(),
                 u_r_scale.view(),
             )?;
@@ -1379,6 +1410,40 @@ impl NemoChonkWeights {
                             d,
                         )?);
                         quant_count += 2;
+                        let ld = moe.expert_latent_dim;
+                        if ops::bf16_p12_pack_enabled()
+                            && d == 3072
+                            && ld == 768
+                            && moe.num_experts.is_multiple_of(32)
+                            && backend
+                                .max_block_threads(shiso_core::KernelRef::new(
+                                    ops::MODULE,
+                                    "kernel_nemochonk_build_bf16_p12",
+                                ))
+                                .is_some()
+                        {
+                            mw.p12_gate = Some(ops::Bf16P12Weight::pack(
+                                backend,
+                                MemTag::WeightsExperts,
+                                mw.gate_down_slice(0)?,
+                                d,
+                                moe.num_experts,
+                            )?);
+                            mw.p12_down = Some(ops::Bf16P12Weight::pack(
+                                backend,
+                                MemTag::WeightsExperts,
+                                mw.gate_down_slice(1)?,
+                                d,
+                                ld,
+                            )?);
+                            mw.p12_up = Some(ops::Bf16P12Weight::pack(
+                                backend,
+                                MemTag::WeightsExperts,
+                                mw.up_proj.view(),
+                                ld,
+                                d,
+                            )?);
+                        }
                     }
                 }
             }
@@ -1750,12 +1815,12 @@ fn load_block(
             FfnWeights::Dense {
                 conn,
                 norm,
-                weights: DenseFfnWeights {
+                weights: Box::new(DenseFfnWeights {
                     w1,
                     mx8_w1: None,
                     w2,
                     mx8_w2: None,
-                },
+                }),
             }
         }
         FfnKind::Moe => {
@@ -1917,9 +1982,12 @@ fn load_block(
                     shortcut_pre_norm,
                     w_gate_down,
                     w_gate_down_slices,
+                    p12_gate: None,
+                    p12_down: None,
                     router_biases,
                     routed_expert_norm,
                     up_proj,
+                    p12_up: None,
                     shared_w1,
                     mx8_shared_w1: None,
                     shared_w2,
@@ -2004,7 +2072,21 @@ pub(crate) fn load_weights_with_scratch(
     };
 
     let caps = FastCaps::probe(backend.as_ref());
-    let lm_shadows = if caps.lm_head_screen && cfg.dim.is_multiple_of(128) && cfg.dim <= 3072 {
+    let pca_draft_head = if caps.pca_block_verify {
+        let lm_view = output
+            .as_ref()
+            .map_or_else(|| tok_embeddings.view(), DeviceBuffer::view);
+        PcaDraftHead::build_on_gpu(backend, lm_view, cfg.vocab_size, cfg.dim)?
+    } else {
+        None
+    };
+    // Skip building the 506.5 MiB Q4/Q2 LM-head shadows when PCA-256 block verify
+    // is active: both greedy and sampled verification run through MXFP8 + PCA-256.
+    let lm_shadows = if pca_draft_head.is_none()
+        && caps.lm_head_screen
+        && cfg.dim.is_multiple_of(128)
+        && cfg.dim <= 3072
+    {
         let lm_view = output
             .as_ref()
             .map_or_else(|| tok_embeddings.view(), DeviceBuffer::view);
@@ -2036,15 +2118,6 @@ pub(crate) fn load_weights_with_scratch(
             q2,
             s2,
         })
-    } else {
-        None
-    };
-
-    let pca_draft_head = if caps.pca_block_verify {
-        let lm_view = output
-            .as_ref()
-            .map_or_else(|| tok_embeddings.view(), DeviceBuffer::view);
-        PcaDraftHead::build_on_gpu(backend, lm_view, cfg.vocab_size, cfg.dim)?
     } else {
         None
     };

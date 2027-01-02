@@ -714,6 +714,51 @@ pub trait Backend: Send + Sync + fmt::Debug {
         Ok(())
     }
 
+    /// Raises or restores the scheduling priority of launches inside an open
+    /// [`Backend::fork`] branch when the backend supports per-node graph
+    /// priorities.
+    fn set_branch_priority_high(&self, _high: bool) {}
+
+    /// Maximum persisting L2 cache window size in bytes on this device, or `0`
+    /// when persisting L2 windows are unavailable.
+    fn l2_persist_limit_bytes(&self) -> u64 {
+        0
+    }
+
+    /// Configures a stream-level persisting L2 cache access policy window over
+    /// `view` so intermediate activations written by one kernel stay resident
+    /// in L2 for an immediately following consumer kernel.
+    ///
+    /// No-op on backends without hardware L2 persistence support.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::CoreError::OutOfBounds`] or [`crate::CoreError::Backend`] if
+    /// `view` is invalid.
+    fn set_l2_persist_window(&self, _view: DeviceView<'_>) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Resets any active stream-level persisting L2 cache access policy window.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::CoreError::Backend`] if the driver rejects the reset.
+    fn reset_l2_persist_window(&self) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Synchronizes the work stream and releases the context-wide persisting L2
+    /// cache reservation back to `0` so subsequent decode passes have 100% of
+    /// L2 available.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::CoreError::Backend`] if the driver rejects the reset.
+    fn release_l2_persist_cache(&self) -> CoreResult<()> {
+        Ok(())
+    }
+
     /// Graph capture support, absent by default.
     ///
     /// Capabilities are accessors rather than error variants, so a backend that

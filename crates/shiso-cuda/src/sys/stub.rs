@@ -122,14 +122,61 @@ pub(crate) fn stream_create_with_priority(_priority: i32) -> SysResult<CuStream>
     Err(SysError::no_driver("cuStreamCreateWithPriority"))
 }
 
-/// Opens a stream.
+/// Maximum persisting L2 cache reservation supported by `device`, in bytes.
+pub(crate) const fn max_persisting_l2_cache_size(_device: CuDevice, _multiprocessors: u32) -> u64 {
+    0
+}
+
+/// Sets the current context's persisting L2 cache reservation limit.
 ///
 /// # Errors
 ///
 /// Always, on this target.
-#[allow(dead_code)]
-pub(crate) fn stream_create() -> SysResult<CuStream> {
-    Err(SysError::no_driver("cuStreamCreate"))
+pub(crate) fn ctx_ensure_persisting_l2_limit(_bytes: u64) -> SysResult<()> {
+    Err(SysError::no_driver("cuCtxSetLimit"))
+}
+
+/// Configures a persisting L2 access policy window on `stream`.
+///
+/// # Safety
+///
+/// `stream` must be live.
+///
+/// # Errors
+///
+/// Always, on this target.
+pub(crate) unsafe fn stream_set_l2_persist_window(
+    _stream: CuStream,
+    _base: DevicePtr,
+    _bytes: u64,
+) -> SysResult<()> {
+    Err(SysError::no_driver("cuStreamSetAttribute"))
+}
+
+/// Clears any persisting L2 access policy window on `stream`.
+///
+/// # Safety
+///
+/// `stream` must be live.
+///
+/// # Errors
+///
+/// Always, on this target.
+pub(crate) unsafe fn stream_reset_l2_persist_window(_stream: CuStream) -> SysResult<()> {
+    Err(SysError::no_driver("cuStreamSetAttribute"))
+}
+
+/// Releases the context-wide persisting L2 cache reservation.
+///
+/// # Safety
+///
+/// `stream` must be live.
+///
+/// # Errors
+///
+/// Always, on this target.
+pub(crate) unsafe fn ctx_release_persisting_l2_cache(_stream: CuStream) -> SysResult<()> {
+    Err(SysError::no_driver("cuCtxSetLimit"))
 }
 
 /// Closes a stream.
@@ -506,6 +553,24 @@ pub(crate) unsafe fn stream_end_capture(_stream: CuStream) -> SysResult<CuGraph>
 ///
 /// Always, on this target.
 pub(crate) unsafe fn graph_instantiate(_graph: CuGraph) -> SysResult<CuGraphExec> {
+    Err(SysError::no_driver("cuGraphInstantiateWithFlags"))
+}
+
+/// Assigns per-node priorities and instantiates a captured graph.
+///
+/// # Safety
+///
+/// `graph` must be live.
+///
+/// # Errors
+///
+/// Always, on this target.
+pub(crate) unsafe fn graph_instantiate_with_priorities(
+    _graph: CuGraph,
+    _greatest_prio: i32,
+    _least_prio: i32,
+    _low_funcs: &std::collections::HashSet<usize>,
+) -> SysResult<CuGraphExec> {
     Err(SysError::no_driver("cuGraphInstantiateWithFlags"))
 }
 

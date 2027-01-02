@@ -194,8 +194,11 @@ impl ConsolidatedDir {
 pub(super) struct CompactedExpertBank {
     pub(super) w1_compact: DeviceBuffer,
     pub(super) s1_compact: DeviceBuffer,
+    pub(super) w1_sc2_u64: Option<DeviceBuffer>,
     pub(super) w2_col: DeviceBuffer,
     pub(super) s2_blk: DeviceBuffer,
+    pub(super) w2_sc4_pk: Option<DeviceBuffer>,
+    pub(super) w2_sc4_meta: Option<DeviceBuffer>,
     pub(super) live_blk_idx: DeviceBuffer,
     pub(super) meta: DeviceBuffer,
     pub(super) max_live: u32,
@@ -498,7 +501,9 @@ impl Bank {
                 handles.push(scope.spawn(move || {
                     chunk
                         .iter()
-                        .map(|&[_, _, w2, s2]| find_live_w2_block_columns(w2, s2, ld_usize, eh_usize))
+                        .map(|&[_, _, w2, s2]| {
+                            find_live_w2_block_columns(w2, s2, ld_usize, eh_usize)
+                        })
                         .collect::<Vec<_>>()
                 }));
             }
@@ -622,11 +627,69 @@ impl Bank {
 
         let total_neurons = ne * eh;
         let dead_neurons = total_neurons.saturating_sub(total_live as u64);
+        let w1_sc2_u64 = if dead_neurons == 0
+            && eh == 4096
+            && ld == 768
+            && backend
+                .max_block_threads(shiso_core::KernelRef::new(
+                    super::ops::MODULE,
+                    "kernel_nemochonk_moe_pack_w1_sc2",
+                ))
+                .is_some()
+        {
+            let total_rows = u32::try_from(total_live).map_err(|_| CoreError::InvalidValue {
+                key: "total_live",
+                value: total_live.to_string(),
+            })?;
+            let sc2_buf = shiso_core::alloc_tagged(backend, tag, u64::from(total_rows) * 8)?;
+            super::ops::moe_pack_w1_sc2(
+                backend.as_ref(),
+                total_rows,
+                s1_compact.view(),
+                sc2_buf.view(),
+            )?;
+            Some(sc2_buf)
+        } else {
+            None
+        };
+        let (w2_sc4_pk, w2_sc4_meta) = if dead_neurons == 0
+            && eh == 4096
+            && ld == 768
+            && backend
+                .max_block_threads(shiso_core::KernelRef::new(
+                    super::ops::MODULE,
+                    "kernel_nemochonk_moe_pack_w2_sc4",
+                ))
+                .is_some()
+        {
+            let ne_u32 = u32::try_from(ne).expect("num_experts fits u32");
+            let num_bk = u32::try_from(eh / 32).expect("num_bk fits u32");
+            let ld_u32 = u32::try_from(ld).expect("ld fits u32");
+            let num_stripes = u64::from(ld_u32 / 256);
+            let total_blks = u64::from(ne_u32) * num_stripes * u64::from(num_bk);
+            let pk_buf = shiso_core::alloc_tagged(backend, tag, total_blks * 128)?;
+            let meta_buf = shiso_core::alloc_tagged(backend, tag, total_blks * 4)?;
+            super::ops::moe_pack_w2_sc4(
+                backend.as_ref(),
+                ne_u32,
+                num_bk,
+                ld_u32,
+                s2_blk.view(),
+                pk_buf.view(),
+                meta_buf.view(),
+            )?;
+            (Some(pk_buf), Some(meta_buf))
+        } else {
+            (None, None)
+        };
         Ok(Self::ResidentCompacted(Box::new(CompactedExpertBank {
             w1_compact,
             s1_compact,
+            w1_sc2_u64,
             w2_col,
             s2_blk,
+            w2_sc4_pk,
+            w2_sc4_meta,
             live_blk_idx,
             meta,
             max_live,
