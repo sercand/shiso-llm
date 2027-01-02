@@ -319,7 +319,8 @@ pub(crate) fn dispatch(
         .modules
         .ensure_shared_memory(func, launch.smem_bytes)?;
 
-    let state = backend.state.lock();
+    let mut state = backend.state.lock();
+    state.graphs.record_captured_launch(func.raw());
     let mut argv = pack_args(&state.buffers, launch.args)?;
     let stream = state.graphs.stream(&backend.device);
     tracing::trace!(
