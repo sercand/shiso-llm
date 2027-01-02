@@ -1,6 +1,6 @@
 import { state, clearPoll, clearLoginPoll } from "./state.js";
 import { $, $$, loadCatalog, loadKeys, setUnauthorizedHandler } from "./api.js";
-import { closeDrawer, updateNavCounts, toast } from "./ui.js";
+import { closeDrawer, isModalLocked, updateNavCounts, toast } from "./ui.js";
 import { renderBackends } from "./views/backends.js";
 import { renderModels, openModelDrawer } from "./views/models.js";
 import { renderGroups } from "./views/groups.js";
@@ -154,7 +154,7 @@ window.addEventListener("keydown", e => {
       globalSearch.focus();
       globalSearch.select();
     }
-  } else if (e.key === "Escape") {
+  } else if (e.key === "Escape" && !isModalLocked()) {
     closeDrawer();
   }
 });
