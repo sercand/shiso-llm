@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::extract::{Request, State};
 use axum::http::HeaderMap;
 use axum::middleware::Next;
@@ -6,7 +8,7 @@ use subtle::ConstantTimeEq;
 
 use crate::error::AppError;
 use crate::state::AppState;
-use crate::tokens::hash_token;
+use crate::tokens::{KeyRecord, TokenCache, hash_token};
 
 /// Pulls the client credential from `Authorization: Bearer <tok>` or
 /// `x-api-key: <tok>`. OpenAI SDKs send the former, the Anthropic SDK the
@@ -29,6 +31,36 @@ fn extract_token(headers: &HeaderMap) -> Option<&str> {
         .filter(|t| !t.is_empty())
 }
 
+/// Hash of the secret a request authenticated with. Key-management handlers
+/// keep it to authorize the caller again once it is their turn to write; the
+/// record alone cannot show that the secret was since replaced. Not `Debug`,
+/// so it stays out of logs.
+#[derive(Clone, Copy)]
+pub(crate) struct CallerHash([u8; 32]);
+
+impl CallerHash {
+    pub(crate) fn of(token: &str) -> Self {
+        CallerHash(hash_token(token))
+    }
+
+    /// The caller's current record: 401 when no key has this secret (never
+    /// issued, replaced or deleted), 403 when the key or its parent is
+    /// disabled.
+    pub(crate) fn authorize(&self, cache: &TokenCache) -> Result<Arc<KeyRecord>, AppError> {
+        let record = cache.get(&self.0).ok_or(AppError::Unauthorized)?;
+        if record.disabled {
+            return Err(AppError::Forbidden("API key is disabled".into()));
+        }
+        if let Some(pid) = &record.parent_id {
+            match cache.get_by_id(pid) {
+                Some(parent) if !parent.disabled => {}
+                _ => return Err(AppError::Forbidden("parent API key is disabled".into())),
+            }
+        }
+        Ok(record)
+    }
+}
+
 /// Resolves the client token to its key record and stashes it in request
 /// extensions so downstream handlers can attribute the request. Disabled
 /// keys are rejected with 403 (distinguishable from an unknown token's 401).
@@ -38,20 +70,10 @@ pub(crate) async fn require_client_token(
     next: Next,
 ) -> Result<Response, AppError> {
     let token = extract_token(request.headers()).ok_or(AppError::Unauthorized)?;
-    let record = state
-        .token_cache
-        .get(&hash_token(token))
-        .ok_or(AppError::Unauthorized)?;
-    if record.disabled {
-        return Err(AppError::Forbidden("API key is disabled".into()));
-    }
-    if let Some(pid) = &record.parent_id {
-        match state.token_cache.get_by_id(pid) {
-            Some(parent) if !parent.disabled => {}
-            _ => return Err(AppError::Forbidden("parent API key is disabled".into())),
-        }
-    }
+    let caller = CallerHash::of(token);
+    let record = caller.authorize(&state.token_cache)?;
     request.extensions_mut().insert(record);
+    request.extensions_mut().insert(caller);
     Ok(next.run(request).await)
 }
 
