@@ -5,6 +5,11 @@
 //! keys are strictly 1 level deep, may only be granted models allowed to
 //! their parent, and are isolated to their owning parent on every read,
 //! update, delete, and usage query.
+//!
+//! Create, update and delete authorize the caller a second time, inside the
+//! key-change lock: between the middleware and that point its key may have
+//! been replaced, disabled or deleted, and a stale caller must not be handed
+//! a new secret.
 
 use std::sync::Arc;
 
@@ -20,7 +25,9 @@ use crate::admin::keys::{
 };
 use crate::admin::logs::parse_rfc3339_ms;
 use crate::admin::usage::{Filters, Grouping, UsageBucket, query_usage, usage_windows};
+use crate::auth::CallerHash;
 use crate::error::AppError;
+use crate::key_changes;
 use crate::limits::ResetInterval;
 use crate::state::AppState;
 use crate::tokens::{KeyRecord, generate_token, hash_token};
@@ -84,6 +91,15 @@ fn require_top_level(caller: &KeyRecord) -> Result<(), AppError> {
     Ok(())
 }
 
+/// The child key `id`, or 404 when it does not exist or is not `caller`'s.
+fn owned_child(state: &AppState, caller: &KeyRecord, id: &str) -> Result<KeyRecord, AppError> {
+    state
+        .db
+        .get(id)?
+        .filter(|r| r.parent_id.as_deref() == Some(caller.id.as_str()))
+        .ok_or(AppError::NotFound)
+}
+
 /// Validates that every model in `models` is a canonical configured model AND
 /// is permitted for `caller`. For private models `caller` cannot access (even
 /// when referenced by alias), returns `400 BadRequest` matching the
@@ -127,51 +143,57 @@ fn validate_child_models(
 /// `POST /v1/keys`: create a child key owned by `caller`.
 pub(crate) async fn create_child_key(
     State(state): State<AppState>,
-    Extension(caller): Extension<Arc<KeyRecord>>,
+    Extension(caller): Extension<CallerHash>,
     Json(req): Json<CreateChildKeyRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
-    require_top_level(&caller)?;
-    if !caller.can_create_children {
-        return Err(AppError::Forbidden(
-            "API key is not allowed to create child keys".into(),
-        ));
-    }
-
-    let name = validate_name(&req.name)?;
-    validate_credit_limit(req.credit_limit)?;
-    validate_token_limit(req.token_limit)?;
-
-    let allowed_models = match req.allowed_models {
-        Some(models) => {
-            validate_child_models(&state, &caller, &models, "allowed_models")?;
-            Some(models)
-        }
-        None => caller.allowed_models.clone(),
-    };
-    let flex_models = match req.flex_models {
-        Some(models) => {
-            validate_child_models(&state, &caller, &models, "flex_models")?;
-            Some(models)
-        }
-        None => caller.flex_models.clone(),
-    };
-
+    // Made before the lock is taken: both draw on the OS random source, the
+    // one thing here that could panic.
     let token = generate_token();
     let hash = hash_token(&token);
-    let mut record = KeyRecord::new(name);
-    record.credit_limit = req.credit_limit;
-    record.credit_limit_reset = req.credit_limit_reset.unwrap_or_default();
-    record.token_limit = req.token_limit;
-    record.token_limit_reset = req.token_limit_reset.unwrap_or_default();
-    record.allowed_models = allowed_models;
-    record.flex_models = flex_models;
-    record.parent_id = Some(caller.id.clone());
-    record.can_create_children = false;
+    let mut record = KeyRecord::new(String::new());
 
-    let db = state.db.clone();
-    let record_clone = record.clone();
-    blocking(move || db.insert(&record_clone, &hash)).await?;
-    state.token_cache.insert(hash, Arc::new(record.clone()));
+    let record = key_changes::run(&state, move |state| {
+        let caller = caller.authorize(&state.token_cache)?;
+        require_top_level(&caller)?;
+        if !caller.can_create_children {
+            return Err(AppError::Forbidden(
+                "API key is not allowed to create child keys".into(),
+            ));
+        }
+
+        let name = validate_name(&req.name)?;
+        validate_credit_limit(req.credit_limit)?;
+        validate_token_limit(req.token_limit)?;
+
+        let allowed_models = match req.allowed_models {
+            Some(models) => {
+                validate_child_models(state, &caller, &models, "allowed_models")?;
+                Some(models)
+            }
+            None => caller.allowed_models.clone(),
+        };
+        let flex_models = match req.flex_models {
+            Some(models) => {
+                validate_child_models(state, &caller, &models, "flex_models")?;
+                Some(models)
+            }
+            None => caller.flex_models.clone(),
+        };
+
+        record.name = name;
+        record.credit_limit = req.credit_limit;
+        record.credit_limit_reset = req.credit_limit_reset.unwrap_or_default();
+        record.token_limit = req.token_limit;
+        record.token_limit_reset = req.token_limit_reset.unwrap_or_default();
+        record.allowed_models = allowed_models;
+        record.flex_models = flex_models;
+        record.parent_id = Some(caller.id.clone());
+        record.can_create_children = false;
+
+        key_changes::insert(state, hash, &record)?;
+        Ok(record)
+    })
+    .await?;
 
     let mut body = serde_json::to_value(&record).expect("KeyRecord serializes");
     body["token"] = json!(token);
@@ -231,110 +253,78 @@ pub(crate) async fn get_child_key(
 /// never widening past the parent.
 pub(crate) async fn update_child_key(
     State(state): State<AppState>,
-    Extension(caller): Extension<Arc<KeyRecord>>,
+    Extension(caller): Extension<CallerHash>,
     Path(id): Path<String>,
     Json(req): Json<UpdateChildKeyRequest>,
 ) -> Result<Json<KeyRecord>, AppError> {
-    require_top_level(&caller)?;
-    let db = state.db.clone();
-    let id_clone = id.clone();
-    let before = blocking(move || db.get(&id_clone))
-        .await?
-        .filter(|r| r.parent_id.as_deref() == Some(caller.id.as_str()))
-        .ok_or(AppError::NotFound)?;
-    let mut record = before.clone();
+    let record = key_changes::run(&state, move |state| {
+        let caller = caller.authorize(&state.token_cache)?;
+        require_top_level(&caller)?;
+        let before = owned_child(state, &caller, &id)?;
+        let mut record = before.clone();
 
-    if let Some(name) = &req.name {
-        record.name = validate_name(name)?;
-    }
-    if let Some(disabled) = req.disabled {
-        record.disabled = disabled;
-    }
-    if let Some(limit) = req.credit_limit {
-        validate_credit_limit(limit)?;
-        record.credit_limit = limit;
-    }
-    if let Some(reset) = req.credit_limit_reset {
-        record.credit_limit_reset = reset;
-    }
-    if let Some(limit) = req.token_limit {
-        validate_token_limit(limit)?;
-        record.token_limit = limit;
-    }
-    if let Some(reset) = req.token_limit_reset {
-        record.token_limit_reset = reset;
-    }
-    if let Some(models) = req.allowed_models {
-        record.allowed_models = match models {
-            Some(list) => {
-                validate_child_models(&state, &caller, &list, "allowed_models")?;
-                Some(list)
-            }
-            None => caller.allowed_models.clone(),
-        };
-    }
-    if let Some(models) = req.flex_models {
-        record.flex_models = match models {
-            Some(list) => {
-                validate_child_models(&state, &caller, &list, "flex_models")?;
-                Some(list)
-            }
-            None => caller.flex_models.clone(),
-        };
-    }
+        if let Some(name) = &req.name {
+            record.name = validate_name(name)?;
+        }
+        if let Some(disabled) = req.disabled {
+            record.disabled = disabled;
+        }
+        if let Some(limit) = req.credit_limit {
+            validate_credit_limit(limit)?;
+            record.credit_limit = limit;
+        }
+        if let Some(reset) = req.credit_limit_reset {
+            record.credit_limit_reset = reset;
+        }
+        if let Some(limit) = req.token_limit {
+            validate_token_limit(limit)?;
+            record.token_limit = limit;
+        }
+        if let Some(reset) = req.token_limit_reset {
+            record.token_limit_reset = reset;
+        }
+        if let Some(models) = req.allowed_models {
+            record.allowed_models = match models {
+                Some(list) => {
+                    validate_child_models(state, &caller, &list, "allowed_models")?;
+                    Some(list)
+                }
+                None => caller.allowed_models.clone(),
+            };
+        }
+        if let Some(models) = req.flex_models {
+            record.flex_models = match models {
+                Some(list) => {
+                    validate_child_models(state, &caller, &list, "flex_models")?;
+                    Some(list)
+                }
+                None => caller.flex_models.clone(),
+            };
+        }
 
-    let limits_changed = record.credit_limit != before.credit_limit
-        || record.credit_limit_reset != before.credit_limit_reset
-        || record.token_limit != before.token_limit
-        || record.token_limit_reset != before.token_limit_reset;
-
-    let db = state.db.clone();
-    let record_clone = record.clone();
-    let hash = blocking(move || db.update(&record_clone))
-        .await?
-        .ok_or(AppError::NotFound)?;
-    state.token_cache.insert(hash, Arc::new(record.clone()));
-
-    if limits_changed {
-        let db = state.db.clone();
-        let tracker = Arc::clone(&state.usage_tracker);
-        let record_clone = record.clone();
-        blocking(move || tracker.warm_key(&db, &record_clone, time::OffsetDateTime::now_utc()))
-            .await?;
-    }
-
+        key_changes::update(state, &before, &record)?;
+        Ok(record)
+    })
+    .await?;
     Ok(Json(record))
 }
 
 /// `DELETE /v1/keys/{id}`: delete a child key owned by `caller`.
 pub(crate) async fn delete_child_key(
     State(state): State<AppState>,
-    Extension(caller): Extension<Arc<KeyRecord>>,
+    Extension(caller): Extension<CallerHash>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
-    require_top_level(&caller)?;
-    let db = state.db.clone();
-    let id_clone = id.clone();
-    let caller_id = caller.id.clone();
-    let removed = blocking(move || {
-        let Some(rec) = db.get(&id_clone)? else {
-            return Ok(None);
-        };
-        if rec.parent_id.as_deref() != Some(caller_id.as_str()) {
-            return Ok(None);
-        }
-        db.delete(&id_clone)
+    key_changes::run(&state, move |state| {
+        let caller = caller.authorize(&state.token_cache)?;
+        require_top_level(&caller)?;
+        owned_child(state, &caller, &id)?;
+        let hash = state.db.delete(&id)?.ok_or(AppError::NotFound)?;
+        key_changes::evict(state, &id, &hash);
+        Ok(())
     })
     .await?;
-
-    match removed {
-        Some(hash) => {
-            state.token_cache.remove(&hash);
-            state.usage_tracker.remove(&id);
-            Ok(StatusCode::NO_CONTENT)
-        }
-        None => Err(AppError::NotFound),
-    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `GET /v1/keys/usage`: usage aggregates strictly scoped to `caller` and its

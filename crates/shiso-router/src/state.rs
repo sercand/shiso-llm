@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -226,6 +226,9 @@ pub struct Inner {
     /// Swapped wholesale by `reload_routing` after an admin catalog edit;
     /// readers clone the `Arc` and never hold the lock across an await.
     routing: RwLock<Arc<Routing>>,
+    /// Held for the whole of every API-key change; see
+    /// [`AppState::with_key_changes`].
+    key_changes: Mutex<()>,
     /// In-memory API key token cache.
     pub token_cache: TokenCache,
     /// SQLite token and catalog database.
@@ -306,6 +309,7 @@ impl AppState {
         Ok(AppState(Arc::new(Inner {
             http,
             routing: RwLock::new(Arc::new(routing)),
+            key_changes: Mutex::new(()),
             token_cache,
             db,
             log_sink,
@@ -322,7 +326,29 @@ impl AppState {
     /// Current routing snapshot. Cheap (one `Arc` clone) — the proxy path
     /// takes one per request and works from it consistently.
     pub fn routing(&self) -> Arc<Routing> {
-        Arc::clone(&self.0.routing.read().unwrap())
+        // Recovered when poisoned: the value is swapped whole, and a key
+        // change validating model names must not panic here.
+        let routing = self.0.routing.read();
+        Arc::clone(&routing.unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Runs one API-key change alone: from its first read, through the
+    /// database write, to the matching [`TokenCache`] update. Without that
+    /// span an edit could re-insert the hash of a key that was deleted or
+    /// replaced after the edit read it.
+    ///
+    /// Lock order is this lock, then the database, then the cache. Requests
+    /// never take it; they only read the cache. It blocks, so handlers go
+    /// through `key_changes::run`. A poisoned lock is recovered, because it
+    /// guards no data of its own and refusing would end key management until
+    /// a restart.
+    pub(crate) fn with_key_changes<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _guard = self
+            .0
+            .key_changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        f()
     }
 
     /// Rebuilds the routing snapshot from the database after a catalog

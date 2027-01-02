@@ -9245,3 +9245,141 @@ async fn opencode_go_fails_over_without_subscription() {
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["id"], "other");
 }
+
+// ---- key changes while a request is under way ---------------------------
+
+/// Gives a key a new secret the way the regeneration endpoint will, and
+/// returns it.
+fn replace_secret(router: &TestRouter, id: &str) -> String {
+    let token = shiso_router::tokens::generate_token();
+    let hash = shiso_router::tokens::hash_token(&token);
+    let old = router.state.db.replace_hash(id, &hash).unwrap().unwrap();
+    let record = router.state.db.get(id).unwrap().unwrap();
+    let cache = &router.state.token_cache;
+    cache.replace(&old, hash, std::sync::Arc::new(record));
+    token
+}
+
+/// Sends a request's head, and returns once the server asks for the body:
+/// by then the caller has been authenticated and its handler is waiting.
+async fn send_head(
+    router: &TestRouter,
+    token: &str,
+    request_line: &str,
+    body: &str,
+) -> tokio::net::TcpStream {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(router.addr).await.unwrap();
+    let head = format!(
+        "{request_line} HTTP/1.1\r\nhost: router\r\nauthorization: Bearer {token}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\
+         expect: 100-continue\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let want = b"HTTP/1.1 100 Continue\r\n\r\n";
+    let mut got = vec![0; want.len()];
+    stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(got, want, "{}", String::from_utf8_lossy(&got));
+    stream
+}
+
+#[tokio::test]
+async fn a_service_request_under_way_is_refused_once_its_key_changes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for (change, want) in [("replace", "401"), ("delete", "401"), ("disable", "403")] {
+        for edit in [false, true] {
+            let router = TestRouter::start("").await;
+            let (token, id) = router.create_token().await;
+            let admin = router.url(&format!("/admin/tokens/{id}"));
+            let allow = serde_json::json!({"can_create_children": true});
+            let resp = router.client.patch(&admin).bearer_auth(&router.admin_token);
+            assert_eq!(resp.json(&allow).send().await.unwrap().status(), 200);
+            let child = post_json(&router, &token, "/v1/keys", r#"{"name":"child"}"#).await;
+            assert_eq!(child.status(), 201);
+            let child: serde_json::Value = child.json().await.unwrap();
+            let child_id = child["id"].as_str().unwrap();
+
+            let line = if edit {
+                format!("PATCH /v1/keys/{child_id}")
+            } else {
+                "POST /v1/keys".to_string()
+            };
+            let body = r#"{"name":"late"}"#;
+            let mut stream = send_head(&router, &token, &line, body).await;
+
+            let http = &router.client;
+            match change {
+                "replace" => drop(replace_secret(&router, &id)),
+                "delete" => {
+                    let resp = http.delete(&admin).bearer_auth(&router.admin_token);
+                    assert_eq!(resp.send().await.unwrap().status(), 204);
+                }
+                _ => {
+                    let resp = http.patch(&admin).bearer_auth(&router.admin_token);
+                    let off = serde_json::json!({"disabled": true});
+                    assert_eq!(resp.json(&off).send().await.unwrap().status(), 200);
+                }
+            }
+
+            stream.write_all(body.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await.unwrap();
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {want} ")),
+                "{change}, edit={edit}: {answer}"
+            );
+            assert!(!answer.contains("sk-"), "no secret is handed out");
+            let keys = router.state.db.list().unwrap();
+            assert!(keys.iter().all(|k| k.name != "late"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_running_model_request_outlives_its_secret() {
+    for delete in [false, true] {
+        let mock = slow_backend(500).await;
+        let config = backend_toml("b1", &mock.uri(), "k")
+            + "[[models]]\nname = \"gpt-test\"\n[[models.targets]]\nbackend = \"b1\"\n";
+        let router = TestRouter::start(&config).await;
+        let (token, id) = router.create_token().await;
+
+        let running = post_json(&router, &token, "/v1/chat/completions", CHAT_BODY);
+        let change = async {
+            // The provider has the request, so the router accepted it.
+            while mock.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let new = if delete {
+                let url = router.url(&format!("/admin/tokens/{id}"));
+                let resp = router.client.delete(url).bearer_auth(&router.admin_token);
+                assert_eq!(resp.send().await.unwrap().status(), 204);
+                None
+            } else {
+                Some(replace_secret(&router, &id))
+            };
+            let old = post_json(&router, &token, "/v1/chat/completions", CHAT_BODY).await;
+            assert_eq!(old.status(), 401);
+            new
+        };
+        let (resp, new) = tokio::join!(running, change);
+        assert_eq!(resp.status(), 200);
+        resp.bytes().await.unwrap();
+
+        let mut expected = 1;
+        if let Some(new) = new {
+            let resp = post_json(&router, &new, "/v1/chat/completions", CHAT_BODY).await;
+            assert_eq!(resp.status(), 200);
+            resp.bytes().await.unwrap();
+            expected = 2;
+        }
+        let logs = router.wait_for_logs(expected).await;
+        assert_eq!(logs.len(), expected);
+        for row in &logs {
+            assert_eq!(row["token_id"], id.as_str());
+            assert_eq!(row["status"], 200);
+            assert_eq!(row["total_tokens"], 2);
+        }
+    }
+}
