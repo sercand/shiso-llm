@@ -251,26 +251,31 @@ use super::mtp::{
 };
 use super::ops::{
     self, ARGMAX_STAGE1_BLOCKS, AbliterateProjectArgs, AbliterateProjectViews, ArgmaxArgs,
-    BatchRowMeta, BatchSessMeta, EmbedF32Args, EmbedWideArgs, FP8_MQA_KV_ROW_BYTES, FastCaps,
+    BatchRowMeta, BatchSessMeta, Bf16P12DualViews, EmbedF32Args, EmbedWideArgs,
+    EmbedWideBf16StreamsArgs, FP8_MQA_KV_ROW_BYTES, FastCaps, GDP_WY_MAX_MACRO_CHUNKS,
     GatedNormArgs, GdpB1Ctrl, GdpConvArgs, GdpConvB1Args, GdpConvB1BatchViews, GdpConvB1Views,
     GdpConvQkvBatchArgs, GdpConvQkvBatchViews, GdpConvQkvPrefillViews, GdpConvQkvSnapArgs,
     GdpConvQkvSnapViews, GdpPrefillPrepArgs, GdpPrefillPrepViews, GdpPrefillScanArgs,
     GdpPrefillScanBatchArgs, GdpPrefillScanBatchViews, GdpPrefillScanViews, GdpRecB1Args,
     GdpRecB1BatchViews, GdpRecB1Views, GdpRecBatchArgs, GdpRecBatchViews, GdpRecSnapArgs,
     GdpRecurrenceArgs, GdpRecurrenceViews, GdpWyArgs, GdpWyFusedConvViews, GdpWyViews,
-    GDP_WY_MAX_MACRO_CHUNKS, IDX_TOPK_MULTIBLOCK_MIN_SEQ,
-    IdxDposArgs, IdxKCacheArgs, IdxQQuantArgs, IdxScoresArgs, IdxScoresBatchArgs, IdxTopkArgs,
-    IdxTopkBatchArgs, IdxTopkMbViews, KvWriteBatchArgs, KvWriteDposArgs,
-    LM_XPACK_STRIDE_U32, LinearArgs, LinearRelu2Args, LinearSplit2Args, LinearSplit4Args,
-    LinearSplit6Args, LinearWideWriteArgs, LinearWideWriteViews, LmHeadQ4GreedyViews, LmScreenArgs,
-    MOE_PREFILL_GROUP_ROWS, MOE_W1W2_K_SPLITS_MAX, MQA_SPLITK_SPLITS, MoeGroupedViews, MoePlanArgs,
-    MoePlanPrefillArgs, MoeReduceSplitArgs, MoeRouteArgs, MoeW1Args, MoeW1CompactArgs,
-    MoeW1CompactViews, MoeW1QmmaViews, MoeW1TcArgs, MoeW1TcViews, MoeW1W2FusedArgs,
-    MoeW1W2FusedViews, MoeW2Args, MoeW2QmmaViews, MoeW2SparseArgs, MoeW2SparseViews,
-    MoeW2TcArgs, MoeW2TcViews, MqaAttnArgs, MqaAttnBatchArgs,
-    MqaAttnSplitkArgs, MqaKvWriteArgs, MqaSharedKvArgs, MqaSplitkViews, NormArgs, PV_TILES,
+    IDX_TOPK_MULTIBLOCK_MIN_SEQ, IdxDposArgs, IdxKCacheArgs, IdxQQuantArgs, IdxScoresArgs,
+    IdxScoresBatchArgs, IdxTopkArgs, IdxTopkBatchArgs, IdxTopkMbViews, KvWriteBatchArgs,
+    KvWriteDposArgs, LM_XPACK_STRIDE_U32, LinearArgs, LinearRelu2Args, LinearSplit2Args,
+    LinearSplit4Args, LinearSplit6Args, LinearWideWriteArgs, LinearWideWriteViews,
+    LmHeadQ4GreedyViews, LmScreenArgs, MOE_PREFILL_GROUP_ROWS, MOE_W1W2_K_SPLITS_MAX,
+    MQA_SPLITK_SPLITS, MoeCombineBf16Args, MoeGroupedViews, MoePfPlanDesc, MoePfPlanViews,
+    MoePlanArgs, MoePlanDedupViews, MoePlanPrefillArgs, MoeReduceSplitArgs, MoeRouteArgs,
+    MoeSplitDecArgs, MoeW1Args, MoeW1CompactArgs, MoeW1CompactViews, MoeW1N768Views,
+    MoeW1Qmma2x4Args, MoeW1Qmma2x4Views, MoeW1QmmaViews, MoeW1TcArgs, MoeW1TcViews,
+    MoeW1W2FusedArgs, MoeW1W2FusedViews, MoeW2Args, MoeW2Lean128Views, MoeW2QmmaBn128Args,
+    MoeW2QmmaBn128Views, MoeW2QmmaViews, MoeW2SparseArgs, MoeW2SparseViews, MoeW2TcArgs,
+    MoeW2TcViews, MqaAttnArgs, MqaAttnBatchArgs, MqaAttnSplitkArgs, MqaKvWriteArgs,
+    MqaSharedKvArgs, MqaSplitkViews, NormArgs, PV_TILES, PackPvReadbackArgs, PackVarTokensArgs,
     ParallelVerifyViews, PvArgs, PvLaneDesc, PvRowDesc, Q4_BATCH_MAX_ROWS, Split4Views,
-    Split6Views, SuppressArgs, TARGET_Q4_SURVIVOR_CAP, V8_BATCH_MAX_ROWS, WideReadArgs,
+    Split6Views, SuppressArgs, TARGET_Q4_SURVIVOR_CAP, V8_BATCH_MAX_ROWS,
+    WideDeferRdBf16StreamsArgs, WideDeferRdBf16StreamsViews, WideReadArgs, WideReadBf16StreamsArgs,
+    WideReadBf16StreamsViews, WideWrDeferredBf16StreamsArgs, WideWrDeferredBf16StreamsViews,
     WideWrDualRdArgs, WideWrDualRdViews, WideWrRdArgs, WideWriteViews,
 };
 use super::stream::LoadScratch;
@@ -279,6 +284,13 @@ use super::weights::{
     MoeFfnWeights, NemoChonkWeights, RuntimeAbliteration, SparseMqaWeights, WideConnWeights,
     load_runtime_abliteration, load_weights_with_scratch,
 };
+
+/// Storage format for wide-residual streams during a pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WideStreamMode {
+    F32,
+    Bf16Deferred,
+}
 
 /// Per-pass token window metadata passed through block helpers.
 #[derive(Clone, Copy)]
@@ -291,6 +303,7 @@ struct PassWindow<'a> {
     graph_dsa_dpos: bool,
     use_gdp_b1: bool,
     gdp_b1_depth: u32,
+    stream_mode: WideStreamMode,
     ablat: Option<&'a RuntimeAbliteration>,
 }
 
@@ -323,10 +336,40 @@ enum ForwardMode {
     /// Speculative verification pass computing logits for every row and capturing
     /// per-row GDP rollback snapshots (`mask_suppressed` set for single-phase greedy).
     VerifyAllRows { mask_suppressed: bool },
+    /// Speculative verification pass folding token packing, control-token suppression,
+    /// 3-kernel FP64 Optimal Block Verification, and single-buffer readback packing inside
+    /// the captured verify graph.
+    VerifyBlockPv { use_block_verify: u32 },
 }
 
-/// Maximum token rows processed in one forward pass chunk.
-const MAX_PASS_ROWS: u32 = 4096;
+/// Target prefill chunk width before tail absorption.
+const PREFILL_CHUNK_TARGET: u32 = 16_384;
+
+/// Tail absorption allowance so prompts slightly above a chunk multiple avoid a tiny trailing pass.
+const PF_TAIL_ABSORB: u32 = 2_048;
+
+/// Maximum token rows processed in one forward pass chunk (`PREFILL_CHUNK_TARGET + PF_TAIL_ABSORB`).
+const MAX_PASS_ROWS: u32 = PREFILL_CHUNK_TARGET + PF_TAIL_ABSORB;
+
+/// Periodic KV checkpoint admission stride during long prefills.
+const PERIODIC_CKPT_ROWS: u32 = 4_096;
+
+/// L2-resident cohort row budget for prefill QMMA MoE (`3584 + 96 = 3680` rows -> `14.82 MiB <= 16 MiB` L2 window).
+const MOE_PF_COHORT_ROWS: u32 = 3_584;
+
+/// Maximum number of MoE cohorts per pass chunk (`128 * 3584 = 458,752` slots).
+const MOE_PF_MAX_COHORTS: u32 = 128;
+
+/// Selects the next prefill chunk length from `remaining` tokens, absorbing tails <= `PF_TAIL_ABSORB`.
+const fn choose_prefill_chunk(remaining: usize) -> usize {
+    let target = PREFILL_CHUNK_TARGET as usize;
+    let absorb = PF_TAIL_ABSORB as usize;
+    if remaining <= target + absorb {
+        remaining
+    } else {
+        target
+    }
+}
 
 /// Initial per-session KV/indexer capacity before growing on demand up to `ctx`.
 const INITIAL_KV_CAP: u32 = 8192;
@@ -572,6 +615,10 @@ enum BatchedForwardMode {
     VerifyGreedyQ4,
     /// Cross-session speculative verification computing full `[total_rows, vocab]` logits.
     VerifyLogits { mask_suppressed: bool },
+    /// Cross-session speculative verification folding token packing, control-token
+    /// suppression, 3-kernel FP64 Optimal Block Verification, and readback packing inside
+    /// the captured verify graph.
+    VerifyBlockPv { use_block_verify: u32 },
     /// Cross-session batched prefill chunk; computes `final_hidden_all` when MTP is
     /// active or when `capture_last_hidden` is true so finishing sessions can gather
     /// their last hidden row into `batch_final_hidden`.
@@ -663,6 +710,7 @@ struct PendingVerifyBatchEntry {
     row_start: u32,
     first: TokenId,
     drafts: Vec<TokenId>,
+    drafted_steps: u32,
 }
 
 /// Pending batched two-phase verification state awaiting [`Speculating::settle_blocks`].
@@ -727,6 +775,12 @@ struct Scratch {
     idx_mb_hist: Option<DeviceBuffer>,
     /// Multi-block top-k metadata (`U32 [chunk_rows, 8]`) when `seq_len > 16384`.
     idx_mb_meta: Option<DeviceBuffer>,
+    /// Persistent-Q FP8 TC DSA prefill candidate / dense-score arena (`48 MiB`).
+    dsa_pf_cand: Option<DeviceBuffer>,
+    /// Persistent-Q FP8 TC DSA prefill tie-key arena (`4 MiB`).
+    dsa_pf_eq_keys: Option<DeviceBuffer>,
+    /// Packed metadata (`tau`, `gt_cnt`, `eq_cnt`, `repair_ids`, `repair_cnt`; `8,448 B`).
+    dsa_pf_meta: Option<DeviceBuffer>,
     // Dense FFN / Shared expert scratch
     ffn_hidden: DeviceBuffer,
     ffn_out: DeviceBuffer,
@@ -744,6 +798,20 @@ struct Scratch {
     moe_work_items: DeviceBuffer,
     moe_num_items: DeviceBuffer,
     moe_act_mask: DeviceBuffer,
+    // Phase 2 L2-cohorted QMMA MoE v2 prefill scratch
+    moe_pf_hist: DeviceBuffer,
+    moe_pf_cur: DeviceBuffer,
+    moe_pf_counts: DeviceBuffer,
+    moe_pf_slot_to_pos: DeviceBuffer,
+    moe_pf_tiles: DeviceBuffer,
+    moe_pf_cohort_start: DeviceBuffer,
+    moe_pf_cohort_cnt: DeviceBuffer,
+    moe_pf_tile_mask: DeviceBuffer,
+    moe_pf_act: DeviceBuffer,
+    // Phase 4 split MoE decode scratch (rows <= 32, top_k <= 8 -> max 256 slots)
+    moe_dec_meta: DeviceBuffer,
+    moe_dec_inter: DeviceBuffer,
+    moe_dec_mask: DeviceBuffer,
     // Device position + dummy mask + 2-stage argmax + Q4 LM head screening scratch
     pos_dev: DeviceBuffer,
     dummy_mask: DeviceBuffer,
@@ -782,12 +850,16 @@ struct Scratch {
     /// Optional per-row abliteration mask (`U8 [batch_row_cap]`) for mixed batches.
     ablat_row_mask: Option<DeviceBuffer>,
     /// Lazily allocated scratch for 3-kernel FP64 Optimal Block Verification.
-    pv_scratch: Option<ParallelVerifyScratch>,
+    pv: Option<ParallelVerifyScratch>,
     /// Chunk-16 TF32 WY GDP prefill workspace (allocated when `cap_rows >= 32`).
     gdp_wy: Option<GdpWyScratch>,
 }
 
 #[derive(Debug)]
+#[expect(
+    clippy::struct_field_names,
+    reason = "device buffer names match the chunked WY equations"
+)]
 struct GdpWyScratch {
     d_w: DeviceBuffer,
     d_k_end_t: DeviceBuffer,
@@ -827,17 +899,18 @@ struct ParallelVerifyScratch {
     tile_best_id: DeviceBuffer,
     out_accepted: DeviceBuffer,
     out_next_tok: DeviceBuffer,
+    packed_readback: DeviceBuffer,
 }
 
 impl ParallelVerifyScratch {
     fn alloc(backend: &Arc<dyn Backend>, cap_rows: u32, cap_lanes: u32) -> CoreResult<Self> {
         let act = MemTag::Activations;
-        let r = u64::from(cap_rows.max(16));
-        let l = u64::from(cap_lanes.max(4));
+        let r = u64::from(cap_rows.max(32));
+        let l = u64::from(cap_lanes.max(8));
         let tiles = u64::from(PV_TILES);
         Ok(Self {
-            cap_rows: cap_rows.max(16),
-            cap_lanes: cap_lanes.max(4),
+            cap_rows: cap_rows.max(32),
+            cap_lanes: cap_lanes.max(8),
             row_descs: alloc_tagged(backend, act, r * (size_of::<PvRowDesc>() as u64))?,
             lane_descs: alloc_tagged(backend, act, l * (size_of::<PvLaneDesc>() as u64))?,
             tile_max: alloc_tagged(backend, act, r * tiles * 4)?,
@@ -848,6 +921,7 @@ impl ParallelVerifyScratch {
             tile_best_id: alloc_tagged(backend, act, r * tiles * 4)?,
             out_accepted: alloc_tagged(backend, act, l * 4)?,
             out_next_tok: alloc_tagged(backend, act, l * 4)?,
+            packed_readback: alloc_tagged(backend, act, (2 * l + r) * 4)?,
         })
     }
 }
@@ -899,8 +973,17 @@ impl Scratch {
         let total_pairs = r * top_k;
         let max_items = total_pairs.min(ne + total_pairs / 8).max(1);
         let mask_words = expert_h.div_ceil(32);
+        let moe_act_pairs_cap = total_pairs.min(4096 * top_k);
+        let pf_inter_rows_cap = u64::from(MOE_PF_COHORT_ROWS + 96);
+        let pf_act_fp8_bytes = pf_inter_rows_cap * expert_h;
+        let pf_act_scale_off = pf_act_fp8_bytes.next_multiple_of(256);
+        let pf_act_total_bytes = (pf_act_scale_off
+            + expert_h.div_ceil(128) * pf_inter_rows_cap * 4)
+            .next_multiple_of(256)
+            .max(256);
+        let max_pf_tiles = (total_pairs / 64 + ne + 64).max(512);
         let vocab = u64::from(cfg.vocab_size);
-        let splitk_rows = r.min(4);
+        let splitk_rows = r.min(32);
         let splits = u64::from(MQA_SPLITK_SPLITS);
 
         let act = MemTag::Activations;
@@ -956,18 +1039,22 @@ impl Scratch {
             idx_scores: None,
             idx_mb_hist: None,
             idx_mb_meta: None,
+            dsa_pf_cand: None,
+            dsa_pf_eq_keys: None,
+            dsa_pf_meta: None,
             ffn_hidden: alloc_tagged(backend, act, r * ffn_max_h * f32b)?,
             ffn_out: alloc_tagged(backend, act, r * d * f32b)?,
             router_logits: alloc_tagged(backend, moe_tag, r * ne * f32b)?,
             topk_ids: alloc_tagged(backend, moe_tag, total_pairs * 4)?,
             topk_weights: alloc_tagged(backend, moe_tag, total_pairs * f32b)?,
             moe_latent_in: alloc_tagged(backend, moe_tag, r * latent_d * f32b)?,
-            moe_act: alloc_tagged(backend, moe_tag, total_pairs * expert_h * f32b)?,
+            moe_act: alloc_tagged(backend, moe_tag, moe_act_pairs_cap * expert_h * f32b)?,
             moe_w2_slots: alloc_tagged(
                 backend,
                 moe_tag,
-                (total_pairs * latent_d * f32b)
-                    .max(4 * top_k * u64::from(MOE_W1W2_K_SPLITS_MAX) * latent_d * f32b),
+                (total_pairs * latent_d * 2)
+                    .max(4096u64.min(r) * top_k * latent_d * f32b)
+                    .max(32 * top_k * u64::from(MOE_W1W2_K_SPLITS_MAX) * latent_d * f32b),
             )?,
             moe_latent_out: alloc_tagged(backend, moe_tag, r * latent_d * f32b)?,
             moe_latent_normed: alloc_tagged(backend, moe_tag, r * latent_d * f32b)?,
@@ -976,6 +1063,22 @@ impl Scratch {
             moe_work_items: alloc_tagged(backend, moe_tag, max_items * 16)?,
             moe_num_items: alloc_tagged(backend, moe_tag, 4)?,
             moe_act_mask: alloc_tagged(backend, moe_tag, total_pairs * mask_words * 4)?,
+            moe_pf_hist: alloc_zeroed(backend, moe_tag, ne.max(512) * 4)?,
+            moe_pf_cur: alloc_tagged(backend, moe_tag, ne.max(512) * 4)?,
+            moe_pf_counts: alloc_tagged(backend, moe_tag, 16)?,
+            moe_pf_slot_to_pos: alloc_tagged(backend, moe_tag, total_pairs * 4)?,
+            moe_pf_tiles: alloc_tagged(backend, moe_tag, max_pf_tiles * 16)?,
+            moe_pf_cohort_start: alloc_tagged(backend, moe_tag, u64::from(MOE_PF_MAX_COHORTS) * 4)?,
+            moe_pf_cohort_cnt: alloc_tagged(backend, moe_tag, u64::from(MOE_PF_MAX_COHORTS) * 4)?,
+            moe_pf_tile_mask: alloc_tagged(
+                backend,
+                moe_tag,
+                max_pf_tiles * expert_h.div_ceil(32).max(1) * 4,
+            )?,
+            moe_pf_act: alloc_tagged(backend, moe_tag, pf_act_total_bytes)?,
+            moe_dec_meta: alloc_tagged(backend, moe_tag, 8704)?,
+            moe_dec_inter: alloc_tagged(backend, moe_tag, 256 * expert_h * 2)?,
+            moe_dec_mask: alloc_tagged(backend, moe_tag, 256 * expert_h.div_ceil(8).max(4))?,
             pos_dev: alloc_tagged(backend, act, 4)?,
             dummy_mask,
             argmax_cap: 4,
@@ -1010,7 +1113,7 @@ impl Scratch {
                 u64::from(GDP_B1_CTRL_CAP) * (size_of::<GdpB1Ctrl>() as u64),
             )?,
             ablat_row_mask: None,
-            pv_scratch: None,
+            pv: None,
             gdp_wy: if cap_rows >= 32
                 && g.n_v_heads == 24
                 && g.qk_head_dim == 128
@@ -1024,17 +1127,23 @@ impl Scratch {
         })
     }
 
-    fn ensure_pv_cap(&mut self, backend: &Arc<dyn Backend>, rows: u32, lanes: u32) -> CoreResult<()> {
+    fn ensure_pv_cap(
+        &mut self,
+        backend: &Arc<dyn Backend>,
+        rows: u32,
+        lanes: u32,
+    ) -> CoreResult<bool> {
         if self
-            .pv_scratch
+            .pv
             .as_ref()
             .is_none_or(|s| s.cap_rows < rows || s.cap_lanes < lanes)
         {
-            let cr = rows.next_power_of_two().max(16);
-            let cl = lanes.next_power_of_two().max(4);
-            self.pv_scratch = Some(ParallelVerifyScratch::alloc(backend, cr, cl)?);
+            let cr = rows.next_power_of_two().max(32);
+            let cl = lanes.next_power_of_two().max(8);
+            self.pv = Some(ParallelVerifyScratch::alloc(backend, cr, cl)?);
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn ensure_argmax_cap(&mut self, backend: &Arc<dyn Backend>, rows: u32) -> CoreResult<bool> {
@@ -1190,6 +1299,22 @@ impl Scratch {
             .is_none_or(|b| b.len() < meta_need)
         {
             self.idx_mb_meta = Some(alloc_tagged(backend, MemTag::IndexerScratch, meta_need)?);
+        }
+        Ok(())
+    }
+
+    fn ensure_dsa_pf_arena(&mut self, backend: &Arc<dyn Backend>) -> CoreResult<()> {
+        let cand_bytes = u64::from(ops::DSA_PF_MACRO_ROWS) * u64::from(ops::DSA_PF_CAND_CAP) * 8;
+        let eq_bytes = u64::from(ops::DSA_PF_MACRO_ROWS) * 2048 * 4;
+        let meta_bytes = 8448u64;
+        if self.dsa_pf_cand.is_none() {
+            self.dsa_pf_cand = Some(alloc_tagged(backend, MemTag::IndexerScratch, cand_bytes)?);
+        }
+        if self.dsa_pf_eq_keys.is_none() {
+            self.dsa_pf_eq_keys = Some(alloc_tagged(backend, MemTag::IndexerScratch, eq_bytes)?);
+        }
+        if self.dsa_pf_meta.is_none() {
+            self.dsa_pf_meta = Some(alloc_tagged(backend, MemTag::IndexerScratch, meta_bytes)?);
         }
         Ok(())
     }
@@ -1526,9 +1651,10 @@ impl NemoChonkModel {
         backend.finish_imports();
 
         let mut caps = FastCaps::probe(backend.as_ref());
-        if caps.moe_prefill_qmma || caps.mqa_prefill_tc_v2 {
+        if caps.moe_prefill_qmma || caps.moe_prefill_qmma_v2 || caps.mqa_prefill_tc_v2 {
             let sm_arch = ops::query_device_arch(&backend);
             caps.moe_prefill_qmma &= sm_arch >= 1200;
+            caps.moe_prefill_qmma_v2 &= sm_arch >= 1200;
             caps.mqa_prefill_tc_v2 &= sm_arch >= 890;
             tracing::info!(
                 sm_arch,
@@ -1537,10 +1663,13 @@ impl NemoChonkModel {
                 gdp_wy_fused = caps.gdp_wy_fused_conv && ops::gdp_wy_enabled(),
                 ffn_relu2_mx8 = caps.ffn_relu2_mx8 && ops::dense_prefill_mx8_enabled(),
                 moe_qmma = caps.moe_prefill_qmma && ops::moe_prefill_qmma_enabled(),
+                moe_qmma_v2 = caps.moe_prefill_qmma_v2 && ops::moe_prefill_qmma_enabled(),
+                wide_defer_bf16 = caps.wide_prefill_bf16 && ops::wide_defer_prefill_enabled(),
+                l2_persist_mib = backend.l2_persist_limit_bytes() >> 20,
                 mqa_dense_bq3 = caps.mqa_dense_bq3,
                 mqa_tc_v2 = caps.mqa_prefill_tc_v2,
                 mqa_tc_splitk = caps.mqa_tc_splitk,
-                "probed Phase 4A/4B Blackwell fast prefill and decode capabilities"
+                "probed Blackwell fast prefill and decode capabilities"
             );
         }
         let has_streaming_bank = weights
@@ -1944,18 +2073,24 @@ impl NemoChonkModel {
         rows: u32,
         mode: ForwardMode,
     ) -> CoreResult<()> {
-
         // Check if this fixed-shape decode / verify pass can run as a captured device graph.
         let (pos0, has_b1_buf, pending_tau, read_bank) = {
             let s = self
                 .sessions
                 .get(&session)
                 .ok_or(CoreError::UnknownSession(session))?;
-            (s.pos, s.gdp_b1_buf.is_some(), s.gdp_pending_tau, s.gdp_read_bank)
+            (
+                s.pos,
+                s.gdp_b1_buf.is_some(),
+                s.gdp_pending_tau,
+                s.gdp_read_bank,
+            )
         };
-        let use_gdp_b1 = matches!(mode, ForwardMode::VerifyAllRows { .. })
-            && self.supports_gdp_b1()
-            && has_b1_buf;
+        let is_verify = matches!(
+            mode,
+            ForwardMode::VerifyAllRows { .. } | ForwardMode::VerifyBlockPv { .. }
+        );
+        let use_gdp_b1 = is_verify && self.supports_gdp_b1() && has_b1_buf;
         if !use_gdp_b1 {
             self.flush_gdp_b1(session)?;
         }
@@ -1999,6 +2134,9 @@ impl NemoChonkModel {
                 ForwardMode::VerifyAllRows {
                     mask_suppressed: false,
                 } => Some(4),
+                ForwardMode::VerifyBlockPv { use_block_verify } => {
+                    Some(if use_block_verify != 0 { 5 } else { 6 })
+                }
                 _ => None,
             }
         } else {
@@ -2013,7 +2151,7 @@ impl NemoChonkModel {
                     self.invalidate_graphs();
                 }
             }
-            if matches!(mode, ForwardMode::VerifyAllRows { .. }) {
+            if is_verify {
                 if rows > self.scratch.verify_cap {
                     self.invalidate_graphs();
                 }
@@ -2073,7 +2211,35 @@ impl NemoChonkModel {
 
         let d = self.config.dim;
         let num_streams = self.config.wide_residual.num_residuals;
-        if self.mtp.is_some() && !matches!(mode, ForwardMode::VerifyAllRows { .. }) {
+        if matches!(mode, ForwardMode::VerifyBlockPv { .. }) {
+            self.enqueue_pack_var_tokens(1)?;
+        }
+        let ablat_on = self
+            .sessions
+            .get(&session)
+            .is_some_and(|s| s.abliteration && self.runtime_abliteration.is_some());
+        let use_bf16_streams = !is_verify
+            && rows > v8_row_limit(self.caps)
+            && self.caps.wide_prefill_bf16
+            && ops::wide_defer_prefill_enabled()
+            && num_streams == 3
+            && d == 3072
+            && !ablat_on;
+        if use_bf16_streams {
+            ops::embed_wide_bf16streams(
+                self.backend.as_ref(),
+                EmbedWideBf16StreamsArgs {
+                    rows,
+                    hidden: d,
+                    num_streams,
+                    write_embeds_f32: u32::from(self.mtp.is_some()),
+                },
+                self.scratch.tokens.view(),
+                self.weights.tok_embeddings.view(),
+                self.scratch.streams.view(),
+                self.scratch.embeds_f32.view(),
+            )?;
+        } else if self.mtp.is_some() && !is_verify {
             // Keep F32 embeddings in `scratch.embeds_f32` for MTP absorb after the trunk pass.
             ops::embed_f32(
                 self.backend.as_ref(),
@@ -2105,7 +2271,7 @@ impl NemoChonkModel {
                 self.scratch.streams.view(),
             )?;
         }
-        self.forward_already_embedded(session, rows, mode)
+        self.forward_already_embedded(session, rows, mode, use_bf16_streams)
     }
 
     #[expect(
@@ -2128,6 +2294,9 @@ impl NemoChonkModel {
         let eps = self.config.norm_eps;
         let row_bytes = u64::from(d) * 4;
 
+        if matches!(mode, ForwardMode::VerifyBlockPv { .. }) {
+            self.enqueue_pack_var_tokens(1)?;
+        }
         ops::embed_wide_bf16(
             self.backend.as_ref(),
             EmbedWideArgs {
@@ -2144,7 +2313,10 @@ impl NemoChonkModel {
             .sessions
             .get(&session)
             .ok_or(CoreError::UnknownSession(session))?;
-        let capture_snaps = matches!(mode, ForwardMode::VerifyAllRows { .. });
+        let capture_snaps = matches!(
+            mode,
+            ForwardMode::VerifyAllRows { .. } | ForwardMode::VerifyBlockPv { .. }
+        );
         let snaps_ref = if capture_snaps && !use_gdp_b1 {
             self.gdp_snaps.as_ref()
         } else {
@@ -2163,6 +2335,7 @@ impl NemoChonkModel {
             graph_dsa_dpos,
             use_gdp_b1,
             gdp_b1_depth: self.draft_depth,
+            stream_mode: WideStreamMode::F32,
             ablat: ablat_ref,
         };
         for (spec, blk) in self.config.blocks.iter().zip(&self.weights.blocks) {
@@ -2175,6 +2348,7 @@ impl NemoChonkModel {
                 &self.scratch,
                 snaps_ref,
                 pass,
+                false,
                 false,
                 None,
             )?;
@@ -2306,9 +2480,138 @@ impl NemoChonkModel {
                     }
                 }
             }
+            ForwardMode::VerifyBlockPv { use_block_verify } => {
+                ops::wide_read_rmsnorm_bf16(
+                    self.backend.as_ref(),
+                    WideReadArgs {
+                        rows,
+                        hidden: d,
+                        num_streams,
+                        eps,
+                    },
+                    self.scratch.streams.view(),
+                    self.weights.final_read_logit.view(),
+                    self.weights.final_norm.view(),
+                    self.scratch.final_hidden_all.view(),
+                )?;
+                let verify_logits = self
+                    .scratch
+                    .verify_logits
+                    .as_ref()
+                    .expect("allocated by ensure_verify_cap");
+                self.verify_head(rows, verify_logits.view())?;
+                self.enqueue_pv_tail(1, rows, use_block_verify)?;
+            }
             ForwardMode::PrefillNoLogits => {}
         }
         Ok(())
+    }
+
+    /// Packs variable-length per-lane verify tokens from MTP `verify_window` into
+    /// contiguous `self.scratch.tokens` on device (graph-capturable).
+    fn enqueue_pack_var_tokens(&self, n_lanes: u32) -> CoreResult<()> {
+        let pv = self
+            .scratch
+            .pv
+            .as_ref()
+            .expect("allocated by ensure_pv_cap");
+        let win_view = self
+            .mtp
+            .as_ref()
+            .ok_or(CoreError::Unsupported {
+                what: "MTP missing for VerifyBlockPv",
+                backend: "nemochonk",
+            })?
+            .pca_verify_window_view()?;
+        ops::pack_var_tokens(
+            self.backend.as_ref(),
+            PackVarTokensArgs { n_lanes, _pad: 0 },
+            pv.lane_descs.view(),
+            win_view,
+            self.scratch.tokens.view(),
+        )
+    }
+
+    /// Enqueues control-token suppression, 3-kernel FP64 Optimal Block Verification,
+    /// and single-buffer readback packing inside the verify pass (graph-capturable).
+    fn enqueue_pv_tail(
+        &self,
+        n_lanes: u32,
+        total_rows: u32,
+        use_block_verify: u32,
+    ) -> CoreResult<()> {
+        let verify_logits = self
+            .scratch
+            .verify_logits
+            .as_ref()
+            .expect("allocated by ensure_verify_cap")
+            .view();
+        if let Some((sup_buf, n_sup)) = &self.suppressed
+            && *n_sup > 0
+        {
+            ops::suppress_logits_f32(
+                self.backend.as_ref(),
+                SuppressArgs {
+                    rows: total_rows,
+                    vocab: self.config.vocab_size,
+                    n_suppressed: *n_sup,
+                },
+                sup_buf.view(),
+                verify_logits,
+            )?;
+        }
+        let pv = self
+            .scratch
+            .pv
+            .as_ref()
+            .expect("allocated by ensure_pv_cap");
+        let mtp = self.mtp.as_ref().ok_or(CoreError::Unsupported {
+            what: "MTP missing for VerifyBlockPv",
+            backend: "nemochonk",
+        })?;
+        let arena = mtp.pca_arena()?;
+        let win_view = mtp.pca_verify_window_view()?;
+        ops::parallel_block_verify(
+            self.backend.as_ref(),
+            total_rows,
+            n_lanes,
+            PvArgs {
+                vocab_size: self.config.vocab_size,
+                bitset_u32: arena.bitset_u32,
+                use_block_verify,
+                _pad: 0,
+            },
+            &ParallelVerifyViews {
+                logits_f32: verify_logits,
+                row_descs: pv.row_descs.view(),
+                lane_descs: pv.lane_descs.view(),
+                arena_ids: arena.ids.view(),
+                arena_probs: arena.probs.view(),
+                arena_counts: arena.counts.view(),
+                arena_sampled_q: arena.sampled_q.view(),
+                arena_bitsets: arena.bitsets.view(),
+                verify_window: win_view,
+                tile_max: pv.tile_max.view(),
+                tile_argmax: pv.tile_argmax.view(),
+                tile_z_in: pv.tile_z_in.view(),
+                tile_z_out: pv.tile_z_out.view(),
+                tile_best_key: pv.tile_best_key.view(),
+                tile_best_id: pv.tile_best_id.view(),
+                out_accepted: pv.out_accepted.view(),
+                out_next_tok: pv.out_next_tok.view(),
+            },
+        )?;
+        ops::pack_pv_readback(
+            self.backend.as_ref(),
+            PackPvReadbackArgs {
+                n_lanes,
+                total_rows,
+            },
+            pv.out_accepted.view(),
+            pv.out_next_tok.view(),
+            self.scratch.tokens.view(),
+            pv.packed_readback.view(),
+        )
     }
 
     fn verify_head(&self, rows: u32, out: DeviceView<'_>) -> CoreResult<()> {
@@ -2402,17 +2705,25 @@ impl NemoChonkModel {
         session: SessionId,
         rows: u32,
         mode: ForwardMode,
+        bf16_streams: bool,
     ) -> CoreResult<()> {
         let (pos0, has_b1_buf, pending_tau, read_bank) = {
             let s = self
                 .sessions
                 .get(&session)
                 .ok_or(CoreError::UnknownSession(session))?;
-            (s.pos, s.gdp_b1_buf.is_some(), s.gdp_pending_tau, s.gdp_read_bank)
+            (
+                s.pos,
+                s.gdp_b1_buf.is_some(),
+                s.gdp_pending_tau,
+                s.gdp_read_bank,
+            )
         };
-        let use_gdp_b1 = matches!(mode, ForwardMode::VerifyAllRows { .. })
-            && self.supports_gdp_b1()
-            && has_b1_buf;
+        let is_verify = matches!(
+            mode,
+            ForwardMode::VerifyAllRows { .. } | ForwardMode::VerifyBlockPv { .. }
+        );
+        let use_gdp_b1 = is_verify && self.supports_gdp_b1() && has_b1_buf;
         if use_gdp_b1 {
             let ctl = [GdpB1Ctrl {
                 pending_tau,
@@ -2433,19 +2744,36 @@ impl NemoChonkModel {
         if let Some(dsa) = &self.config.dsa
             && required > dsa.topk
         {
-            let chunk_cap = rows.min(idx_score_chunk_rows(required));
-            let score_stride = u64::from(required);
-            if self
-                .scratch
-                .ensure_idx_scores(&self.backend, u64::from(chunk_cap) * score_stride * 4)?
-            {
-                self.invalidate_graphs();
-            }
-            if required > IDX_TOPK_MULTIBLOCK_MIN_SEQ {
-                self.scratch.ensure_idx_mb(&self.backend, chunk_cap)?;
+            let use_dsa_v2 = self.caps.dsa_prefill_v2
+                && rows > 4
+                && dsa.n_heads == 4
+                && dsa.head_dim == 128
+                && dsa.topk == 2048;
+            if use_dsa_v2 {
+                self.scratch.ensure_dsa_pf_arena(&self.backend)?;
+                let pilot_repair_bytes =
+                    (16u64 * 1024 * 1024).max(u64::from(ops::DSA_PF_MACRO_ROWS) * 2048 * 4);
+                if self
+                    .scratch
+                    .ensure_idx_scores(&self.backend, pilot_repair_bytes)?
+                {
+                    self.invalidate_graphs();
+                }
+            } else {
+                let chunk_cap = rows.min(idx_score_chunk_rows(required));
+                let score_stride = u64::from(required);
+                if self
+                    .scratch
+                    .ensure_idx_scores(&self.backend, u64::from(chunk_cap) * score_stride * 4)?
+                {
+                    self.invalidate_graphs();
+                }
+                if required > IDX_TOPK_MULTIBLOCK_MIN_SEQ {
+                    self.scratch.ensure_idx_mb(&self.backend, chunk_cap)?;
+                }
             }
         }
-        if matches!(mode, ForwardMode::VerifyAllRows { .. }) {
+        if is_verify {
             if rows > self.scratch.verify_cap {
                 self.invalidate_graphs();
             }
@@ -2456,7 +2784,7 @@ impl NemoChonkModel {
         let d = self.config.dim;
         let num_streams = self.config.wide_residual.num_residuals;
         let eps = self.config.norm_eps;
-        let capture_snaps = matches!(mode, ForwardMode::VerifyAllRows { .. });
+        let capture_snaps = is_verify;
 
         // Execute all 40 folded blocks.
         let sess = self
@@ -2481,12 +2809,21 @@ impl NemoChonkModel {
             graph_dsa_dpos: false,
             use_gdp_b1,
             gdp_b1_depth: self.draft_depth,
+            stream_mode: if bf16_streams {
+                WideStreamMode::Bf16Deferred
+            } else {
+                WideStreamMode::F32
+            },
             ablat: ablat_ref,
         };
-        let prof_blocks = step_prof_level() >= 2 && matches!(mode, ForwardMode::VerifyAllRows { .. });
+        let prof_blocks =
+            step_prof_level() >= 2 && matches!(mode, ForwardMode::VerifyAllRows { .. });
         let prof_prefill = prefill_prof_enabled()
             && rows >= 256
-            && matches!(mode, ForwardMode::PrefillNoLogits | ForwardMode::PrefillLastLogits);
+            && matches!(
+                mode,
+                ForwardMode::PrefillNoLogits | ForwardMode::PrefillLastLogits
+            );
         let mut pp_gdp_only = 0.0f64;
         let mut pp_gdp_dense = 0.0f64;
         let mut pp_gdp_moe = 0.0f64;
@@ -2498,6 +2835,7 @@ impl NemoChonkModel {
             None
         };
         let mut pre_read_ready = false;
+        let mut prequant_ready = false;
         let n_blocks = self.weights.blocks.len();
         let allow_cross_prefetch = rows > v8_row_limit(self.caps);
         for (bi, (spec, blk)) in self
@@ -2518,7 +2856,7 @@ impl NemoChonkModel {
             } else {
                 None
             };
-            pre_read_ready = run_block(
+            (pre_read_ready, prequant_ready) = run_block(
                 self.backend.as_ref(),
                 &self.config,
                 spec,
@@ -2528,6 +2866,7 @@ impl NemoChonkModel {
                 snaps_ref,
                 pass,
                 pre_read_ready,
+                prequant_ready,
                 next_blk,
             )?;
             if let Some(t0) = tb {
@@ -2566,6 +2905,17 @@ impl NemoChonkModel {
             None
         };
 
+        // Release any context-level persisting L2 partition after prefill chunks so
+        // subsequent decode steps keep 100% of L2 capacity.
+        if rows >= 256
+            && matches!(
+                mode,
+                ForwardMode::PrefillNoLogits | ForwardMode::PrefillLastLogits
+            )
+        {
+            self.backend.release_l2_persist_cache()?;
+        }
+
         // Advance session position.
         if let Some(sess_mut) = self.sessions.get_mut(&session) {
             sess_mut.pos = pos0 + rows;
@@ -2573,22 +2923,52 @@ impl NemoChonkModel {
 
         // Final readout + optional MTP absorb + LM head.
         let row_bytes = u64::from(d) * 4;
+        let read_final_hidden = |r_count: u32, streams_view: DeviceView<'_>| -> CoreResult<()> {
+            if bf16_streams {
+                ops::wide_read_rmsnorm_bf16streams(
+                    self.backend.as_ref(),
+                    WideReadBf16StreamsArgs {
+                        rows: r_count,
+                        sf_rows: r_count,
+                        hidden: d,
+                        has_b: 0,
+                        emit_mxfp8: 0,
+                        write_a_f32: 1,
+                        eps,
+                        _pad: 0,
+                    },
+                    &WideReadBf16StreamsViews {
+                        streams_bf16: streams_view,
+                        read_logit_a: self.weights.final_read_logit.view(),
+                        norm_w_a: self.weights.final_norm.view(),
+                        out_a_f32: self.scratch.final_hidden_all.view(),
+                        out_a_fp8: self.scratch.x_fp8.view(),
+                        out_a_scale_lt: self.scratch.x_scale_lt.view(),
+                        read_logit_b: None,
+                        norm_w_b: None,
+                        out_b_f32: None,
+                    },
+                )
+            } else {
+                ops::wide_read_rmsnorm_bf16(
+                    self.backend.as_ref(),
+                    WideReadArgs {
+                        rows: r_count,
+                        hidden: d,
+                        num_streams,
+                        eps,
+                    },
+                    streams_view,
+                    self.weights.final_read_logit.view(),
+                    self.weights.final_norm.view(),
+                    self.scratch.final_hidden_all.view(),
+                )
+            }
+        };
         match mode {
             ForwardMode::PrefillNoLogits => {
                 if let Some(mtp) = &mut self.mtp {
-                    ops::wide_read_rmsnorm_bf16(
-                        self.backend.as_ref(),
-                        WideReadArgs {
-                            rows,
-                            hidden: d,
-                            num_streams,
-                            eps,
-                        },
-                        self.scratch.streams.view(),
-                        self.weights.final_read_logit.view(),
-                        self.weights.final_norm.view(),
-                        self.scratch.final_hidden_all.view(),
-                    )?;
+                    read_final_hidden(rows, self.scratch.streams.view())?;
                     mtp.absorb_after_target_pass(
                         session,
                         self.scratch.embeds_f32.view(),
@@ -2615,19 +2995,7 @@ impl NemoChonkModel {
             }
             ForwardMode::PrefillLastLogits => {
                 let last_hidden_view = if let Some(mtp) = &mut self.mtp {
-                    ops::wide_read_rmsnorm_bf16(
-                        self.backend.as_ref(),
-                        WideReadArgs {
-                            rows,
-                            hidden: d,
-                            num_streams,
-                            eps,
-                        },
-                        self.scratch.streams.view(),
-                        self.weights.final_read_logit.view(),
-                        self.weights.final_norm.view(),
-                        self.scratch.final_hidden_all.view(),
-                    )?;
+                    read_final_hidden(rows, self.scratch.streams.view())?;
                     mtp.absorb_after_target_pass(
                         session,
                         self.scratch.embeds_f32.view(),
@@ -2638,22 +3006,14 @@ impl NemoChonkModel {
                         .final_hidden_all
                         .slice(u64::from(rows - 1) * row_bytes, row_bytes)?
                 } else {
-                    let last_stream_off = u64::from(rows - 1) * u64::from(num_streams) * row_bytes;
-                    let last_stream_len = u64::from(num_streams) * row_bytes;
-                    ops::wide_read_rmsnorm_bf16(
-                        self.backend.as_ref(),
-                        WideReadArgs {
-                            rows: 1,
-                            hidden: d,
-                            num_streams,
-                            eps,
-                        },
+                    let elem_bytes = if bf16_streams { 2u64 } else { 4u64 };
+                    let last_stream_len = u64::from(num_streams) * u64::from(d) * elem_bytes;
+                    let last_stream_off = u64::from(rows - 1) * last_stream_len;
+                    read_final_hidden(
+                        1,
                         self.scratch
                             .streams
                             .slice(last_stream_off, last_stream_len)?,
-                        self.weights.final_read_logit.view(),
-                        self.weights.final_norm.view(),
-                        self.scratch.final_hidden_all.view(),
                     )?;
                     self.scratch.final_hidden_all.slice(0, row_bytes)?
                 };
@@ -2686,6 +3046,22 @@ impl NemoChonkModel {
                     )?;
                 }
                 self.run_argmax(1, self.scratch.logits.view(), self.scratch.picks.view())?;
+                if let (Some(tp0), Some(tm0)) = (t_pass0, t_mtp0) {
+                    self.backend.sync()?;
+                    let mtp_ms = tm0.elapsed().as_secs_f64() * 1000.0;
+                    let tot_ms = tp0.elapsed().as_secs_f64() * 1000.0;
+                    tracing::info!(
+                        rows,
+                        pos0,
+                        tot_ms = format_args!("{tot_ms:.1}"),
+                        gdp_only_ms = format_args!("{pp_gdp_only:.1}"),
+                        gdp_dense_ms = format_args!("{pp_gdp_dense:.1}"),
+                        gdp_moe_ms = format_args!("{pp_gdp_moe:.1}"),
+                        mqa_moe_ms = format_args!("{pp_mqa_moe:.1}"),
+                        mtp_abs_ms = format_args!("{mtp_ms:.1}"),
+                        "NC_PREFILL_PROF"
+                    );
+                }
             }
             ForwardMode::VerifyAllRows { mask_suppressed } => {
                 let t_lm = if prof_blocks {
@@ -2779,6 +3155,38 @@ impl NemoChonkModel {
                     self.step_prof.cur_lm_head_ms += t0.elapsed().as_secs_f64() * 1000.0;
                 }
             }
+            ForwardMode::VerifyBlockPv { use_block_verify } => {
+                let t_lm = if prof_blocks {
+                    self.backend.sync()?;
+                    Some(Instant::now())
+                } else {
+                    None
+                };
+                ops::wide_read_rmsnorm_bf16(
+                    self.backend.as_ref(),
+                    WideReadArgs {
+                        rows,
+                        hidden: d,
+                        num_streams,
+                        eps,
+                    },
+                    self.scratch.streams.view(),
+                    self.weights.final_read_logit.view(),
+                    self.weights.final_norm.view(),
+                    self.scratch.final_hidden_all.view(),
+                )?;
+                let verify_logits = self
+                    .scratch
+                    .verify_logits
+                    .as_ref()
+                    .expect("allocated by ensure_verify_cap");
+                self.verify_head(rows, verify_logits.view())?;
+                self.enqueue_pv_tail(1, rows, use_block_verify)?;
+                if let Some(t0) = t_lm {
+                    self.backend.sync()?;
+                    self.step_prof.cur_lm_head_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                }
+            }
         }
         Ok(())
     }
@@ -2792,6 +3200,7 @@ impl NemoChonkModel {
         first: TokenId,
         drafts: &[TokenId],
         accepted: u32,
+        drafted_steps: u32,
     ) -> CoreResult<()> {
         let kept = accepted as usize;
         if kept > drafts.len() {
@@ -2833,6 +3242,7 @@ impl NemoChonkModel {
                 session,
                 drafts,
                 accepted,
+                drafted_steps,
                 self.scratch.final_hidden_all.view(),
                 self.weights.tok_embeddings.view(),
             )?;
@@ -3001,10 +3411,11 @@ impl NemoChonkModel {
         if session_lens.is_empty() {
             return Ok(());
         }
-        let n_sessions = u32::try_from(session_lens.len()).map_err(|_| CoreError::InvalidValue {
-            key: "spans",
-            value: "session count exceeds u32".to_owned(),
-        })?;
+        let n_sessions =
+            u32::try_from(session_lens.len()).map_err(|_| CoreError::InvalidValue {
+                key: "spans",
+                value: "session count exceeds u32".to_owned(),
+            })?;
 
         // 1. Validate every session and check context overflow before mutating any state.
         let mut total_rows = 0u32;
@@ -3125,7 +3536,7 @@ impl NemoChonkModel {
                     self.invalidate_graphs();
                 }
             }
-            BatchedForwardMode::VerifyLogits { .. } => {
+            BatchedForwardMode::VerifyLogits { .. } | BatchedForwardMode::VerifyBlockPv { .. } => {
                 if total_rows > self.scratch.verify_cap {
                     self.invalidate_graphs();
                 }
@@ -3142,14 +3553,18 @@ impl NemoChonkModel {
 
         let save_snaps = matches!(
             mode,
-            BatchedForwardMode::VerifyGreedyQ4 | BatchedForwardMode::VerifyLogits { .. }
+            BatchedForwardMode::VerifyGreedyQ4
+                | BatchedForwardMode::VerifyLogits { .. }
+                | BatchedForwardMode::VerifyBlockPv { .. }
         );
         let use_gdp_b1 = save_snaps
             && self.supports_gdp_b1()
             && n_sessions <= GDP_B1_CTRL_CAP
-            && sessions
-                .iter()
-                .all(|sid| self.sessions.get(sid).is_some_and(|s| s.gdp_b1_buf.is_some()));
+            && sessions.iter().all(|sid| {
+                self.sessions
+                    .get(sid)
+                    .is_some_and(|s| s.gdp_b1_buf.is_some())
+            });
         if !use_gdp_b1 {
             for &sid in &sessions {
                 self.flush_gdp_b1(sid)?;
@@ -3180,8 +3595,10 @@ impl NemoChonkModel {
                 dev_ids.slice(0, tok_bytes)?,
             )?;
         } else if let Some(host_ids) = opt_host_ids {
-            self.backend
-                .copy_h2d(self.scratch.tokens.slice(0, tok_bytes)?, cast_slice(host_ids))?;
+            self.backend.copy_h2d(
+                self.scratch.tokens.slice(0, tok_bytes)?,
+                cast_slice(host_ids),
+            )?;
         }
         let sess_meta_buf = self
             .scratch
@@ -3300,19 +3717,25 @@ impl NemoChonkModel {
             && !batch_ablat_masked
             && matches!(
                 mode,
-                BatchedForwardMode::VerifyGreedyQ4 | BatchedForwardMode::VerifyLogits { .. }
+                BatchedForwardMode::VerifyGreedyQ4
+                    | BatchedForwardMode::VerifyLogits { .. }
+                    | BatchedForwardMode::VerifyBlockPv { .. }
             );
         if can_graph_batch {
-            let mode_tag: u64 = match mode {
-                BatchedForwardMode::VerifyGreedyQ4 => 1,
-                BatchedForwardMode::VerifyLogits {
-                    mask_suppressed: true,
-                } => 2,
-                BatchedForwardMode::VerifyLogits {
-                    mask_suppressed: false,
-                } => 3,
-                _ => 0,
-            };
+            let mode_tag: u64 =
+                match mode {
+                    BatchedForwardMode::VerifyGreedyQ4 => 1,
+                    BatchedForwardMode::VerifyLogits {
+                        mask_suppressed: true,
+                    } => 2,
+                    BatchedForwardMode::VerifyLogits {
+                        mask_suppressed: false,
+                    } => 3,
+                    BatchedForwardMode::VerifyBlockPv { use_block_verify } => {
+                        if use_block_verify != 0 { 4 } else { 5 }
+                    }
+                    _ => 0,
+                };
             let has_sup = u64::from(self.suppressed.as_ref().is_some_and(|(_, n)| *n > 0));
             let ablat_bit = u64::from(batch_ablat.is_some());
             let b1_bit = u64::from(use_gdp_b1);
@@ -3345,6 +3768,9 @@ impl NemoChonkModel {
         let d = self.config.dim;
         let num_streams = self.config.wide_residual.num_residuals;
         let eps = self.config.norm_eps;
+        if matches!(mode, BatchedForwardMode::VerifyBlockPv { .. }) {
+            self.enqueue_pack_var_tokens(n_sessions)?;
+        }
         if matches!(
             mode,
             BatchedForwardMode::DecodeLogits | BatchedForwardMode::Prefill { .. }
@@ -3385,8 +3811,17 @@ impl NemoChonkModel {
         }
 
         // 6. Execute all 40 folded hybrid blocks across all `total_rows`.
-        for (spec, blk) in self.config.blocks.iter().zip(&self.weights.blocks) {
-            run_block_batched(
+        let mut pre_read_ready = false;
+        let n_blocks = self.config.blocks.len();
+        for (i, (spec, blk)) in self
+            .config
+            .blocks
+            .iter()
+            .zip(&self.weights.blocks)
+            .enumerate()
+        {
+            let next_blk = (i + 1 < n_blocks).then(|| &self.weights.blocks[i + 1]);
+            pre_read_ready = run_block_batched(
                 self.backend.as_ref(),
                 &self.config,
                 spec,
@@ -3395,6 +3830,8 @@ impl NemoChonkModel {
                 &self.scratch,
                 snaps_ref,
                 ctx,
+                pre_read_ready,
+                next_blk,
             )?;
         }
 
@@ -3573,6 +4010,15 @@ impl NemoChonkModel {
                     self.run_argmax(total_rows, verify_logits.view(), verify_picks.view())?;
                 }
             }
+            BatchedForwardMode::VerifyBlockPv { use_block_verify } => {
+                let verify_logits = self
+                    .scratch
+                    .verify_logits
+                    .as_ref()
+                    .expect("allocated by ensure_verify_cap");
+                self.verify_head(total_rows, verify_logits.view())?;
+                self.enqueue_pv_tail(n_sessions, total_rows, use_block_verify)?;
+            }
         }
         Ok(())
     }
@@ -3588,6 +4034,9 @@ impl NemoChonkModel {
         let num_streams = self.config.wide_residual.num_residuals;
         let eps = self.config.norm_eps;
         let total_rows = ctx.total_rows;
+        if matches!(mode, BatchedForwardMode::VerifyBlockPv { .. }) {
+            self.enqueue_pack_var_tokens(ctx.n_sessions)?;
+        }
         ops::embed_wide_bf16(
             self.backend.as_ref(),
             EmbedWideArgs {
@@ -3599,8 +4048,17 @@ impl NemoChonkModel {
             self.weights.tok_embeddings.view(),
             self.scratch.streams.view(),
         )?;
-        for (spec, blk) in self.config.blocks.iter().zip(&self.weights.blocks) {
-            run_block_batched(
+        let mut pre_read_ready = false;
+        let n_blocks = self.config.blocks.len();
+        for (i, (spec, blk)) in self
+            .config
+            .blocks
+            .iter()
+            .zip(&self.weights.blocks)
+            .enumerate()
+        {
+            let next_blk = (i + 1 < n_blocks).then(|| &self.weights.blocks[i + 1]);
+            pre_read_ready = run_block_batched(
                 self.backend.as_ref(),
                 &self.config,
                 spec,
@@ -3609,6 +4067,8 @@ impl NemoChonkModel {
                 &self.scratch,
                 snaps_ref,
                 ctx,
+                pre_read_ready,
+                next_blk,
             )?;
         }
         ops::wide_read_rmsnorm_bf16(
@@ -3712,6 +4172,15 @@ impl NemoChonkModel {
                 if mask_suppressed {
                     self.run_argmax(total_rows, verify_logits.view(), verify_picks.view())?;
                 }
+            }
+            BatchedForwardMode::VerifyBlockPv { use_block_verify } => {
+                let verify_logits = self
+                    .scratch
+                    .verify_logits
+                    .as_ref()
+                    .expect("allocated by ensure_verify_cap");
+                self.verify_head(total_rows, verify_logits.view())?;
+                self.enqueue_pv_tail(ctx.n_sessions, total_rows, use_block_verify)?;
             }
             _ => {}
         }
@@ -3859,6 +4328,7 @@ impl NemoChonkModel {
                     row_start: entry.row_start,
                     verified_drafts: entry.drafts.as_slice(),
                     accepted,
+                    drafted_steps: entry.drafted_steps,
                 })
                 .collect();
             mtp.settle_after_verify_batch(
@@ -3994,6 +4464,7 @@ fn try_ffn_relu2_mx8_prefill(
     hidden_dim: u32,
     clamp_scale: f32,
     x: DeviceView<'_>,
+    prequant_ready: bool,
     scratch: &Scratch,
     mx8_w1: Option<&ops::Mxfp8Weight>,
     mx8_w2: Option<&ops::Mxfp8Weight>,
@@ -4023,14 +4494,16 @@ fn try_ffn_relu2_mx8_prefill(
     {
         return Ok(false);
     }
-    ops::quantize_f32_to_mxfp8_lt(
-        backend,
-        rows,
-        in_dim,
-        x,
-        scratch.x_fp8.view(),
-        scratch.x_scale_lt.view(),
-    )?;
+    if !prequant_ready {
+        ops::quantize_f32_to_mxfp8_lt(
+            backend,
+            rows,
+            in_dim,
+            x,
+            scratch.x_fp8.view(),
+            scratch.x_scale_lt.view(),
+        )?;
+    }
     if !ops::linear_mxfp8_prefill_bf16_out(
         backend,
         LinearArgs {
@@ -4089,6 +4562,7 @@ fn try_run_gdp_fused_track_b(
     w: &GdpWeights,
     st: &GdpSessionState,
     scratch: &Scratch,
+    prequant_ready: bool,
 ) -> CoreResult<bool> {
     let d = cfg.dim;
     let g = &cfg.gdp;
@@ -4124,14 +4598,16 @@ fn try_run_gdp_fused_track_b(
         return Ok(false);
     }
     // 1. Single fused MXFP8 GEMM `[q,k,v,gate]` -> `y_bf16 [rows, 18432]`.
-    ops::quantize_f32_to_mxfp8_lt(
-        backend,
-        rows,
-        d,
-        scratch.normed.view(),
-        scratch.x_fp8.view(),
-        scratch.x_scale_lt.view(),
-    )?;
+    if !prequant_ready {
+        ops::quantize_f32_to_mxfp8_lt(
+            backend,
+            rows,
+            d,
+            scratch.normed.view(),
+            scratch.x_fp8.view(),
+            scratch.x_scale_lt.view(),
+        )?;
+    }
     if !ops::linear_mxfp8_prefill_bf16_out(
         backend,
         LinearArgs {
@@ -4148,7 +4624,12 @@ fn try_run_gdp_fused_track_b(
         return Ok(false);
     }
     // 2. Single BF16 cuBLAS GEMM `[decay(24), beta(72)]` -> FP32 `gdp_q_raw [rows, 96]`.
-    ops::f32_to_bf16(backend, rows * d, scratch.normed.view(), scratch.x_bf16.view())?;
+    ops::f32_to_bf16(
+        backend,
+        rows * d,
+        scratch.normed.view(),
+        scratch.x_bf16.view(),
+    )?;
     let w_dec_beta = w.w_in.slice(dec_off, dec_len + beta_len)?;
     if !ops::linear_bf16_precast(
         backend,
@@ -4171,37 +4652,39 @@ fn try_run_gdp_fused_track_b(
     } else {
         None
     };
-    ops::gdp_wy_chunk16_fused_conv_bf16(
-        backend,
-        GdpWyArgs {
-            rows,
-            num_chunks: rows.div_ceil(16),
-            eps: 1e-6,
-            q_scale: (g.qk_head_dim as f32).powf(-0.5),
-            t_off: 0,
-            _pad: 0,
-        },
-        &GdpWyFusedConvViews {
-            qkvg_bf16: scratch.y_bf16.view(),
-            q_conv1d: w.q_conv1d.view(),
-            k_conv1d: w.k_conv1d.view(),
-            v_conv1d: w.v_conv1d.view(),
-            q_state: st.q_conv.view(),
-            k_state: st.k_conv.view(),
-            v_state: st.v_conv.view(),
-            decay_beta: scratch.gdp_q_raw.view(),
-            a_log: w.a_log.view(),
-            dt_bias: w.dt_bias.view(),
-            d_w: wy.d_w.view(),
-            d_k_end_t: wy.d_k_end_t.view(),
-            d_u_bar_t: wy.d_u_bar_t.view(),
-            d_q_dec: wy.d_q_dec.view(),
-            d_m_attn: wy.d_m_attn.view(),
-            d_g_end: wy.d_g_end.view(),
-            state: st.state.view(),
-            out: scratch.gdp_rec_out.view(),
-        },
-    )?;
+    let wy_args = GdpWyArgs {
+        rows,
+        num_chunks: rows.div_ceil(16),
+        eps: 1e-6,
+        q_scale: (g.qk_head_dim as f32).powf(-0.5),
+        t_off: 0,
+        _pad: 0,
+    };
+    let wy_views = GdpWyFusedConvViews {
+        qkvg_bf16: scratch.y_bf16.view(),
+        q_conv1d: w.q_conv1d.view(),
+        k_conv1d: w.k_conv1d.view(),
+        v_conv1d: w.v_conv1d.view(),
+        q_state: st.q_conv.view(),
+        k_state: st.k_conv.view(),
+        v_state: st.v_conv.view(),
+        decay_beta: scratch.gdp_q_raw.view(),
+        a_log: w.a_log.view(),
+        dt_bias: w.dt_bias.view(),
+        d_w: wy.d_w.view(),
+        d_k_end_t: wy.d_k_end_t.view(),
+        d_u_bar_t: wy.d_u_bar_t.view(),
+        d_q_dec: wy.d_q_dec.view(),
+        d_m_attn: wy.d_m_attn.view(),
+        d_g_end: wy.d_g_end.view(),
+        state: st.state.view(),
+        out: scratch.gdp_rec_out.view(),
+    };
+    if caps.gdp_wy_v2 {
+        ops::gdp_wy_chunk16_fused_conv_v2(backend, wy_args, &wy_views)?;
+    } else {
+        ops::gdp_wy_chunk16_fused_conv_bf16(backend, wy_args, &wy_views)?;
+    }
     if let Some(tg) = t_g0 {
         backend.sync()?;
         tracing::info!(
@@ -4217,11 +4700,13 @@ fn try_run_gdp_fused_track_b(
         18432,
         16896,
         cfg.norm_eps,
-        scratch.gdp_rec_out.view(),
-        scratch.y_bf16.view(),
-        w.o_norm.view(),
-        scratch.x_fp8.view(),
-        scratch.x_scale_lt.view(),
+        &ops::GdpGatedMx8Views {
+            rec_out: scratch.gdp_rec_out.view(),
+            qkvg_bf16: scratch.y_bf16.view(),
+            o_norm: w.o_norm.view(),
+            dst_fp8: scratch.x_fp8.view(),
+            dst_scale_lt: scratch.x_scale_lt.view(),
+        },
     )?;
     if !ops::linear_mxfp8_prefill_prequant(
         backend,
@@ -4245,7 +4730,10 @@ fn try_run_gdp_fused_track_b(
 
 /// Track B cuBLASLt MXFP8 prefill for GDP `[q, k, v, gate]` (quantizes `normed` once)
 /// with exact 2-pass BF16 for `[decay, beta]`. Returns `Ok(true)` if handled.
-#[expect(clippy::too_many_arguments, reason = "GDP input projection dimensions and scratch")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GDP input projection dimensions and scratch"
+)]
 fn try_gdp_in_mx8_prefill(
     backend: &dyn Backend,
     caps: FastCaps,
@@ -4259,6 +4747,7 @@ fn try_gdp_in_mx8_prefill(
     nb: u32,
     w: &GdpWeights,
     scratch: &Scratch,
+    prequant_ready: bool,
 ) -> CoreResult<bool> {
     if !caps.prefill_mx8
         || !ops::dense_prefill_mx8_enabled()
@@ -4282,14 +4771,16 @@ fn try_gdp_in_mx8_prefill(
     let Some((wg_f, wg_s)) = mx8.slice_lt(q_dim + k_dim + v_dim, v_out)? else {
         return Ok(false);
     };
-    ops::quantize_f32_to_mxfp8_lt(
-        backend,
-        rows,
-        d,
-        scratch.normed.view(),
-        scratch.x_fp8.view(),
-        scratch.x_scale_lt.view(),
-    )?;
+    if !prequant_ready {
+        ops::quantize_f32_to_mxfp8_lt(
+            backend,
+            rows,
+            d,
+            scratch.normed.view(),
+            scratch.x_fp8.view(),
+            scratch.x_scale_lt.view(),
+        )?;
+    }
     if !ops::linear_mxfp8_prefill_prequant(
         backend,
         LinearArgs {
@@ -4330,7 +4821,12 @@ fn try_gdp_in_mx8_prefill(
         }
     }
     // Exact 2-pass BF16 (hi + lo residual) for decay & beta gates.
-    ops::f32_to_bf16(backend, rows * d, scratch.normed.view(), scratch.x_bf16.view())?;
+    ops::f32_to_bf16(
+        backend,
+        rows * d,
+        scratch.normed.view(),
+        scratch.x_bf16.view(),
+    )?;
     if caps.prefill_fast
         && ops::linear_bf16_precast(
             backend,
@@ -4357,7 +4853,12 @@ fn try_gdp_in_mx8_prefill(
             0.0,
         )?
     {
-        ops::f32_to_bf16_lo(backend, rows * d, scratch.normed.view(), scratch.x_bf16.view())?;
+        ops::f32_to_bf16_lo(
+            backend,
+            rows * d,
+            scratch.normed.view(),
+            scratch.x_bf16.view(),
+        )?;
         let _ = ops::linear_bf16_precast(
             backend,
             LinearArgs {
@@ -4411,7 +4912,10 @@ fn try_gdp_in_mx8_prefill(
 
 /// Track B cuBLASLt MXFP8 prefill for Sparse MQA `[q, k, v]` (quantizes `normed` once)
 /// with exact BF16 for `idx_k`. Returns `Ok(true)` if handled.
-#[expect(clippy::too_many_arguments, reason = "SMQA input projection dimensions and scratch")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "SMQA input projection dimensions and scratch"
+)]
 fn try_mqa_in_mx8_prefill(
     backend: &dyn Backend,
     caps: FastCaps,
@@ -4422,6 +4926,7 @@ fn try_mqa_in_mx8_prefill(
     idx_d: u32,
     w: &SparseMqaWeights,
     scratch: &Scratch,
+    prequant_ready: bool,
 ) -> CoreResult<bool> {
     if !caps.prefill_mx8
         || !ops::dense_prefill_mx8_enabled()
@@ -4442,14 +4947,16 @@ fn try_mqa_in_mx8_prefill(
     let Some((wv_f, wv_s)) = mx8.slice_lt(q_dim + kv_dim, kv_dim)? else {
         return Ok(false);
     };
-    ops::quantize_f32_to_mxfp8_lt(
-        backend,
-        rows,
-        d,
-        scratch.normed.view(),
-        scratch.x_fp8.view(),
-        scratch.x_scale_lt.view(),
-    )?;
+    if !prequant_ready {
+        ops::quantize_f32_to_mxfp8_lt(
+            backend,
+            rows,
+            d,
+            scratch.normed.view(),
+            scratch.x_fp8.view(),
+            scratch.x_scale_lt.view(),
+        )?;
+    }
     for (out_dim, wf, ws, dst) in [
         (q_dim, wq_f, wq_s, scratch.mqa_q.view()),
         (kv_dim, wk_f, wk_s, scratch.mqa_k.view()),
@@ -4538,28 +5045,30 @@ fn wide_write_or_prefetch_next(
         && d == 3072
         && let Some(next) = next_blk
     {
-        let (has_b, ra, na, oa, rb, nb, ob) =
-            if let FfnWeights::Moe { weights: next_moe, .. } = &next.ffn {
-                (
-                    1u32,
-                    next_moe.shortcut_read_logit.view(),
-                    next_moe.shortcut_pre_norm.view(),
-                    scratch.shortcut_normed.view(),
-                    Some(next.attn_conn.read_logit.view()),
-                    Some(next.attn_norm.view()),
-                    Some(scratch.normed.view()),
-                )
-            } else {
-                (
-                    0u32,
-                    next.attn_conn.read_logit.view(),
-                    next.attn_norm.view(),
-                    scratch.normed.view(),
-                    None,
-                    None,
-                    None,
-                )
-            };
+        let (has_b, ra, na, oa, rb, nb, ob) = if let FfnWeights::Moe {
+            weights: next_moe, ..
+        } = &next.ffn
+        {
+            (
+                1u32,
+                next_moe.shortcut_read_logit.view(),
+                next_moe.shortcut_pre_norm.view(),
+                scratch.shortcut_normed.view(),
+                Some(next.attn_conn.read_logit.view()),
+                Some(next.attn_norm.view()),
+                Some(scratch.normed.view()),
+            )
+        } else {
+            (
+                0u32,
+                next.attn_conn.read_logit.view(),
+                next.attn_norm.view(),
+                scratch.normed.view(),
+                None,
+                None,
+                None,
+            )
+        };
         ops::wide_write_and_dual_read_rmsnorm_bf16(
             backend,
             WideWrDualRdArgs {
@@ -4617,24 +5126,76 @@ fn run_block(
     gdp_snaps: Option<&GdpVerifySnapshots>,
     pass: PassWindow<'_>,
     pre_read_ready: bool,
+    prequant_ready: bool,
     next_blk: Option<&BlockWeights>,
-) -> CoreResult<bool> {
+) -> CoreResult<(bool, bool)> {
     let rows = pass.rows;
     let caps = pass.caps;
     let d = cfg.dim;
     let num_streams = cfg.wide_residual.num_residuals;
     let max_forget = cfg.wide_residual.max_forget;
     let eps = cfg.norm_eps;
+    let bf16_streams = pass.stream_mode == WideStreamMode::Bf16Deferred;
+    let sf_rows = rows.div_ceil(128) * 128;
     let mut next_pre_read = false;
+    let mut next_prequant = false;
+    let mut mixer_prequant_ready = prequant_ready;
+
+    let can_mx8_mixer = caps.prefill_mx8
+        && ops::dense_prefill_mx8_enabled()
+        && d.is_multiple_of(128)
+        && backend.as_blas().is_some();
 
     // Pre-mixer shortcut readout for MoE blocks MUST happen BEFORE the mixer writes to streams.
     // On prefill, `pre_read_ready == true` means the previous block's cross-layer fused wide_write
-    // already computed `shortcut_normed` (for MoE) and `normed` directly from registers.
+    // already computed `shortcut_normed` (for MoE) and `normed` (+ optional MXFP8-LT) in registers.
     let mut forked_moe_side = false;
     let mut mixer_normed_ready = pre_read_ready;
-    if !pre_read_ready
-        && let FfnWeights::Moe { weights: moe_w, .. } = &blk.ffn
-    {
+    if !pre_read_ready && bf16_streams {
+        let (has_b, rb, nb, ob) = if let FfnWeights::Moe { weights: moe_w, .. } = &blk.ffn {
+            (
+                1u32,
+                Some(moe_w.shortcut_read_logit.view()),
+                Some(moe_w.shortcut_pre_norm.view()),
+                Some(scratch.shortcut_normed.view()),
+            )
+        } else {
+            (0u32, None, None, None)
+        };
+        let emit_mx8 = can_mx8_mixer
+            && match &blk.mixer {
+                MixerWeights::Gdp(w) => w.mx8_in.as_ref().is_some_and(|m| m.scale_lt.is_some()),
+                MixerWeights::SparseMqa(w) => {
+                    w.mx8_in.as_ref().is_some_and(|m| m.scale_lt.is_some())
+                }
+            };
+        ops::wide_read_rmsnorm_bf16streams(
+            backend,
+            WideReadBf16StreamsArgs {
+                rows,
+                sf_rows,
+                hidden: d,
+                has_b,
+                emit_mxfp8: u32::from(emit_mx8),
+                write_a_f32: 1,
+                eps,
+                _pad: 0,
+            },
+            &WideReadBf16StreamsViews {
+                streams_bf16: scratch.streams.view(),
+                read_logit_a: blk.attn_conn.read_logit.view(),
+                norm_w_a: blk.attn_norm.view(),
+                out_a_f32: scratch.normed.view(),
+                out_a_fp8: scratch.x_fp8.view(),
+                out_a_scale_lt: scratch.x_scale_lt.view(),
+                read_logit_b: rb,
+                norm_w_b: nb,
+                out_b_f32: ob,
+            },
+        )?;
+        mixer_normed_ready = true;
+        mixer_prequant_ready = emit_mx8;
+    } else if !pre_read_ready && let FfnWeights::Moe { weights: moe_w, .. } = &blk.ffn {
         let will_fork = rows <= 4
             && caps.fused_mega
             && caps.linear_v8
@@ -4731,6 +5292,7 @@ fn run_block(
                 scratch,
                 pass,
                 fused_mixer_ww,
+                mixer_prequant_ready,
             )?;
         }
         MixerWeights::SparseMqa(mqa_w) => {
@@ -4745,14 +5307,98 @@ fn run_block(
                 &sess.mqa[mqa_idx],
                 scratch,
                 pass,
-                fused_mixer_ww,
+                SparseMqaOpts {
+                    fused_ww: fused_mixer_ww,
+                    prequant_ready: mixer_prequant_ready,
+                },
             )?;
         }
     }
 
+    let write_bf16_deferred_or_prefetch = |has_deferred_mixer: bool,
+                                           ffn_update: DeviceView<'_>,
+                                           ffn_extra: Option<DeviceView<'_>>,
+                                           ffn_conn: &WideConnWeights|
+     -> CoreResult<(bool, bool)> {
+        let (has_a, has_b, emit_mx8, ra, na, rb, nb, ob) = if let Some(next) = next_blk {
+            let next_mx8 = can_mx8_mixer
+                && match &next.mixer {
+                    MixerWeights::Gdp(w) => w.mx8_in.as_ref().is_some_and(|m| m.scale_lt.is_some()),
+                    MixerWeights::SparseMqa(w) => {
+                        w.mx8_in.as_ref().is_some_and(|m| m.scale_lt.is_some())
+                    }
+                };
+            if let FfnWeights::Moe {
+                weights: next_moe, ..
+            } = &next.ffn
+            {
+                (
+                    1u32,
+                    1u32,
+                    next_mx8,
+                    Some(next.attn_conn.read_logit.view()),
+                    Some(next.attn_norm.view()),
+                    Some(next_moe.shortcut_read_logit.view()),
+                    Some(next_moe.shortcut_pre_norm.view()),
+                    Some(scratch.shortcut_normed.view()),
+                )
+            } else {
+                (
+                    1u32,
+                    0u32,
+                    next_mx8,
+                    Some(next.attn_conn.read_logit.view()),
+                    Some(next.attn_norm.view()),
+                    None,
+                    None,
+                    None,
+                )
+            }
+        } else {
+            (0u32, 0u32, false, None, None, None, None, None)
+        };
+        ops::wide_write_deferred_dual_read_bf16streams(
+            backend,
+            WideWrDeferredBf16StreamsArgs {
+                rows,
+                sf_rows,
+                hidden: d,
+                has_deferred_mixer: u32::from(has_deferred_mixer),
+                has_extra: u32::from(ffn_extra.is_some()),
+                has_a,
+                has_b,
+                emit_mxfp8: u32::from(emit_mx8),
+                max_forget,
+                eps,
+            },
+            &WideWrDeferredBf16StreamsViews {
+                streams_bf16: scratch.streams.view(),
+                mix_update: scratch.mixer_out.view(),
+                mix_write_logit: blk.attn_conn.write_logit.view(),
+                mix_ret_logit: blk.attn_conn.retention_logit.view(),
+                ffn_update,
+                ffn_extra,
+                ffn_write_logit: ffn_conn.write_logit.view(),
+                ffn_ret_logit: ffn_conn.retention_logit.view(),
+                next_read_logit_a: ra,
+                next_norm_w_a: na,
+                next_out_a_f32: scratch.normed.view(),
+                next_out_a_fp8: scratch.x_fp8.view(),
+                next_out_a_scale_lt: scratch.x_scale_lt.view(),
+                next_read_logit_b: rb,
+                next_norm_w_b: nb,
+                next_out_b_f32: ob,
+            },
+        )?;
+        Ok((has_a != 0, emit_mx8))
+    };
+
     // Write mixer output into wide residual streams if not already fused into `wo`.
-    // When followed by a Dense/MoE FFN, fuse the next `wide_read_rmsnorm` in registers!
+    // On BF16 prefill (`wide_defer`), skip writing `streams` before FFN: compute FFN input
+    // MXFP8-LT directly in registers and combine both updates into a single store after FFN!
     let mut ffn_normed_ready = false;
+    let mut ffn_prequant_ready = false;
+    let mut mixer_deferred = false;
     if fused_mixer_ww.is_none() {
         if let Some((ab_w, ab_rank)) = blk_ablat {
             ops::abliterate_project_f32(
@@ -4779,7 +5425,67 @@ fn run_block(
             }
             FfnWeights::None => None,
         };
-        if caps.wide_fused_rw
+        if bf16_streams {
+            if let Some((next_rd, next_norm)) = next_ffn_rd {
+                let ffn_mx8_ok = can_mx8_mixer
+                    && caps.ffn_relu2_mx8
+                    && match &blk.ffn {
+                        FfnWeights::Dense { weights, .. } => {
+                            weights
+                                .mx8_w1
+                                .as_ref()
+                                .is_some_and(|m| m.scale_lt.is_some())
+                                && weights
+                                    .mx8_w2
+                                    .as_ref()
+                                    .is_some_and(|m| m.scale_lt.is_some())
+                        }
+                        FfnWeights::Moe { weights, .. } => {
+                            weights
+                                .mx8_shared_w1
+                                .as_ref()
+                                .is_some_and(|m| m.scale_lt.is_some())
+                                && weights
+                                    .mx8_shared_w2
+                                    .as_ref()
+                                    .is_some_and(|m| m.scale_lt.is_some())
+                        }
+                        FfnWeights::None => false,
+                    };
+                ops::wide_defer_read_rmsnorm_mxfp8_lt_bf16streams(
+                    backend,
+                    WideDeferRdBf16StreamsArgs {
+                        rows,
+                        sf_rows,
+                        hidden: d,
+                        write_f32: u32::from(!ffn_mx8_ok),
+                        max_forget,
+                        eps,
+                    },
+                    &WideDeferRdBf16StreamsViews {
+                        streams_bf16: scratch.streams.view(),
+                        mixer_update: scratch.mixer_out.view(),
+                        write_logit: blk.attn_conn.write_logit.view(),
+                        retention_logit: blk.attn_conn.retention_logit.view(),
+                        next_read_logit: next_rd,
+                        next_norm_w: next_norm,
+                        next_out_f32: scratch.normed.view(),
+                        next_out_fp8: scratch.x_fp8.view(),
+                        next_out_scale_lt: scratch.x_scale_lt.view(),
+                    },
+                )?;
+                mixer_deferred = true;
+                ffn_normed_ready = true;
+                ffn_prequant_ready = ffn_mx8_ok;
+            } else {
+                (next_pre_read, next_prequant) = write_bf16_deferred_or_prefetch(
+                    false,
+                    scratch.mixer_out.view(),
+                    None,
+                    &blk.attn_conn,
+                )?;
+            }
+        } else if caps.wide_fused_rw
             && num_streams == 3
             && d == 3072
             && let Some((next_rd, next_norm)) = next_ffn_rd
@@ -4890,6 +5596,7 @@ fn run_block(
                     cfg.hidden_dim,
                     cfg.clamped_relu2_scale,
                     scratch.normed.view(),
+                    ffn_prequant_ready,
                     scratch,
                     dense_w.mx8_w1.as_ref(),
                     dense_w.mx8_w2.as_ref(),
@@ -4950,20 +5657,29 @@ fn run_block(
                         },
                     )?;
                 }
-                next_pre_read = wide_write_or_prefetch_next(
-                    backend,
-                    caps,
-                    rows,
-                    d,
-                    num_streams,
-                    max_forget,
-                    eps,
-                    scratch.ffn_out.view(),
-                    None,
-                    conn,
-                    next_blk,
-                    scratch,
-                )?;
+                if bf16_streams {
+                    (next_pre_read, next_prequant) = write_bf16_deferred_or_prefetch(
+                        mixer_deferred,
+                        scratch.ffn_out.view(),
+                        None,
+                        conn,
+                    )?;
+                } else {
+                    next_pre_read = wide_write_or_prefetch_next(
+                        backend,
+                        caps,
+                        rows,
+                        d,
+                        num_streams,
+                        max_forget,
+                        eps,
+                        scratch.ffn_out.view(),
+                        None,
+                        conn,
+                        next_blk,
+                        scratch,
+                    )?;
+                }
             }
         }
         FfnWeights::Moe {
@@ -5095,7 +5811,7 @@ fn run_block(
                     )?;
                 }
             } else {
-                run_shortcut_moe(backend, cfg, moe_w, scratch, rows, caps)?;
+                run_shortcut_moe(backend, cfg, moe_w, scratch, rows, caps, ffn_prequant_ready)?;
                 let extra = if let Some((ab_w, ab_rank)) = blk_ablat {
                     ops::abliterate_project_f32(
                         backend,
@@ -5118,25 +5834,34 @@ fn run_block(
                 } else {
                     Some(scratch.ffn_out.view())
                 };
-                next_pre_read = wide_write_or_prefetch_next(
-                    backend,
-                    caps,
-                    rows,
-                    d,
-                    num_streams,
-                    max_forget,
-                    eps,
-                    scratch.moe_routed_out.view(),
-                    extra,
-                    conn,
-                    next_blk,
-                    scratch,
-                )?;
+                if bf16_streams {
+                    (next_pre_read, next_prequant) = write_bf16_deferred_or_prefetch(
+                        mixer_deferred,
+                        scratch.moe_routed_out.view(),
+                        extra,
+                        conn,
+                    )?;
+                } else {
+                    next_pre_read = wide_write_or_prefetch_next(
+                        backend,
+                        caps,
+                        rows,
+                        d,
+                        num_streams,
+                        max_forget,
+                        eps,
+                        scratch.moe_routed_out.view(),
+                        extra,
+                        conn,
+                        next_blk,
+                        scratch,
+                    )?;
+                }
             }
         }
     }
 
-    Ok(next_pre_read)
+    Ok((next_pre_read, next_prequant))
 }
 
 #[expect(
@@ -5154,6 +5879,7 @@ fn run_gdp(
     scratch: &Scratch,
     pass: PassWindow<'_>,
     fused_ww: Option<&WideConnWeights>,
+    prequant_ready: bool,
 ) -> CoreResult<()> {
     let rows = pass.rows;
     let caps = pass.caps;
@@ -5169,7 +5895,17 @@ fn run_gdp(
     if snap_target.is_none()
         && !pass.use_gdp_b1
         && fused_ww.is_none()
-        && try_run_gdp_fused_track_b(backend, cfg, caps, rows, gdp_idx, w, st, scratch)?
+        && try_run_gdp_fused_track_b(
+            backend,
+            cfg,
+            caps,
+            rows,
+            gdp_idx,
+            w,
+            st,
+            scratch,
+            prequant_ready,
+        )?
     {
         return Ok(());
     }
@@ -5213,7 +5949,19 @@ fn run_gdp(
             )?;
         }
     } else if try_gdp_in_mx8_prefill(
-        backend, caps, rows, d, q_dim, k_dim, v_dim, v_out, nh, nb, w, scratch,
+        backend,
+        caps,
+        rows,
+        d,
+        q_dim,
+        k_dim,
+        v_dim,
+        v_out,
+        nh,
+        nb,
+        w,
+        scratch,
+        prequant_ready,
     )? {
         // Done via Track B cuBLASLt MXFP8 + exact 2-pass BF16 decay/beta.
     } else {
@@ -5916,6 +6664,12 @@ fn run_gdp(
     }
 }
 
+#[derive(Clone, Copy)]
+struct SparseMqaOpts<'a> {
+    fused_ww: Option<&'a WideConnWeights>,
+    prequant_ready: bool,
+}
+
 fn run_sparse_mqa(
     backend: &dyn Backend,
     cfg: &NemoChonkConfig,
@@ -5923,8 +6677,12 @@ fn run_sparse_mqa(
     st: &MqaSessionState,
     scratch: &Scratch,
     pass: PassWindow<'_>,
-    fused_ww: Option<&WideConnWeights>,
+    opts: SparseMqaOpts<'_>,
 ) -> CoreResult<()> {
+    let SparseMqaOpts {
+        fused_ww,
+        prequant_ready,
+    } = opts;
     let PassWindow {
         rows,
         pos0,
@@ -5934,6 +6692,7 @@ fn run_sparse_mqa(
         graph_dsa_dpos,
         use_gdp_b1: _,
         gdp_b1_depth: _,
+        stream_mode: _,
         ablat: _,
     } = pass;
     let dsa = cfg.dsa.as_ref().ok_or_else(|| CoreError::ConfigMissing {
@@ -5987,6 +6746,7 @@ fn run_sparse_mqa(
         dsa.head_dim,
         w,
         scratch,
+        prequant_ready,
     )? {
         // Done via Track B cuBLASLt MXFP8 + exact BF16 idx_k.
     } else {
@@ -6232,12 +6992,14 @@ fn run_sparse_mqa(
                 topk: dsa.topk,
                 score_stride: kv_cap,
             },
-            scratch.pos_dev.view(),
-            scratch.idx_q_fp8.view(),
-            scratch.idx_w_scaled.view(),
-            st.idx_k_cache.view(),
-            scores.view(),
-            scratch.idx_topk.view(),
+            &ops::IdxDposViews {
+                pos_dev: scratch.pos_dev.view(),
+                q_fp8: scratch.idx_q_fp8.view(),
+                weights: scratch.idx_w_scaled.view(),
+                k_cache: st.idx_k_cache.view(),
+                scores: scores.view(),
+                topk_out: scratch.idx_topk.view(),
+            },
         )?;
     } else if !use_pos_dev && seq_len_max > dsa.topk {
         let scores = scratch
@@ -6302,79 +7064,110 @@ fn run_sparse_mqa(
             scratch.idx_w_scaled.view(),
         )?;
 
-        let chunk_rows = idx_score_chunk_rows(seq_len_max);
-        let mut done = dsa.topk.saturating_sub(pos0);
-        while done < rows {
-            let cr = (rows - done).min(chunk_rows);
-            let q_off = u64::from(done) * u64::from(dsa.n_heads) * u64::from(dsa.head_dim);
-            let q_len = u64::from(cr) * u64::from(dsa.n_heads) * u64::from(dsa.head_dim);
-            let w_off = u64::from(done) * u64::from(dsa.n_heads) * 4;
-            let w_len = u64::from(cr) * u64::from(dsa.n_heads) * 4;
-            let topk_off = u64::from(done) * u64::from(dsa.topk) * 4;
-            let topk_len = u64::from(cr) * u64::from(dsa.topk) * 4;
-            let c_stride = pos0 + done + cr;
-            let score_args = IdxScoresArgs {
-                rows: cr,
-                n_heads: dsa.n_heads,
-                head_dim: dsa.head_dim,
-                pos0: pos0 + done,
-                score_stride: c_stride,
-            };
-            if caps.prefill_fast && cr >= 16 && dsa.head_dim == 128 && dsa.n_heads <= 16 {
-                ops::idx_scores_tc(
-                    backend,
-                    score_args,
-                    scratch.idx_q_fp8.slice(q_off, q_len)?,
-                    scratch.idx_w_scaled.slice(w_off, w_len)?,
-                    st.idx_k_cache.view(),
-                    scores.view(),
-                )?;
-            } else {
-                ops::idx_scores(
-                    backend,
-                    score_args,
-                    scratch.idx_q_fp8.slice(q_off, q_len)?,
-                    scratch.idx_w_scaled.slice(w_off, w_len)?,
-                    st.idx_k_cache.view(),
-                    scores.view(),
-                )?;
+        if caps.dsa_prefill_v2
+            && rows > 4
+            && dsa.n_heads == 4
+            && dsa.head_dim == 128
+            && dsa.topk == 2048
+            && let (Some(cand), Some(eq_keys), Some(meta)) = (
+                scratch.dsa_pf_cand.as_ref(),
+                scratch.dsa_pf_eq_keys.as_ref(),
+                scratch.dsa_pf_meta.as_ref(),
+            )
+        {
+            ops::dsa_prefill_score_topk_v2(
+                backend,
+                rows,
+                pos0,
+                dsa.topk,
+                &ops::DsaPfViews {
+                    q_fp8: scratch.idx_q_fp8.view(),
+                    weights: scratch.idx_w_scaled.view(),
+                    idx_k_cache: st.idx_k_cache.view(),
+                    score_scratch: scores.view(),
+                    cand_buf: cand.view(),
+                    eq_keys: eq_keys.view(),
+                    meta_buf: meta.view(),
+                    topk_out: scratch.idx_topk.view(),
+                },
+            )?;
+        } else {
+            let chunk_rows = idx_score_chunk_rows(seq_len_max);
+            let mut done = dsa.topk.saturating_sub(pos0);
+            while done < rows {
+                let cr = (rows - done).min(chunk_rows);
+                let q_off = u64::from(done) * u64::from(dsa.n_heads) * u64::from(dsa.head_dim);
+                let q_len = u64::from(cr) * u64::from(dsa.n_heads) * u64::from(dsa.head_dim);
+                let w_off = u64::from(done) * u64::from(dsa.n_heads) * 4;
+                let w_len = u64::from(cr) * u64::from(dsa.n_heads) * 4;
+                let topk_off = u64::from(done) * u64::from(dsa.topk) * 4;
+                let topk_len = u64::from(cr) * u64::from(dsa.topk) * 4;
+                let c_stride = pos0 + done + cr;
+                let score_args = IdxScoresArgs {
+                    rows: cr,
+                    n_heads: dsa.n_heads,
+                    head_dim: dsa.head_dim,
+                    pos0: pos0 + done,
+                    score_stride: c_stride,
+                };
+                if caps.prefill_fast && cr >= 16 && dsa.head_dim == 128 && dsa.n_heads <= 16 {
+                    ops::idx_scores_tc(
+                        backend,
+                        score_args,
+                        scratch.idx_q_fp8.slice(q_off, q_len)?,
+                        scratch.idx_w_scaled.slice(w_off, w_len)?,
+                        st.idx_k_cache.view(),
+                        scores.view(),
+                    )?;
+                } else {
+                    ops::idx_scores(
+                        backend,
+                        score_args,
+                        scratch.idx_q_fp8.slice(q_off, q_len)?,
+                        scratch.idx_w_scaled.slice(w_off, w_len)?,
+                        st.idx_k_cache.view(),
+                        scores.view(),
+                    )?;
+                }
+                let topk_args = IdxTopkArgs {
+                    rows: cr,
+                    pos0: pos0 + done,
+                    score_stride: c_stride,
+                    topk: dsa.topk,
+                };
+                let topk_dst = scratch.idx_topk.slice(topk_off, topk_len)?;
+                if c_stride > IDX_TOPK_MULTIBLOCK_MIN_SEQ {
+                    let hist =
+                        scratch
+                            .idx_mb_hist
+                            .as_ref()
+                            .ok_or_else(|| CoreError::InvalidValue {
+                                key: "idx_mb_hist",
+                                value: "multi-block topk histogram was not allocated".to_owned(),
+                            })?;
+                    let meta =
+                        scratch
+                            .idx_mb_meta
+                            .as_ref()
+                            .ok_or_else(|| CoreError::InvalidValue {
+                                key: "idx_mb_meta",
+                                value: "multi-block topk metadata was not allocated".to_owned(),
+                            })?;
+                    ops::idx_topk_multiblock(
+                        backend,
+                        topk_args,
+                        &IdxTopkMbViews {
+                            scores: scores.view(),
+                            hist: hist.view(),
+                            meta: meta.view(),
+                            topk_out: topk_dst,
+                        },
+                    )?;
+                } else {
+                    ops::idx_topk_select(backend, topk_args, scores.view(), topk_dst)?;
+                }
+                done += cr;
             }
-            let topk_args = IdxTopkArgs {
-                rows: cr,
-                pos0: pos0 + done,
-                score_stride: c_stride,
-                topk: dsa.topk,
-            };
-            let topk_dst = scratch.idx_topk.slice(topk_off, topk_len)?;
-            if c_stride > IDX_TOPK_MULTIBLOCK_MIN_SEQ {
-                let hist = scratch
-                    .idx_mb_hist
-                    .as_ref()
-                    .ok_or_else(|| CoreError::InvalidValue {
-                        key: "idx_mb_hist",
-                        value: "multi-block topk histogram was not allocated".to_owned(),
-                    })?;
-                let meta = scratch
-                    .idx_mb_meta
-                    .as_ref()
-                    .ok_or_else(|| CoreError::InvalidValue {
-                        key: "idx_mb_meta",
-                        value: "multi-block topk metadata was not allocated".to_owned(),
-                    })?;
-                ops::idx_topk_multiblock(
-                    backend,
-                    topk_args,
-                    &IdxTopkMbViews {
-                        scores: scores.view(),
-                        hist: hist.view(),
-                        meta: meta.view(),
-                        topk_out: topk_dst,
-                    },
-                )?;
-            } else {
-                ops::idx_topk_select(backend, topk_args, scores.view(), topk_dst)?;
-            }
-            done += cr;
         }
     }
 
@@ -6406,47 +7199,69 @@ fn run_sparse_mqa(
                 out: scratch.mqa_attn_out.view(),
             },
         )?;
-    } else if caps.mqa_dense_bq3
+    } else if (caps.mqa_dense_bq4 || caps.mqa_dense_bq3)
         && rows > 4
         && seq_len_max <= dsa.topk
         && cfg.n_heads == 16
         && cfg.head_dim == 256
     {
-        ops::mqa_fp8_attn_dense_bq3(
-            backend,
-            MqaAttnArgs {
-                rows,
-                n_heads: cfg.n_heads,
-                head_dim: cfg.head_dim,
-                pos0,
-                topk: dsa.topk,
-                scale,
-            },
-            scratch.mqa_q.view(),
-            st.kv_cache.view(),
-            scratch.mqa_attn_out.view(),
-        )?;
+        let dense_args = MqaAttnArgs {
+            rows,
+            n_heads: cfg.n_heads,
+            head_dim: cfg.head_dim,
+            pos0,
+            topk: dsa.topk,
+            scale,
+        };
+        if caps.mqa_dense_bq4 {
+            ops::mqa_fp8_attn_dense_bq4(
+                backend,
+                dense_args,
+                scratch.mqa_q.view(),
+                st.kv_cache.view(),
+                scratch.mqa_attn_out.view(),
+            )?;
+        } else {
+            ops::mqa_fp8_attn_dense_bq3(
+                backend,
+                dense_args,
+                scratch.mqa_q.view(),
+                st.kv_cache.view(),
+                scratch.mqa_attn_out.view(),
+            )?;
+        }
     } else if caps.mqa_prefill_tc_v2 && rows > 4 && cfg.n_heads == 16 && cfg.head_dim == 256 {
-        let dense_rows = if caps.mqa_dense_bq3 && pos0 < dsa.topk {
+        let dense_rows = if (caps.mqa_dense_bq4 || caps.mqa_dense_bq3) && pos0 < dsa.topk {
             (dsa.topk - pos0).min(rows)
         } else {
             0
         };
         if dense_rows > 0 {
-            ops::mqa_fp8_attn_dense_bq3(
-                backend,
-                MqaAttnArgs {
-                    rows: dense_rows,
-                    n_heads: cfg.n_heads,
-                    head_dim: cfg.head_dim,
-                    pos0,
-                    topk: dsa.topk,
-                    scale,
-                },
-                scratch.mqa_q.view(),
-                st.kv_cache.view(),
-                scratch.mqa_attn_out.view(),
-            )?;
+            let dense_args = MqaAttnArgs {
+                rows: dense_rows,
+                n_heads: cfg.n_heads,
+                head_dim: cfg.head_dim,
+                pos0,
+                topk: dsa.topk,
+                scale,
+            };
+            if caps.mqa_dense_bq4 {
+                ops::mqa_fp8_attn_dense_bq4(
+                    backend,
+                    dense_args,
+                    scratch.mqa_q.view(),
+                    st.kv_cache.view(),
+                    scratch.mqa_attn_out.view(),
+                )?;
+            } else {
+                ops::mqa_fp8_attn_dense_bq3(
+                    backend,
+                    dense_args,
+                    scratch.mqa_q.view(),
+                    st.kv_cache.view(),
+                    scratch.mqa_attn_out.view(),
+                )?;
+            }
         }
         let sparse_rows = rows - dense_rows;
         if sparse_rows > 0 {
@@ -6680,6 +7495,7 @@ fn run_shortcut_moe(
     scratch: &Scratch,
     rows: u32,
     caps: FastCaps,
+    prequant_ready: bool,
 ) -> CoreResult<()> {
     let moe = cfg.moe.as_ref().ok_or_else(|| CoreError::ConfigMissing {
         key: "moe".to_owned(),
@@ -6697,6 +7513,7 @@ fn run_shortcut_moe(
         eh,
         cfg.clamped_relu2_scale,
         scratch.normed.view(),
+        prequant_ready,
         scratch,
         w.mx8_shared_w1.as_ref(),
         w.mx8_shared_w2.as_ref(),
@@ -6884,7 +7701,207 @@ fn run_shortcut_moe(
         in_dim: eh,
         out_dim: ld,
     };
+    let mut did_combine = false;
     if let Some(compacted) = w.bank.compacted()
+        && caps.moe_prefill_qmma_v2
+        && ops::moe_prefill_qmma_enabled()
+        && rows > v8_row_limit(caps)
+        && ld.is_multiple_of(128)
+        && eh <= 4096
+        && eh.is_multiple_of(32)
+        && moe.num_experts <= 512
+    {
+        let p_moe = prefill_prof_enabled() && rows >= 256;
+        let t0 = if p_moe {
+            backend.sync()?;
+            Some(Instant::now())
+        } else {
+            None
+        };
+        let use_bm96 = rows > 2457;
+        let bm_sel = if use_bm96 { 96u32 } else { 64u32 };
+        let total_slots = rows * moe.num_experts_per_tok;
+        let cohort_rows = if total_slots > MOE_PF_COHORT_ROWS + bm_sel {
+            MOE_PF_COHORT_ROWS
+        } else {
+            0u32
+        };
+        let n_cohorts = if cohort_rows > 0 {
+            total_slots.div_ceil(cohort_rows).min(MOE_PF_MAX_COHORTS)
+        } else {
+            1u32
+        };
+        let inter_rows_cap = if cohort_rows > 0 {
+            cohort_rows + bm_sel
+        } else {
+            total_slots.max(1)
+        };
+        ops::quantize_f32_to_mxfp8_perm(
+            backend,
+            rows,
+            ld,
+            scratch.moe_latent_in.view(),
+            scratch.x_fp8.view(),
+            scratch.x_scale_lt.view(),
+        )?;
+        ops::moe_pf_plan_and_scatter(
+            backend,
+            MoePfPlanDesc {
+                total_slots,
+                top_k: moe.num_experts_per_tok,
+                n_experts: moe.num_experts,
+                bm: bm_sel,
+                cohort_rows,
+                n_cohorts,
+            },
+            &MoePfPlanViews {
+                topk_ids: scratch.topk_ids.view(),
+                d_hist: scratch.moe_pf_hist.view(),
+                d_cur: scratch.moe_pf_cur.view(),
+                d_counts: scratch.moe_pf_counts.view(),
+                d_tiles: scratch.moe_pf_tiles.view(),
+                d_cohort_start: scratch.moe_pf_cohort_start.view(),
+                d_cohort_cnt: scratch.moe_pf_cohort_cnt.view(),
+                gather_tok: scratch.moe_sorted_pairs.view(),
+                slot_to_pos: scratch.moe_pf_slot_to_pos.view(),
+            },
+        )?;
+        let act_fp8_bytes = u64::from(inter_rows_cap) * u64::from(eh);
+        let act_scale_off = act_fp8_bytes.next_multiple_of(256);
+        let act_scale_bytes = u64::from(eh.div_ceil(128)) * u64::from(inter_rows_cap) * 4;
+        let inter_ws_bytes = (act_scale_off + act_scale_bytes).next_multiple_of(256);
+        let act_fp8 = scratch.moe_pf_act.slice(0, act_fp8_bytes)?;
+        let act_scale = scratch.moe_pf_act.slice(act_scale_off, act_scale_bytes)?;
+        let l2_persist_env = std::env::var("SHISO_NC_L2_PERSIST").as_deref() == Ok("1");
+        let persist_active =
+            l2_persist_env && cohort_rows > 0 && inter_ws_bytes <= backend.l2_persist_limit_bytes();
+        if persist_active {
+            backend.set_l2_persist_window(scratch.moe_pf_act.slice(0, inter_ws_bytes)?)?;
+        }
+        let max_tiles_global = moe.num_experts.min(total_slots) + total_slots / bm_sel + 1;
+        let w1_ty = if cohort_rows > 0 {
+            max_tiles_global.min((cohort_rows / 48 + 16).max(32))
+        } else {
+            max_tiles_global
+        };
+        let w2_ty = if cohort_rows > 0 {
+            max_tiles_global.min((cohort_rows / 32 + 24).max(48))
+        } else {
+            max_tiles_global
+        };
+        let t1 = if p_moe {
+            backend.sync()?;
+            Some(Instant::now())
+        } else {
+            None
+        };
+        let mut w1_elapsed_s = 0.0f64;
+        let mut w2_elapsed_s = 0.0f64;
+        for cid in 0..n_cohorts {
+            let tw1 = if p_moe { Some(Instant::now()) } else { None };
+            ops::moe_mxfp4_w1_qmma_2x4(
+                backend,
+                MoeW1Qmma2x4Args {
+                    rows,
+                    top_k: moe.num_experts_per_tok,
+                    in_dim: ld,
+                    max_out_dim: eh,
+                    inter_rows_cap,
+                    cohort_idx: cid,
+                    use_cohort: u32::from(cohort_rows > 0),
+                    clamp_scale: cfg.clamped_relu2_scale,
+                },
+                compacted.max_live,
+                w1_ty,
+                use_bm96,
+                &MoeW1Qmma2x4Views {
+                    x_fp8_perm: scratch.x_fp8.view(),
+                    x_scale: scratch.x_scale_lt.view(),
+                    w1_compact: compacted.w1_compact.view(),
+                    s1_compact: compacted.s1_compact.view(),
+                    meta: compacted.meta.view(),
+                    gather_tok: scratch.moe_sorted_pairs.view(),
+                    tiles: scratch.moe_pf_tiles.view(),
+                    d_counts: scratch.moe_pf_counts.view(),
+                    d_cohort_start: scratch.moe_pf_cohort_start.view(),
+                    d_cohort_cnt: scratch.moe_pf_cohort_cnt.view(),
+                    act_fp8,
+                    act_scale,
+                    tile_col_mask: scratch.moe_pf_tile_mask.view(),
+                },
+            )?;
+            let tw2 = if let Some(t_start) = tw1 {
+                backend.sync()?;
+                w1_elapsed_s += t_start.elapsed().as_secs_f64();
+                Some(Instant::now())
+            } else {
+                None
+            };
+            ops::moe_mxfp4_w2_qmma_bn128(
+                backend,
+                MoeW2QmmaBn128Args {
+                    rows,
+                    top_k: moe.num_experts_per_tok,
+                    max_in_dim: eh,
+                    out_dim: ld,
+                    orig_k_blocks: eh / 32,
+                    inter_rows_cap,
+                    cohort_idx: cid,
+                    use_cohort: u32::from(cohort_rows > 0),
+                },
+                w2_ty,
+                use_bm96,
+                &MoeW2QmmaBn128Views {
+                    act_fp8,
+                    act_scale,
+                    tile_col_mask: scratch.moe_pf_tile_mask.view(),
+                    w2_col: compacted.w2_col.view(),
+                    s2_blk: compacted.s2_blk.view(),
+                    live_blk_idx: compacted.live_blk_idx.view(),
+                    meta: compacted.meta.view(),
+                    tiles: scratch.moe_pf_tiles.view(),
+                    d_counts: scratch.moe_pf_counts.view(),
+                    d_cohort_start: scratch.moe_pf_cohort_start.view(),
+                    d_cohort_cnt: scratch.moe_pf_cohort_cnt.view(),
+                    o_grouped_bf16: scratch.moe_w2_slots.view(),
+                },
+            )?;
+            if let Some(t_start) = tw2 {
+                backend.sync()?;
+                w2_elapsed_s += t_start.elapsed().as_secs_f64();
+            }
+        }
+        if persist_active {
+            backend.reset_l2_persist_window()?;
+        }
+        ops::moe_combine_grouped_bf16_vec8(
+            backend,
+            MoeCombineBf16Args {
+                rows,
+                top_k: moe.num_experts_per_tok,
+                dim: ld,
+                _pad: 0,
+            },
+            scratch.moe_w2_slots.view(),
+            scratch.moe_pf_slot_to_pos.view(),
+            scratch.topk_weights.view(),
+            scratch.moe_latent_out.view(),
+        )?;
+        did_combine = true;
+        if let (Some(ta), Some(tb)) = (t0, t1) {
+            backend.sync()?;
+            tracing::info!(
+                rows,
+                n_cohorts,
+                bm = bm_sel,
+                persist_l2 = persist_active,
+                qplan_ms = format_args!("{:.2}", tb.duration_since(ta).as_secs_f64() * 1000.0),
+                w1_qmma_ms = format_args!("{:.2}", w1_elapsed_s * 1000.0),
+                w2_qmma_ms = format_args!("{:.2}", w2_elapsed_s * 1000.0),
+                "NC_MOE_QMMA_V2_BLK"
+            );
+        }
+    } else if let Some(compacted) = w.bank.compacted()
         && caps.moe_prefill_qmma
         && ops::moe_prefill_qmma_enabled()
         && rows > v8_row_limit(caps)
@@ -6893,9 +7910,14 @@ fn run_shortcut_moe(
         && eh.is_multiple_of(32)
     {
         let p_moe = prefill_prof_enabled() && rows >= 256;
-        let t0 = if p_moe { backend.sync()?; Some(Instant::now()) } else { None };
-        let use_bm96 = rows > 2457
-            && std::env::var("SHISO_NC_MOE_BM96").ok().as_deref() == Some("1");
+        let t0 = if p_moe {
+            backend.sync()?;
+            Some(Instant::now())
+        } else {
+            None
+        };
+        let use_bm96 =
+            rows > 2457 && std::env::var("SHISO_NC_MOE_BM96").ok().as_deref() == Some("1");
         let group_rows = if use_bm96 { 96 } else { MOE_PREFILL_GROUP_ROWS };
         let total_pairs = rows * moe.num_experts_per_tok;
         let max_items = total_pairs
@@ -6928,7 +7950,12 @@ fn run_shortcut_moe(
         let act_scale_bytes = u64::from(total_pairs) * u64::from(eh / 32);
         let act_fp8 = scratch.moe_act.slice(0, act_fp8_bytes)?;
         let act_scale = scratch.moe_act.slice(act_scale_off, act_scale_bytes)?;
-        let t1 = if p_moe { backend.sync()?; Some(Instant::now()) } else { None };
+        let t1 = if p_moe {
+            backend.sync()?;
+            Some(Instant::now())
+        } else {
+            None
+        };
         ops::moe_mxfp4_w1_qmma_grouped(
             backend,
             MoeW1TcArgs {
@@ -6955,7 +7982,12 @@ fn run_shortcut_moe(
                 tile_col_mask: scratch.moe_act_mask.view(),
             },
         )?;
-        let t2 = if p_moe { backend.sync()?; Some(Instant::now()) } else { None };
+        let t2 = if p_moe {
+            backend.sync()?;
+            Some(Instant::now())
+        } else {
+            None
+        };
         ops::moe_mxfp4_w2_qmma_grouped(
             backend,
             MoeW2TcArgs {
@@ -6998,7 +8030,12 @@ fn run_shortcut_moe(
         && ld.is_multiple_of(32)
     {
         let p_moe = prefill_prof_enabled() && rows >= 256;
-        let t0 = if p_moe { backend.sync()?; Some(Instant::now()) } else { None };
+        let t0 = if p_moe {
+            backend.sync()?;
+            Some(Instant::now())
+        } else {
+            None
+        };
         let total_pairs = rows * moe.num_experts_per_tok;
         let max_items = total_pairs
             .min(moe.num_experts + total_pairs / MOE_PREFILL_GROUP_ROWS)
@@ -7023,7 +8060,12 @@ fn run_shortcut_moe(
             scratch.moe_work_items.view(),
             scratch.moe_num_items.view(),
         )?;
-        let t1 = if p_moe { backend.sync()?; Some(Instant::now()) } else { None };
+        let t1 = if p_moe {
+            backend.sync()?;
+            Some(Instant::now())
+        } else {
+            None
+        };
         ops::moe_mxfp4_w1_tc_grouped(
             backend,
             MoeW1TcArgs {
@@ -7046,7 +8088,12 @@ fn run_shortcut_moe(
                 act_bf16: scratch.moe_act.view(),
             },
         )?;
-        let t2 = if p_moe { backend.sync()?; Some(Instant::now()) } else { None };
+        let t2 = if p_moe {
+            backend.sync()?;
+            Some(Instant::now())
+        } else {
+            None
+        };
         ops::moe_mxfp4_w2_tc_grouped(
             backend,
             MoeW2TcArgs {
@@ -7221,13 +8268,15 @@ fn run_shortcut_moe(
     }
 
     // 4. Deterministic top-k reduction -> latent RMSNorm -> latent up projection.
-    ops::moe_reduce_topk(
-        backend,
-        w2_args,
-        scratch.moe_w2_slots.view(),
-        scratch.topk_weights.view(),
-        scratch.moe_latent_out.view(),
-    )?;
+    if !did_combine {
+        ops::moe_reduce_topk(
+            backend,
+            w2_args,
+            scratch.moe_w2_slots.view(),
+            scratch.topk_weights.view(),
+            scratch.moe_latent_out.view(),
+        )?;
+    }
     ops::rmsnorm_bf16(
         backend,
         NormArgs {
@@ -7342,6 +8391,220 @@ fn run_shortcut_moe_routed_from_latent(
     )
 }
 
+/// Whether Phase 4 split MoE decode is enabled (default `true`; opt-out `SHISO_NC_DISABLE_SPLIT_MOE=1`).
+fn moe_split_dec_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("SHISO_NC_DISABLE_SPLIT_MOE").as_deref() != Ok("1"))
+}
+
+/// Runs the Phase 4 split MoE routed path (`Bf16P12 gate+down -> route -> plan_dedup_tiles ->
+/// w1_n768_2np -> w2_lean128 -> routed_expert_norm -> Bf16P12 up_proj`) entirely on the
+/// MoE side stream into `scratch.moe_routed_out`. Uses buffers 100% disjoint from mixer & shared expert.
+///
+/// Inside captured CUDA graphs, keeps glue/P12 and `W1` (`rows >= 15`) at high priority while
+/// marking `W2` (and `W1` for `rows < 15`) low priority so `W2` never starves main-stream
+/// mixer epilogue or shared expert projections.
+fn run_shortcut_moe_routed_split_dec(
+    backend: &dyn Backend,
+    cfg: &NemoChonkConfig,
+    caps: FastCaps,
+    w: &MoeFfnWeights,
+    scratch: &Scratch,
+    rows: u32,
+) -> CoreResult<()> {
+    let moe = cfg.moe.as_ref().ok_or_else(|| CoreError::ConfigMissing {
+        key: "moe".to_owned(),
+    })?;
+    let compacted = w.bank.compacted().ok_or(CoreError::Unsupported {
+        what: "compacted MXFP4 bank",
+        backend: "nemochonk",
+    })?;
+    let w1_sc2 = compacted
+        .w1_sc2_u64
+        .as_ref()
+        .ok_or(CoreError::Unsupported {
+            what: "w1_sc2_u64 packed scales",
+            backend: "nemochonk",
+        })?;
+    let d = cfg.dim;
+    let eh = moe.expert_hidden_dim;
+    let ld = moe.expert_latent_dim;
+    let top_k = moe.num_experts_per_tok;
+    let max_tiles = (rows * top_k).clamp(1, 256);
+
+    backend.set_branch_priority_high(true);
+    if caps.bf16_p12
+        && let (Some(pg), Some(pd)) = (w.p12_gate.as_ref(), w.p12_down.as_ref())
+    {
+        ops::bf16_p12_soa_tc_dual(
+            backend,
+            rows,
+            moe.num_experts,
+            ld,
+            &Bf16P12DualViews {
+                x: scratch.shortcut_normed.view(),
+                wg_tiles: pg.tiles.view(),
+                wg_meta: pg.meta.view(),
+                wg_fb: w.gate_down_slice(0)?,
+                yg: scratch.router_logits.view(),
+                wd_tiles: pd.tiles.view(),
+                wd_meta: pd.meta.view(),
+                wd_fb: w.gate_down_slice(1)?,
+                yd: scratch.moe_latent_in.view(),
+            },
+        )?;
+    } else {
+        ops::linear_bf16_split2(
+            backend,
+            LinearSplit2Args {
+                rows,
+                in_dim: d,
+                d0: moe.num_experts,
+                d1: ld,
+            },
+            scratch.shortcut_normed.view(),
+            w.w_gate_down.view(),
+            scratch.router_logits.view(),
+            scratch.moe_latent_in.view(),
+        )?;
+    }
+
+    ops::moe_route_sigmoid_bias(
+        backend,
+        MoeRouteArgs {
+            rows,
+            n_experts: moe.num_experts,
+            top_k,
+            routed_scale: moe.routed_scale,
+        },
+        scratch.router_logits.view(),
+        w.router_biases.view(),
+        scratch.topk_ids.view(),
+        scratch.topk_weights.view(),
+    )?;
+
+    let d_num_uniq = scratch.moe_dec_meta.slice(0, 256)?;
+    let uniq_ids = scratch.moe_dec_meta.slice(256, 1024)?;
+    let uniq_offs = scratch.moe_dec_meta.slice(1280, 1024)?;
+    let uniq_cnts = scratch.moe_dec_meta.slice(2304, 1024)?;
+    let d_num_tiles = scratch.moe_dec_meta.slice(3328, 256)?;
+    let tile_ids = scratch.moe_dec_meta.slice(3584, 1024)?;
+    let tile_offs = scratch.moe_dec_meta.slice(4608, 1024)?;
+    let tile_cnts = scratch.moe_dec_meta.slice(5632, 1024)?;
+    let gather_tok = scratch.moe_dec_meta.slice(6656, 1024)?;
+    let gather_wt = scratch.moe_dec_meta.slice(7680, 1024)?;
+
+    let split_args = MoeSplitDecArgs {
+        rows,
+        top_k,
+        n_experts: moe.num_experts,
+        hidden_dim: eh,
+        latent_dim: ld,
+        split_k: 8,
+        max_tiles,
+        clamp_scale: cfg.clamped_relu2_scale,
+    };
+    ops::moe_plan_dedup_tiles(
+        backend,
+        split_args,
+        &MoePlanDedupViews {
+            topk_ids: scratch.topk_ids.view(),
+            topk_weights: scratch.topk_weights.view(),
+            d_num_uniq,
+            uniq_ids,
+            uniq_offs,
+            uniq_cnts,
+            d_num_tiles,
+            tile_ids,
+            tile_offs,
+            tile_cnts,
+            gather_tok,
+            gather_wt,
+            out_accum_f32: scratch.moe_latent_out.view(),
+        },
+    )?;
+
+    backend.set_branch_priority_high(rows >= 15);
+    ops::moe_w1_n768_2np(
+        backend,
+        split_args,
+        &MoeW1N768Views {
+            x_latent_f32: scratch.moe_latent_in.view(),
+            d_num_uniq,
+            uniq_ids,
+            uniq_offs,
+            uniq_cnts,
+            gather_tok,
+            w1_data: compacted.w1_compact.view(),
+            s1_compact: compacted.s1_compact.view(),
+            w1_sc2_u64: w1_sc2.view(),
+            inter_out: scratch.moe_dec_inter.view(),
+            act_mask_u8: scratch.moe_dec_mask.view(),
+        },
+    )?;
+
+    backend.set_branch_priority_high(false);
+    ops::moe_w2_lean128(
+        backend,
+        split_args,
+        &MoeW2Lean128Views {
+            inter_in: scratch.moe_dec_inter.view(),
+            act_mask: scratch.moe_dec_mask.view(),
+            d_num_tiles,
+            tile_ids,
+            tile_offs,
+            tile_cnts,
+            gather_tok,
+            gather_wt,
+            w2_col: compacted.w2_col.view(),
+            s2_blk: compacted.s2_blk.view(),
+            w2_sc4_pk: compacted.w2_sc4_pk.as_ref().map(DeviceBuffer::view),
+            w2_sc4_meta: compacted.w2_sc4_meta.as_ref().map(DeviceBuffer::view),
+            out_accum_f32: scratch.moe_latent_out.view(),
+        },
+    )?;
+
+    backend.set_branch_priority_high(true);
+    ops::rmsnorm_bf16(
+        backend,
+        NormArgs {
+            rows,
+            dim: ld,
+            eps: cfg.norm_eps,
+        },
+        scratch.moe_latent_out.view(),
+        w.routed_expert_norm.view(),
+        scratch.moe_latent_normed.view(),
+    )?;
+    let up_res = if caps.bf16_p12
+        && let Some(pu) = w.p12_up.as_ref()
+    {
+        ops::bf16_p12_soa_tc_k768(
+            backend,
+            rows,
+            d,
+            scratch.moe_latent_normed.view(),
+            pu,
+            w.up_proj.view(),
+            scratch.moe_routed_out.view(),
+        )
+    } else {
+        ops::linear_bf16_v8(
+            backend,
+            LinearArgs {
+                rows,
+                in_dim: ld,
+                out_dim: d,
+            },
+            scratch.moe_latent_normed.view(),
+            w.up_proj.view(),
+            scratch.moe_routed_out.view(),
+        )
+    };
+    backend.set_branch_priority_high(false);
+    up_res
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal batched block helper forwards borrowed model components across 40 hybrid blocks"
@@ -7355,42 +8618,82 @@ fn run_block_batched(
     scratch: &Scratch,
     gdp_snaps: Option<&GdpVerifySnapshots>,
     ctx: BatchedPassCtx<'_>,
-) -> CoreResult<()> {
+    pre_read_ready: bool,
+    next_blk: Option<&BlockWeights>,
+) -> CoreResult<bool> {
     let rows = ctx.total_rows;
     let caps = ctx.caps;
     let d = cfg.dim;
     let num_streams = cfg.wide_residual.num_residuals;
     let max_forget = cfg.wide_residual.max_forget;
     let eps = cfg.norm_eps;
+    let mut mixer_normed_ready = pre_read_ready;
+    let mut next_pre_read = false;
 
     let mut forked_moe_side = false;
+    let mut routed_up_done = false;
     if let FfnWeights::Moe { weights: moe_w, .. } = &blk.ffn {
-        ops::wide_read_rmsnorm_bf16(
-            backend,
-            WideReadArgs {
-                rows,
-                hidden: d,
-                num_streams,
-                eps,
-            },
-            scratch.streams.view(),
-            moe_w.shortcut_read_logit.view(),
-            moe_w.shortcut_pre_norm.view(),
-            scratch.shortcut_normed.view(),
-        )?;
+        if !pre_read_ready {
+            if caps.wide_fused_rw && num_streams == 3 && d == 3072 {
+                ops::wide_read_dual_rmsnorm_bf16(
+                    backend,
+                    WideReadArgs {
+                        rows,
+                        hidden: d,
+                        num_streams,
+                        eps,
+                    },
+                    scratch.streams.view(),
+                    moe_w.shortcut_read_logit.view(),
+                    moe_w.shortcut_pre_norm.view(),
+                    scratch.shortcut_normed.view(),
+                    blk.attn_conn.read_logit.view(),
+                    blk.attn_norm.view(),
+                    scratch.normed.view(),
+                )?;
+                mixer_normed_ready = true;
+            } else {
+                ops::wide_read_rmsnorm_bf16(
+                    backend,
+                    WideReadArgs {
+                        rows,
+                        hidden: d,
+                        num_streams,
+                        eps,
+                    },
+                    scratch.streams.view(),
+                    moe_w.shortcut_read_logit.view(),
+                    moe_w.shortcut_pre_norm.view(),
+                    scratch.shortcut_normed.view(),
+                )?;
+            }
+        }
         let v8_lim = v8_row_limit(caps);
-        if caps.fused_mega
-            && moe_w.bank.compacted().is_some()
+        if let Some(compacted) = moe_w.bank.compacted()
             && let Some(moe) = &cfg.moe
             && moe.expert_latent_dim <= 768
             && moe.expert_latent_dim.is_multiple_of(32)
         {
-            if rows <= v8_lim && caps.linear_v8 {
+            let use_split_dec = moe_split_dec_enabled()
+                && caps.moe_split_dec
+                && (2..=32).contains(&rows)
+                && compacted.w1_sc2_u64.is_some()
+                && moe.num_experts <= 512
+                && moe.expert_hidden_dim == 4096
+                && moe.expert_latent_dim == 768
+                && rows * moe.num_experts_per_tok <= 256;
+            if use_split_dec {
+                backend.fork()?;
+                run_shortcut_moe_routed_split_dec(backend, cfg, caps, moe_w, scratch, rows)?;
+                backend.resume()?;
+                forked_moe_side = true;
+                routed_up_done = true;
+            } else if caps.fused_mega && rows <= v8_lim && caps.linear_v8 {
                 backend.fork()?;
                 run_shortcut_moe_routed_fused(backend, cfg, moe_w, scratch, rows)?;
                 backend.resume()?;
                 forked_moe_side = true;
-            } else if rows <= 32 {
+            } else if caps.fused_mega && rows <= 32 {
                 // Compute router (exact FP32) and latent down_proj (cuBLAS 1x weight read)
                 // on the main stream, then overlap fused MXFP4 W1+ReLU²+W2 on the side stream.
                 ops::linear_bf16_direct(
@@ -7424,19 +8727,21 @@ fn run_block_batched(
         }
     }
 
-    ops::wide_read_rmsnorm_bf16(
-        backend,
-        WideReadArgs {
-            rows,
-            hidden: d,
-            num_streams,
-            eps,
-        },
-        scratch.streams.view(),
-        blk.attn_conn.read_logit.view(),
-        blk.attn_norm.view(),
-        scratch.normed.view(),
-    )?;
+    if !mixer_normed_ready {
+        ops::wide_read_rmsnorm_bf16(
+            backend,
+            WideReadArgs {
+                rows,
+                hidden: d,
+                num_streams,
+                eps,
+            },
+            scratch.streams.view(),
+            blk.attn_conn.read_logit.view(),
+            blk.attn_norm.view(),
+            scratch.normed.view(),
+        )?;
+    }
 
     let blk_ablat = ctx
         .ablat
@@ -7587,6 +8892,7 @@ fn run_block_batched(
                     cfg.hidden_dim,
                     cfg.clamped_relu2_scale,
                     scratch.normed.view(),
+                    false,
                     scratch,
                     dense_w.mx8_w1.as_ref(),
                     dense_w.mx8_w2.as_ref(),
@@ -7737,47 +9043,7 @@ fn run_block_batched(
                     scratch.ffn_out.view(),
                 )?;
                 backend.join()?;
-                ops::rmsnorm_bf16(
-                    backend,
-                    NormArgs { rows, dim: ld, eps },
-                    scratch.moe_latent_out.view(),
-                    moe_w.routed_expert_norm.view(),
-                    scratch.moe_latent_normed.view(),
-                )?;
-                if rows <= v8_lim && caps.fused_mega && blk_ablat.is_none() {
-                    ops::linear_bf16_v8_wide_write(
-                        backend,
-                        LinearWideWriteArgs {
-                            rows,
-                            in_dim: ld,
-                            out_dim: d,
-                            num_streams,
-                            has_extra: 1,
-                            max_forget,
-                        },
-                        &LinearWideWriteViews {
-                            x: scratch.moe_latent_normed.view(),
-                            w: moe_w.up_proj.view(),
-                            streams: scratch.streams.view(),
-                            extra_update: Some(scratch.ffn_out.view()),
-                            write_logit: conn.write_logit.view(),
-                            retention_logit: conn.retention_logit.view(),
-                        },
-                    )?;
-                } else {
-                    fast_linear(
-                        backend,
-                        caps,
-                        LinearArgs {
-                            rows,
-                            in_dim: ld,
-                            out_dim: d,
-                        },
-                        scratch.moe_latent_normed.view(),
-                        scratch.x_bf16.view(),
-                        moe_w.up_proj.view(),
-                        scratch.moe_routed_out.view(),
-                    )?;
+                if routed_up_done {
                     let extra = if let Some((ab_w, ab_rank)) = blk_ablat {
                         ops::abliterate_project_f32(
                             backend,
@@ -7800,23 +9066,102 @@ fn run_block_batched(
                     } else {
                         Some(scratch.ffn_out.view())
                     };
-                    ops::wide_write_f32(
+                    next_pre_read = wide_write_or_prefetch_next(
                         backend,
+                        caps,
                         rows,
                         d,
                         num_streams,
                         max_forget,
-                        &WideWriteViews {
-                            streams: scratch.streams.view(),
-                            update: scratch.moe_routed_out.view(),
-                            extra_update: extra,
-                            write_logit: conn.write_logit.view(),
-                            retention_logit: conn.retention_logit.view(),
-                        },
+                        eps,
+                        scratch.moe_routed_out.view(),
+                        extra,
+                        conn,
+                        next_blk,
+                        scratch,
                     )?;
+                } else {
+                    ops::rmsnorm_bf16(
+                        backend,
+                        NormArgs { rows, dim: ld, eps },
+                        scratch.moe_latent_out.view(),
+                        moe_w.routed_expert_norm.view(),
+                        scratch.moe_latent_normed.view(),
+                    )?;
+                    if rows <= v8_lim && caps.fused_mega && blk_ablat.is_none() {
+                        ops::linear_bf16_v8_wide_write(
+                            backend,
+                            LinearWideWriteArgs {
+                                rows,
+                                in_dim: ld,
+                                out_dim: d,
+                                num_streams,
+                                has_extra: 1,
+                                max_forget,
+                            },
+                            &LinearWideWriteViews {
+                                x: scratch.moe_latent_normed.view(),
+                                w: moe_w.up_proj.view(),
+                                streams: scratch.streams.view(),
+                                extra_update: Some(scratch.ffn_out.view()),
+                                write_logit: conn.write_logit.view(),
+                                retention_logit: conn.retention_logit.view(),
+                            },
+                        )?;
+                    } else {
+                        fast_linear(
+                            backend,
+                            caps,
+                            LinearArgs {
+                                rows,
+                                in_dim: ld,
+                                out_dim: d,
+                            },
+                            scratch.moe_latent_normed.view(),
+                            scratch.x_bf16.view(),
+                            moe_w.up_proj.view(),
+                            scratch.moe_routed_out.view(),
+                        )?;
+                        let extra = if let Some((ab_w, ab_rank)) = blk_ablat {
+                            ops::abliterate_project_f32(
+                                backend,
+                                AbliterateProjectArgs {
+                                    rows,
+                                    dim: d,
+                                    rank: ab_rank,
+                                    has_extra: 1,
+                                    has_mask,
+                                },
+                                &AbliterateProjectViews {
+                                    y: scratch.moe_routed_out.view(),
+                                    extra: Some(scratch.ffn_out.view()),
+                                    basis: ab_w.basis.view(),
+                                    strength: ab_w.strength.view(),
+                                    row_mask: ablat_mask,
+                                },
+                            )?;
+                            None
+                        } else {
+                            Some(scratch.ffn_out.view())
+                        };
+                        next_pre_read = wide_write_or_prefetch_next(
+                            backend,
+                            caps,
+                            rows,
+                            d,
+                            num_streams,
+                            max_forget,
+                            eps,
+                            scratch.moe_routed_out.view(),
+                            extra,
+                            conn,
+                            next_blk,
+                            scratch,
+                        )?;
+                    }
                 }
             } else {
-                run_shortcut_moe(backend, cfg, moe_w, scratch, rows, caps)?;
+                run_shortcut_moe(backend, cfg, moe_w, scratch, rows, caps, false)?;
                 let extra = if let Some((ab_w, ab_rank)) = blk_ablat {
                     ops::abliterate_project_f32(
                         backend,
@@ -7839,24 +9184,24 @@ fn run_block_batched(
                 } else {
                     Some(scratch.ffn_out.view())
                 };
-                ops::wide_write_f32(
+                next_pre_read = wide_write_or_prefetch_next(
                     backend,
+                    caps,
                     rows,
                     d,
                     num_streams,
                     max_forget,
-                    &WideWriteViews {
-                        streams: scratch.streams.view(),
-                        update: scratch.moe_routed_out.view(),
-                        extra_update: extra,
-                        write_logit: conn.write_logit.view(),
-                        retention_logit: conn.retention_logit.view(),
-                    },
+                    eps,
+                    scratch.moe_routed_out.view(),
+                    extra,
+                    conn,
+                    next_blk,
+                    scratch,
                 )?;
             }
         }
     }
-    Ok(())
+    Ok(next_pre_read)
 }
 
 #[expect(
@@ -7923,7 +9268,7 @@ fn run_gdp_batched(
             )?;
         }
     } else if try_gdp_in_mx8_prefill(
-        backend, caps, rows, d, q_dim, k_dim, v_dim, v_out, nh, nb, w, scratch,
+        backend, caps, rows, d, q_dim, k_dim, v_dim, v_out, nh, nb, w, scratch, false,
     )? {
         // Done via Track B cuBLASLt MXFP8 + exact 2-pass BF16 decay/beta.
     } else {
@@ -8458,6 +9803,7 @@ fn run_sparse_mqa_batched(
         dsa.head_dim,
         w,
         scratch,
+        false,
     )? {
         // Done via Track B cuBLASLt MXFP8 + exact BF16 idx_k.
     } else {
@@ -8768,23 +10114,7 @@ fn run_sparse_mqa_batched(
     }
 
     let scale = (cfg.head_dim as f32).powf(-0.5);
-    if caps.prefill_fast && rows > 4 && cfg.head_dim == 256 && cfg.n_heads == 16 {
-        ops::mqa_fp8_attn_tc_batch(
-            backend,
-            MqaAttnBatchArgs {
-                rows,
-                n_heads: cfg.n_heads,
-                head_dim: cfg.head_dim,
-                topk: dsa.topk,
-                scale,
-            },
-            row_meta,
-            scratch.mqa_q.view(),
-            kv_ptrs,
-            scratch.idx_topk.view(),
-            scratch.mqa_attn_out.view(),
-        )?;
-    } else if caps.mqa_sharedkv && rows <= 4 && cfg.head_dim == 256 && cfg.n_heads <= 16 {
+    if caps.mqa_sharedkv && rows <= 32 && cfg.head_dim == 256 && cfg.n_heads <= 16 {
         ops::mqa_sharedkv_splitk(
             backend,
             MqaSharedKvArgs {
@@ -8807,6 +10137,22 @@ fn run_sparse_mqa_batched(
                 partial_ml: scratch.mqa_splitk_ml.view(),
                 out: scratch.mqa_attn_out.view(),
             },
+        )?;
+    } else if caps.prefill_fast && rows > 4 && cfg.head_dim == 256 && cfg.n_heads == 16 {
+        ops::mqa_fp8_attn_tc_batch(
+            backend,
+            MqaAttnBatchArgs {
+                rows,
+                n_heads: cfg.n_heads,
+                head_dim: cfg.head_dim,
+                topk: dsa.topk,
+                scale,
+            },
+            row_meta,
+            scratch.mqa_q.view(),
+            kv_ptrs,
+            scratch.idx_topk.view(),
+            scratch.mqa_attn_out.view(),
         )?;
     } else if cfg.head_dim == 256 && cfg.n_heads <= 16 {
         ops::mqa_fp8_attn_sharedkv_batch(
@@ -9322,7 +10668,7 @@ impl NemoChonkModel {
         while done < total {
             let next_b = boundaries.iter().copied().find(|&b| b > done);
             let limit = next_b.unwrap_or(total);
-            let take = (limit - done).min(MAX_PASS_ROWS as usize);
+            let take = choose_prefill_chunk(limit - done);
             let end = done + take;
             let at_end = end == total;
             let mode = if need_logits && at_end {
@@ -9626,6 +10972,17 @@ impl NemoChonkModel {
         boundary: CommitBoundary,
         logits_src: LogitsSource,
     ) -> CoreResult<()> {
+        if boundary == CommitBoundary::Step {
+            let sess = self
+                .sessions
+                .get(&session)
+                .ok_or(CoreError::UnknownSession(session))?;
+            let crossed_page = sess.pos / PAGE_TOKENS > sess.synced_pos / PAGE_TOKENS;
+            let periodic = sess.pos > 0 && sess.pos.is_multiple_of(PERIODIC_CKPT_ROWS);
+            if !crossed_page && !periodic {
+                return Ok(());
+            }
+        }
         self.sync_session_pages(session)?;
         let now = self.now_secs();
         let (q, synced, scoring, keyed_at, resumed_at, can_admit_periodic) = {
@@ -9635,11 +10992,11 @@ impl NemoChonkModel {
                 .ok_or(CoreError::UnknownSession(session))?;
             let q = sess.pos;
             let periodic =
-                boundary == CommitBoundary::Step && q > 0 && q.is_multiple_of(MAX_PASS_ROWS);
+                boundary == CommitBoundary::Step && q > 0 && q.is_multiple_of(PERIODIC_CKPT_ROWS);
             let periodic_ok = periodic
                 && sess.frontier.as_ref().is_some_and(|fr| {
                     self.cache
-                        .next_admission(fr, &sess.cache_path, &[], MAX_PASS_ROWS)
+                        .next_admission(fr, &sess.cache_path, &[], PERIODIC_CKPT_ROWS)
                         == Some(q)
                 });
             (
@@ -10105,7 +11462,7 @@ impl MediaModel for NemoChonkModel {
         while done < total {
             let next_b = boundaries.iter().copied().find(|&b| b > done);
             let limit = next_b.unwrap_or(total);
-            let take = (limit - done).min(MAX_PASS_ROWS as usize);
+            let take = choose_prefill_chunk(limit - done);
             let pass = u32::try_from(take).unwrap_or(MAX_PASS_ROWS);
             let end = done + take;
             let raw_ids: Vec<u32> = tokens[done..end].iter().map(|t| t.get()).collect();
@@ -10146,7 +11503,7 @@ impl MediaModel for NemoChonkModel {
             } else {
                 ForwardMode::PrefillNoLogits
             };
-            self.forward_already_embedded(session, pass, mode)?;
+            self.forward_already_embedded(session, pass, mode, false)?;
             self.append_session_tokens(session, &tokens[done..end])?;
             if at_end {
                 self.commit_session_span(
@@ -10201,7 +11558,7 @@ impl Speculating for NemoChonkModel {
                 .config
                 .dsa
                 .as_ref()
-                .is_none_or(|dsa| pos0 + depth + 1 <= dsa.topk);
+                .is_none_or(|dsa| pos0 + depth < dsa.topk);
             self.step_prof
                 .begin_step("speculate_greedy", 1, fits_topk && step_prof_level() < 2);
         }
@@ -10330,7 +11687,7 @@ impl Speculating for NemoChonkModel {
             }
         }
 
-        self.commit_verified_prefix(session, pos0, first, &drafts, accepted)?;
+        self.commit_verified_prefix(session, pos0, first, &drafts, accepted, 0)?;
         if prof {
             self.step_prof
                 .finish_step(u64::from(accepted), drafts.len() as u64);
@@ -10373,7 +11730,7 @@ impl Speculating for NemoChonkModel {
                 .config
                 .dsa
                 .as_ref()
-                .is_none_or(|dsa| pos0 + depth + 1 <= dsa.topk);
+                .is_none_or(|dsa| pos0 + depth < dsa.topk);
             let tag = if hint.sampling.is_greedy() {
                 "verify_greedy"
             } else {
@@ -10600,6 +11957,7 @@ impl Speculating for NemoChonkModel {
             pending.first,
             &pending.drafts,
             accepted,
+            0,
         )?;
         if step_prof_level() >= 1 {
             let drafted = pending.drafts.len() as u64;
@@ -10735,6 +12093,7 @@ impl Speculating for NemoChonkModel {
                 row_start: row_starts[s_idx],
                 first: steps[s_idx].1,
                 drafts,
+                drafted_steps: 0,
             });
             accepted_counts.push(accepted);
         }
@@ -10782,11 +12141,18 @@ impl Speculating for NemoChonkModel {
         self.verify_sessions(steps, Some(positions))
     }
 
+    /// Runs the fused on-GPU PCA MTP draft + block-verify path across `steps`.
+    /// Returns `None` when the batch is ineligible (no MTP/PCA head, duplicate sessions,
+    /// or unsupported backend capabilities) so the caller falls back to the host path.
     fn speculate_sampled_batch(
         &mut self,
         steps: &[BlockStep<'_>],
         positions: &[u32],
     ) -> CoreResult<Option<Vec<Speculated>>> {
+        static DRAFT_TEMP_SCALE: OnceLock<f32> = OnceLock::new();
+        static USE_BLOCK_VERIFY: OnceLock<u32> = OnceLock::new();
+        static COPY_ENABLED: OnceLock<bool> = OnceLock::new();
+
         if steps.len() != positions.len() {
             return Err(CoreError::ShapeMismatch {
                 field: "draw positions",
@@ -10813,7 +12179,7 @@ impl Speculating for NemoChonkModel {
                 || !p.top_p.is_finite()
                 || p.min_p < 0.0
                 || p.min_p >= 1.0
-                || (!p.is_greedy() && !(p.temperature > 0.0 && p.temperature.is_finite()))
+                || !(p.is_greedy() || (p.temperature > 0.0 && p.temperature.is_finite()))
         }) {
             return Ok(None);
         }
@@ -10836,15 +12202,13 @@ impl Speculating for NemoChonkModel {
             pos0s.push(s.pos);
         }
 
-        static DRAFT_TEMP_SCALE: OnceLock<f32> = OnceLock::new();
         let draft_temp_scale = *DRAFT_TEMP_SCALE.get_or_init(|| {
             std::env::var("SHISO_NC_DRAFT_TEMP_SCALE")
                 .ok()
                 .and_then(|v| v.parse::<f32>().ok())
                 .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(0.92)
+                .unwrap_or(0.80)
         });
-        static USE_BLOCK_VERIFY: OnceLock<u32> = OnceLock::new();
         let use_block_verify = *USE_BLOCK_VERIFY.get_or_init(|| {
             std::env::var("SHISO_NC_BLOCK_VERIFY")
                 .ok()
@@ -10856,11 +12220,7 @@ impl Speculating for NemoChonkModel {
         if prof {
             let graphed = if steps.len() == 1 {
                 let req = pos0s[0] + depth + 1;
-                let fits = self
-                    .config
-                    .dsa
-                    .as_ref()
-                    .is_none_or(|dsa| req <= dsa.topk);
+                let fits = self.config.dsa.as_ref().is_none_or(|dsa| req <= dsa.topk);
                 fits || (self.caps.idx_dpos && req <= GRAPH_DSA_DPOS_MAX_SEQ)
             } else {
                 let max_req = pos0s.iter().copied().max().unwrap_or(0) + depth + 1;
@@ -10878,11 +12238,11 @@ impl Speculating for NemoChonkModel {
             );
         }
 
-        // 1. GPU-chained PCA-256 drafting directly into `verify_window` + `SparseDraftArena` (ZERO sync!).
+        // 1. Per-concurrency entropy-gated GPU-chained PCA-256 drafting into `verify_window` + `SparseDraftArena`.
         let t_draft = prof.then(Instant::now);
         let suppressed_mask_view = self.suppressed_mask.as_ref().map(DeviceBuffer::view);
         let pca_head = self.weights.pca_draft_head.as_ref().expect("checked above");
-        let eff_depth = self
+        let Some(outcome) = self
             .mtp
             .as_mut()
             .expect("checked above")
@@ -10896,90 +12256,143 @@ impl Speculating for NemoChonkModel {
                 lm_mx8: self.weights.mx8_head.as_ref(),
                 pca_head,
                 suppressed_mask: suppressed_mask_view,
-            })?;
-        if eff_depth == 0 {
+            })?
+        else {
             return Ok(None);
-        }
+        };
         if let Some(t0) = t_draft {
-            // Note: draft is async on GPU so t_draft measures enqueue time unless synced;
-            // we keep it async so draft + verify run back-to-back with ZERO host stall!
             self.step_prof.cur_draft_ms += t0.elapsed().as_secs_f64() * 1000.0;
         }
 
         let b_usize = steps.len();
         let b_u32 = b_usize as u32;
-        let stride = eff_depth + 1;
-        let total_rows = b_u32 * stride;
+        let stride = outcome.stride;
+        let alloc_depth = stride - 1;
 
-        // 2. Target trunk verify directly from `verify_window` on GPU (ZERO sync!).
-        let t_ver = prof.then(Instant::now);
-        // Copy device window into `self.scratch.tokens` so borrow of `self.mtp` ends before `forward_*`.
+        // 1b. Hierarchical suffix copy-draft overlay (bounded 32K backward scan, <8 us CPU):
+        // when a lane's recent suffix matches an earlier n-gram (min_len=6 stochastic, 3 greedy),
+        // overwrite its verify_window draft slots with exact Dirac (`prop_mode=1`) copy proposals.
+        let mut lane_ks = outcome.lane_ks;
+        let mut lane_is_copy = vec![false; b_usize];
+        let copy_enabled = *COPY_ENABLED
+            .get_or_init(|| std::env::var("SHISO_NC_DISABLE_COPY_DRAFT").as_deref() != Ok("1"));
+        if copy_enabled {
+            let mut copy_updates: Vec<(u32, Vec<u32>)> = Vec::new();
+            for (b, st) in steps.iter().enumerate() {
+                let p = st.hint.sampling;
+                let greedy = p.is_greedy() || p.temperature <= 1e-6;
+                let min_len = if greedy { 3usize } else { 6usize };
+                let Some(sess) = self.sessions.get(&st.session) else {
+                    continue;
+                };
+                let hist = &sess.history;
+                let n_hist = hist.len();
+                if n_hist < 5 {
+                    continue;
+                }
+                let t0 = hist[n_hist - 2];
+                let t1 = hist[n_hist - 1];
+                let t2 = st.first;
+                let min_i = n_hist.saturating_sub(32_768);
+                let mut best_mlen = 0usize;
+                let mut best_i = 0usize;
+                let mut i = n_hist - 3;
+                while i > min_i {
+                    i -= 1;
+                    if hist[i + 2] == t2 && hist[i + 1] == t1 && hist[i] == t0 {
+                        let mut mlen = 3usize;
+                        while mlen < 12
+                            && i >= mlen - 2
+                            && n_hist >= mlen
+                            && hist[i - (mlen - 2)] == hist[n_hist - mlen]
+                        {
+                            mlen += 1;
+                        }
+                        if mlen >= min_len && mlen > best_mlen {
+                            best_mlen = mlen;
+                            best_i = i;
+                            if mlen >= 8 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if best_mlen >= min_len {
+                    let avail = n_hist.saturating_sub(best_i + 3);
+                    let max_copy_k = if b_usize == 1 {
+                        alloc_depth as usize
+                    } else {
+                        lane_ks[b] as usize
+                    };
+                    let k_copy = avail.min(max_copy_k);
+                    if k_copy >= 1 {
+                        let win_base = (b as u32) * stride;
+                        let toks: Vec<u32> = hist[best_i + 3..best_i + 3 + k_copy]
+                            .iter()
+                            .map(|t| t.get())
+                            .collect();
+                        lane_ks[b] = k_copy as u32;
+                        lane_is_copy[b] = true;
+                        copy_updates.push((win_base + 1, toks));
+                    }
+                }
+            }
+            if !copy_updates.is_empty()
+                && let Some(mtp) = self.mtp.as_ref()
+                && let Ok(win_view) = mtp.pca_verify_window_view()
+            {
+                for (win_off, toks) in &copy_updates {
+                    self.backend.copy_h2d(
+                        win_view.slice(u64::from(*win_off) * 4, (toks.len() * 4) as u64)?,
+                        cast_slice(toks),
+                    )?;
+                }
+            }
+        }
+
+        let mut row0s = Vec::with_capacity(b_usize);
+        let mut total_rows = 0u32;
+        for &k_b in &lane_ks {
+            row0s.push(total_rows);
+            total_rows += k_b + 1;
+        }
+
+        // 2. Build verify descriptors & upload H2D BEFORE the graphed verify+PV pass.
         self.ensure_scratch(total_rows)?;
-        {
-            let win_view = self.mtp.as_ref().expect("checked").pca_verify_window_view()?;
-            self.backend.copy_d2d(
-                self.scratch.tokens.slice(0, u64::from(total_rows) * 4)?,
-                win_view.slice(0, u64::from(total_rows) * 4)?,
-            )?;
-        }
-        if b_usize == 1 {
-            self.forward_tokens_loaded(
-                steps[0].session,
-                stride,
-                ForwardMode::VerifyAllRows {
-                    mask_suppressed: false,
-                },
-            )?;
-        } else {
-            let session_lens: Vec<(SessionId, u32)> =
-                steps.iter().map(|st| (st.session, stride)).collect();
-            self.forward_blocks_batched_core(
-                &session_lens,
-                None,
-                None,
-                BatchedForwardMode::VerifyLogits {
-                    mask_suppressed: false,
-                },
-            )?;
-        }
-
-        // 3. Suppress control tokens & run 3-kernel FP64 Optimal Block Verification on GPU!
-        self.scratch.ensure_pv_cap(&self.backend, total_rows, b_u32)?;
-        let verify_logits = self
+        if self
             .scratch
-            .verify_logits
-            .as_ref()
-            .expect("allocated by verify forward")
-            .view();
-        if let Some((sup_buf, n_sup)) = &self.suppressed
-            && *n_sup > 0
+            .ensure_pv_cap(&self.backend, total_rows, b_u32)?
         {
-            ops::suppress_logits_f32(
-                self.backend.as_ref(),
-                SuppressArgs {
-                    rows: total_rows,
-                    vocab: self.config.vocab_size,
-                    n_suppressed: *n_sup,
-                },
-                sup_buf.view(),
-                verify_logits,
-            )?;
+            self.invalidate_graphs();
         }
-
         let mut row_descs = Vec::with_capacity(total_rows as usize);
         let mut lane_descs = Vec::with_capacity(b_usize);
         for (b, st) in steps.iter().enumerate() {
             let b_idx = b as u32;
             let p = st.hint.sampling;
             let greedy = p.is_greedy() || p.temperature <= 1e-6;
-            let row0 = b_idx * stride;
-            let prop_base = b_idx * eff_depth;
+            let row0 = row0s[b];
+            let win_base = b_idx * stride;
+            let prop_base = b_idx * alloc_depth;
+            let k_b = lane_ks[b];
+            let is_copy = lane_is_copy[b];
+            let lane_prop_mode = if greedy {
+                0u32
+            } else if is_copy {
+                1u32
+            } else {
+                2u32
+            };
             let rng_step = u64::from(positions[b]);
-            for i in 0..=eff_depth {
-                let is_draft_pos = i < eff_depth;
-                let prop_mode = if is_draft_pos && !greedy { 2u32 } else { 0u32 };
-                let prop_slot = if is_draft_pos && !greedy {
-                    (prop_base + i) as i32
+            for i in 0..=k_b {
+                let is_draft_pos = i < k_b;
+                let prop_mode = if is_draft_pos && !greedy {
+                    lane_prop_mode
+                } else {
+                    0u32
+                };
+                let prop_slot = if is_draft_pos && !greedy && !is_copy {
+                    (prop_base + i).cast_signed()
                 } else {
                     -1
                 };
@@ -10992,7 +12405,11 @@ impl Speculating for NemoChonkModel {
                     row_pos: i,
                     prop_mode,
                     prop_slot,
-                    draft_win_idx: if is_draft_pos { row0 + i + 1 } else { row0 },
+                    draft_win_idx: if is_draft_pos {
+                        win_base + i + 1
+                    } else {
+                        win_base
+                    },
                     greedy: u32::from(greedy),
                 });
             }
@@ -11002,17 +12419,15 @@ impl Speculating for NemoChonkModel {
                 temperature: if greedy { 0.0 } else { p.temperature },
                 min_p: p.min_p,
                 row0,
-                win_base: row0,
-                k: eff_depth,
-                prop_mode: if greedy { 0 } else { 2 },
+                win_base,
+                k: k_b,
+                prop_mode: lane_prop_mode,
                 prop_base,
                 greedy: u32::from(greedy),
             });
         }
         {
-            let pv = self.scratch.pv_scratch.as_ref().expect("ensured above");
-            let arena = self.mtp.as_ref().expect("checked").pca_arena()?;
-            let win_view = self.mtp.as_ref().expect("checked").pca_verify_window_view()?;
+            let pv = self.scratch.pv.as_ref().expect("ensured above");
             self.backend.copy_h2d(
                 pv.row_descs
                     .slice(0, (row_descs.len() * size_of::<PvRowDesc>()) as u64)?,
@@ -11023,63 +12438,48 @@ impl Speculating for NemoChonkModel {
                     .slice(0, (lane_descs.len() * size_of::<PvLaneDesc>()) as u64)?,
                 cast_slice(&lane_descs),
             )?;
-            ops::parallel_block_verify(
-                self.backend.as_ref(),
+        }
+
+        // 3. Single graphed pass: pack_var_tokens -> trunk -> LM head -> suppress -> pv_k1/k2/k3 -> pack_readback!
+        let t_ver = prof.then(Instant::now);
+        if b_usize == 1 {
+            self.forward_tokens_loaded(
+                steps[0].session,
                 total_rows,
-                b_u32,
-                PvArgs {
-                    vocab_size: self.config.vocab_size,
-                    bitset_u32: arena.bitset_u32,
-                    use_block_verify,
-                    _pad: 0,
-                },
-                &ParallelVerifyViews {
-                    logits_f32: verify_logits,
-                    row_descs: pv.row_descs.view(),
-                    lane_descs: pv.lane_descs.view(),
-                    arena_ids: arena.ids.view(),
-                    arena_probs: arena.probs.view(),
-                    arena_counts: arena.counts.view(),
-                    arena_sampled_q: arena.sampled_q.view(),
-                    arena_bitsets: arena.bitsets.view(),
-                    verify_window: win_view,
-                    tile_max: pv.tile_max.view(),
-                    tile_argmax: pv.tile_argmax.view(),
-                    tile_z_in: pv.tile_z_in.view(),
-                    tile_z_out: pv.tile_z_out.view(),
-                    tile_best_key: pv.tile_best_key.view(),
-                    tile_best_id: pv.tile_best_id.view(),
-                    out_accepted: pv.out_accepted.view(),
-                    out_next_tok: pv.out_next_tok.view(),
-                },
+                ForwardMode::VerifyBlockPv { use_block_verify },
+            )?;
+        } else {
+            let session_lens: Vec<(SessionId, u32)> = steps
+                .iter()
+                .zip(&lane_ks)
+                .map(|(st, &k_b)| (st.session, k_b + 1))
+                .collect();
+            self.forward_blocks_batched_core(
+                &session_lens,
+                None,
+                None,
+                BatchedForwardMode::VerifyBlockPv { use_block_verify },
             )?;
         }
 
-        // 4. SINGLE tiny D2H sync (`24 * B` bytes total: accepted, next_tok, drafted window).
+        // 4. SINGLE tiny D2H sync (`(2 * B + total_rows) * 4` bytes total).
         if let Some(t0) = t_ver {
             self.backend.sync()?;
             self.step_prof.cur_verify_gpu_ms += t0.elapsed().as_secs_f64() * 1000.0;
         }
         let t_rb = prof.then(Instant::now);
-        let mut raw_acc = vec![0u32; b_usize];
-        let mut raw_next = vec![0u32; b_usize];
-        let mut raw_win = vec![0u32; total_rows as usize];
+        let packed_len = (2 * b_usize) + (total_rows as usize);
+        let mut packed = vec![0u32; packed_len];
         {
-            let pv = self.scratch.pv_scratch.as_ref().expect("ensured above");
-            let win_view = self.mtp.as_ref().expect("checked").pca_verify_window_view()?;
+            let pv = self.scratch.pv.as_ref().expect("ensured above");
             self.backend.copy_d2h(
-                pv.out_accepted.slice(0, u64::from(b_u32) * 4)?,
-                bytemuck::cast_slice_mut(&mut raw_acc),
-            )?;
-            self.backend.copy_d2h(
-                pv.out_next_tok.slice(0, u64::from(b_u32) * 4)?,
-                bytemuck::cast_slice_mut(&mut raw_next),
-            )?;
-            self.backend.copy_d2h(
-                win_view.slice(0, u64::from(total_rows) * 4)?,
-                bytemuck::cast_slice_mut(&mut raw_win),
+                pv.packed_readback.slice(0, (packed_len * 4) as u64)?,
+                bytemuck::cast_slice_mut(&mut packed),
             )?;
         }
+        let raw_acc = &packed[0..b_usize];
+        let raw_next = &packed[b_usize..2 * b_usize];
+        let raw_toks = &packed[2 * b_usize..];
         if let Some(t0) = t_rb {
             self.step_prof.cur_readback_ms += t0.elapsed().as_secs_f64() * 1000.0;
         }
@@ -11088,11 +12488,14 @@ impl Speculating for NemoChonkModel {
         let mut results = Vec::with_capacity(b_usize);
         let mut entries = Vec::with_capacity(b_usize);
         let mut accepted_counts = Vec::with_capacity(b_usize);
+        let mut total_drafted = 0u64;
         for (b, st) in steps.iter().enumerate() {
-            let base = b * (stride as usize);
-            let mut drafts = Vec::with_capacity(eff_depth as usize);
-            for d in 0..(eff_depth as usize) {
-                let id = raw_win[base + 1 + d];
+            let k_b = lane_ks[b];
+            total_drafted += u64::from(k_b);
+            let base = row0s[b] as usize;
+            let mut drafts = Vec::with_capacity(k_b as usize);
+            for d in 0..(k_b as usize) {
+                let id = raw_toks[base + 1 + d];
                 if id >= self.info.vocab {
                     return Err(CoreError::InvalidValue {
                         key: "verify_window",
@@ -11109,9 +12512,9 @@ impl Speculating for NemoChonkModel {
                 });
             }
             let next_tok = TokenId::new(next_id);
-            let gpu_acc = raw_acc[b].min(eff_depth);
+            let gpu_acc = raw_acc[b].min(k_b);
             let mut accepted = 0u32;
-            let mut produced = Vec::with_capacity(stride as usize);
+            let mut produced = Vec::with_capacity((k_b + 1) as usize);
             let mut hit_stop = false;
             for &dtok in drafts.iter().take(gpu_acc as usize) {
                 produced.push(dtok);
@@ -11126,29 +12529,40 @@ impl Speculating for NemoChonkModel {
             }
             results.push(Speculated {
                 produced,
-                drafted: eff_depth,
+                drafted: k_b,
                 accepted,
             });
             entries.push(PendingVerifyBatchEntry {
                 session: st.session,
                 pos0: pos0s[b],
-                row_start: (b as u32) * stride,
+                row_start: row0s[b],
                 first: st.first,
                 drafts,
+                drafted_steps: if lane_is_copy[b] {
+                    1
+                } else {
+                    outcome.ran_steps
+                },
             });
             accepted_counts.push(accepted);
         }
 
         if b_usize == 1 {
             let e = &entries[0];
-            self.commit_verified_prefix(e.session, e.pos0, e.first, &e.drafts, accepted_counts[0])?;
+            self.commit_verified_prefix(
+                e.session,
+                e.pos0,
+                e.first,
+                &e.drafts,
+                accepted_counts[0],
+                e.drafted_steps,
+            )?;
         } else {
             self.commit_verified_prefixes_batched(&entries, &accepted_counts)?;
         }
         if prof {
             let tot_acc: u64 = accepted_counts.iter().map(|&a| u64::from(a)).sum();
-            self.step_prof
-                .finish_step(tot_acc, u64::from(b_u32 * eff_depth));
+            self.step_prof.finish_step(tot_acc, total_drafted);
         }
         Ok(Some(results))
     }
@@ -11217,11 +12631,22 @@ impl NemoChonkModel {
             }
         }
         let rows = hints.len();
-        let logits = self.scratch.verify_logits.as_ref().expect("verify scratch").view();
-        if let Some((sup_buf, n)) = &self.suppressed && *n > 0 {
+        let logits = self
+            .scratch
+            .verify_logits
+            .as_ref()
+            .expect("verify scratch")
+            .view();
+        if let Some((sup_buf, n)) = &self.suppressed
+            && *n > 0
+        {
             ops::suppress_logits_f32(
                 self.backend.as_ref(),
-                SuppressArgs {rows: rows as u32, vocab: self.config.vocab_size, n_suppressed: *n},
+                SuppressArgs {
+                    rows: rows as u32,
+                    vocab: self.config.vocab_size,
+                    n_suppressed: *n,
+                },
                 sup_buf.view(),
                 logits,
             )?;
@@ -11229,7 +12654,10 @@ impl NemoChonkModel {
         // Greedy screening and temperature sampling never run together.
         let hint_buf = self.scratch.lm_ub.slice(0, rows as u64 * 16)?;
         self.backend.copy_h2d(hint_buf, cast_slice(&hints))?;
-        let out = self.scratch.lm_survivors.slice(0, (rows * STRIDE * 4) as u64)?;
+        let out = self
+            .scratch
+            .lm_survivors
+            .slice(0, (rows * STRIDE * 4) as u64)?;
         ops::lm_draw_candidates(
             self.backend.as_ref(),
             ops::LmCollectArgs {
@@ -11238,7 +12666,9 @@ impl NemoChonkModel {
                 cap: CAP as u32,
                 in_dim: self.config.dim,
             },
-            logits, hint_buf, out,
+            logits,
+            hint_buf,
+            out,
         )?;
         let mut compact = vec![0u32; rows * STRIDE];
         self.backend
@@ -11301,6 +12731,7 @@ impl NemoChonkModel {
                         row_start: 0,
                         first: single.first,
                         drafts: single.drafts,
+                        drafted_steps: 0,
                     }],
                 });
             }
@@ -11337,7 +12768,7 @@ impl NemoChonkModel {
                     .config
                     .dsa
                     .as_ref()
-                    .is_none_or(|dsa| pos0s[0] + depth + 1 <= dsa.topk);
+                    .is_none_or(|dsa| pos0s[0] + depth < dsa.topk);
             let tag = if positions.is_some() {
                 "batch_keyed"
             } else if all_greedy_pre {
@@ -11345,11 +12776,8 @@ impl NemoChonkModel {
             } else {
                 "batch_samp_logits"
             };
-            self.step_prof.begin_step(
-                tag,
-                steps.len(),
-                fits_topk && step_prof_level() < 2,
-            );
+            self.step_prof
+                .begin_step(tag, steps.len(), fits_topk && step_prof_level() < 2);
         }
         let t_draft = prof.then(Instant::now);
         let suppressed_view: Option<(DeviceView<'_>, u32)> =
@@ -11407,10 +12835,19 @@ impl NemoChonkModel {
         if let Some(positions) = positions {
             if let [(session, block)] = spans.as_slice() {
                 self.forward_tokens(
-                    *session, block, ForwardMode::VerifyAllRows { mask_suppressed: false },
+                    *session,
+                    block,
+                    ForwardMode::VerifyAllRows {
+                        mask_suppressed: false,
+                    },
                 )?;
             } else {
-                self.forward_blocks_batched(&spans, BatchedForwardMode::VerifyLogits {mask_suppressed: false})?;
+                self.forward_blocks_batched(
+                    &spans,
+                    BatchedForwardMode::VerifyLogits {
+                        mask_suppressed: false,
+                    },
+                )?;
             }
             if let Some(compact) = self.keyed_candidates(steps, positions, &drafts_per_sess)? {
                 verified_blocks = compact;
@@ -11507,6 +12944,7 @@ impl NemoChonkModel {
                 row_start: row_starts[s_idx],
                 first: st.first,
                 drafts,
+                drafted_steps: 0,
             })
             .collect();
         self.pending_verify_batch = Some(PendingVerifyBatch { entries });

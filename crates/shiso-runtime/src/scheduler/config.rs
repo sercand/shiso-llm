@@ -29,9 +29,9 @@ pub const DEFAULT_MIXED_QUANTUM: usize = 128;
 ///
 /// As wide as the widest pass a stack takes, because a stack splits a wider
 /// chunk itself and a narrower one only costs passes: the sparse family reads
-/// every routed expert's weights once per pass, and measured on a GB10 its
-/// prefill ran 1580 tok/s at 8192-token chunks against 1000 at 2048.
-pub const DEFAULT_SOLO_CHUNK: usize = 8192;
+/// every routed expert's weights once per pass, and 16384-token passes amortize
+/// the 28-layer expert weight traffic across 4x as many tokens as 4096.
+pub const DEFAULT_SOLO_CHUNK: usize = 16384;
 /// The grid a prefill chunk that does not finish its prompt ends on.
 ///
 /// The recurrent blocks walk a prompt in runs of this many positions counted

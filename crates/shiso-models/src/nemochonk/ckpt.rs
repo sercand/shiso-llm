@@ -266,6 +266,10 @@ impl BlobLayout {
 
 /// Configuration descriptor folded into [`PathLayout`] and `DiskConfig::numerics`.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent cache identity flags"
+)]
 pub(crate) struct CacheIdentityDesc {
     pub(crate) int8_decode: bool,
     pub(crate) mxfp8_decode: bool,

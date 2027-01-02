@@ -125,12 +125,7 @@ impl SmallH2dRing {
     /// # Safety
     ///
     /// `dst .. dst + src.len()` must lie inside a live device allocation.
-    unsafe fn copy_htod(
-        &self,
-        dst: DevicePtr,
-        src: &[u8],
-        stream: CuStream,
-    ) -> SysResult<()> {
+    unsafe fn copy_htod(&self, dst: DevicePtr, src: &[u8], stream: CuStream) -> SysResult<()> {
         if src.is_empty() {
             return Ok(());
         }
@@ -268,6 +263,12 @@ pub(crate) struct DeviceCtx {
     h2d_ring: SmallH2dRing,
     ctx: OwnedContext,
     multiprocessors: u32,
+    /// Lowest scheduling priority reported by the device (numerically larger).
+    least_prio: i32,
+    /// Highest scheduling priority reported by the device (numerically smaller).
+    greatest_prio: i32,
+    /// Capped persisting L2 cache window limit in bytes (`0` when unsupported).
+    l2_persist_limit: u64,
     /// Whether the device shares its memory with the host; see
     /// [`memory_info`].
     pub(crate) integrated: bool,
@@ -298,6 +299,7 @@ impl DeviceCtx {
         let multiprocessors = nvidia::multiprocessor_count(device)?;
         let integrated = nvidia::integrated(device)?;
         let (least_prio, greatest_prio) = nvidia::stream_priority_range().unwrap_or((0, 0));
+        let l2_persist_limit = nvidia::max_persisting_l2_cache_size(device, multiprocessors);
         let work = OwnedStream::open_with_priority(greatest_prio)?;
         let capture = OwnedStream::open_with_priority(greatest_prio)?;
         let side_work = OwnedStream::open_with_priority(least_prio)?;
@@ -311,6 +313,7 @@ impl DeviceCtx {
             integrated,
             least_prio,
             greatest_prio,
+            l2_persist_limit,
             "opened CUDA device"
         );
         Ok(Self {
@@ -323,6 +326,9 @@ impl DeviceCtx {
             h2d_ring,
             ctx,
             multiprocessors,
+            least_prio,
+            greatest_prio,
+            l2_persist_limit,
             integrated,
         })
     }
@@ -379,6 +385,21 @@ impl DeviceCtx {
     /// Multiprocessors on this device, for sizing a cooperative grid.
     pub(crate) const fn multiprocessors(&self) -> u32 {
         self.multiprocessors
+    }
+
+    /// Lowest stream/node scheduling priority reported by this device.
+    pub(crate) const fn least_prio(&self) -> i32 {
+        self.least_prio
+    }
+
+    /// Highest stream/node scheduling priority reported by this device.
+    pub(crate) const fn greatest_prio(&self) -> i32 {
+        self.greatest_prio
+    }
+
+    /// Capped persisting L2 cache window limit in bytes (`0` when unsupported).
+    pub(crate) const fn l2_persist_limit(&self) -> u64 {
+        self.l2_persist_limit
     }
 }
 

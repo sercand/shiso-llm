@@ -610,10 +610,7 @@ pub(crate) fn gemm_core(backend: &CudaBackend, desc: &GemmDesc<'_>) -> CoreResul
 }
 
 /// Runs a block-scaled MXFP8 (`VEC32_UE8M0`) cuBLASLt matrix multiply.
-pub(crate) fn gemm_mxfp8_core(
-    backend: &CudaBackend,
-    desc: &Mxfp8GemmDesc<'_>,
-) -> CoreResult<bool> {
+pub(crate) fn gemm_mxfp8_core(backend: &CudaBackend, desc: &Mxfp8GemmDesc<'_>) -> CoreResult<bool> {
     if desc.m == 0 || desc.n == 0 || desc.k == 0 || !desc.k.is_multiple_of(128) {
         return Ok(false);
     }
@@ -622,6 +619,7 @@ pub(crate) fn gemm_mxfp8_core(
     if tier.is_none() {
         let handle = nvidia::blas_lt_create()?;
         let workspace = nvidia::mem_alloc(LT_WORKSPACE_BYTES).inspect_err(|_| {
+            // SAFETY: `handle` was just created above and is not stored anywhere on error.
             if let Err(err) = unsafe { nvidia::blas_lt_destroy(handle) } {
                 tracing::error!(error = %err, "matmul library handle destroy failed");
             }
@@ -635,9 +633,12 @@ pub(crate) fn gemm_mxfp8_core(
             workspace_bytes: LT_WORKSPACE_BYTES,
         });
     }
-    let opened = tier
-        .as_ref()
-        .ok_or_else(|| host_error("gemm_mxfp8", "the heuristic matrix-multiply tier failed to open"))?;
+    let opened = tier.as_ref().ok_or_else(|| {
+        host_error(
+            "gemm_mxfp8",
+            "the heuristic matrix-multiply tier failed to open",
+        )
+    })?;
 
     let state = backend.state.lock();
     let call = Mxfp8GemmCall {
@@ -654,6 +655,8 @@ pub(crate) fn gemm_mxfp8_core(
         out_f32: desc.out_f32,
     };
     let stream = state.graphs.stream(&backend.device);
+    // SAFETY: every pointer in `call` was resolved from a live `DeviceView` and
+    // `opened.workspace` stays live for the lifetime of `backend`.
     let ok = unsafe {
         nvidia::blas_lt_matmul_mxfp8(
             opened.handle,

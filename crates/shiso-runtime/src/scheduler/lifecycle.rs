@@ -123,16 +123,30 @@ pub(crate) enum Ending {
 /// [`Detokenizer`]: crate::tokenizer::Detokenizer
 #[derive(Debug, Default)]
 struct TextCursor {
+    /// First token index decoded in the current sliding window.
+    window_start: usize,
+    /// Bytes already emitted from `vocabulary.decode(&tokens[window_start..])`.
     emitted: usize,
 }
 
 impl TextCursor {
+    /// Maximum tokens accumulated in the sliding decode window before rebasing.
+    const WINDOW_REBASE_LEN: usize = 64;
+    /// Overlap tokens retained across a window rebase so neighbouring-token
+    /// decoding rules (byte-level merges, leading-space handling) stay identical
+    /// to a full-history decode.
+    const WINDOW_OVERLAP: usize = 8;
+
     /// The text `tokens` has gained since the last call.
     fn fresh(&mut self, vocabulary: Option<&Vocabulary>, tokens: &[TokenId]) -> String {
         let Some(vocabulary) = vocabulary else {
             return String::new();
         };
-        let whole = match vocabulary.decode(tokens) {
+        if tokens.len() < self.window_start {
+            self.window_start = 0;
+            self.emitted = 0;
+        }
+        let whole = match vocabulary.decode(&tokens[self.window_start..]) {
             Ok(text) => text,
             Err(error) => {
                 // A run that will not decode is reported and then treated as
@@ -153,6 +167,15 @@ impl TextCursor {
         // index is what keeps that a missing fragment rather than a panic.
         let fresh = whole.get(self.emitted..).unwrap_or_default().to_owned();
         self.emitted = whole.len();
+        if tokens.len() - self.window_start >= Self::WINDOW_REBASE_LEN {
+            let new_start = tokens.len() - Self::WINDOW_OVERLAP;
+            if let Ok(prefix) = vocabulary.decode(&tokens[new_start..])
+                && !prefix.ends_with('\u{FFFD}')
+            {
+                self.window_start = new_start;
+                self.emitted = prefix.len();
+            }
+        }
         fresh
     }
 
@@ -162,7 +185,11 @@ impl TextCursor {
         let Some(vocabulary) = vocabulary else {
             return String::new();
         };
-        let whole = match vocabulary.decode(tokens) {
+        if tokens.len() < self.window_start {
+            self.window_start = 0;
+            self.emitted = 0;
+        }
+        let whole = match vocabulary.decode(&tokens[self.window_start..]) {
             Ok(text) => text,
             Err(error) => {
                 tracing::warn!(%error, "a generated run did not decode; its text is being skipped");

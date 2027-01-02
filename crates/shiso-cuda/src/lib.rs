@@ -477,6 +477,65 @@ impl Backend for CudaBackend {
         graph::join(self)
     }
 
+    fn set_branch_priority_high(&self, high: bool) {
+        self.state.lock().graphs.set_branch_priority_high(high);
+    }
+
+    fn l2_persist_limit_bytes(&self) -> u64 {
+        self.device.l2_persist_limit()
+    }
+
+    fn set_l2_persist_window(&self, view: DeviceView<'_>) -> CoreResult<()> {
+        let limit = self.device.l2_persist_limit();
+        if limit == 0 || view.is_empty() || view.len() > limit {
+            return Ok(());
+        }
+        self.device.bind()?;
+        let state = self.state.lock();
+        if state.graphs.is_capturing() {
+            return Ok(());
+        }
+        let ptr = state.buffers.resolve(view)?;
+        let stream = state.graphs.stream(&self.device);
+        if sys::nvidia::ctx_ensure_persisting_l2_limit(limit).is_ok() {
+            // SAFETY: `stream` is live and `ptr` was resolved from a live `view` of length `view.len()`.
+            let _ = unsafe { sys::nvidia::stream_set_l2_persist_window(stream, ptr, view.len()) };
+        }
+        Ok(())
+    }
+
+    fn reset_l2_persist_window(&self) -> CoreResult<()> {
+        if self.device.l2_persist_limit() == 0 {
+            return Ok(());
+        }
+        self.device.bind()?;
+        let state = self.state.lock();
+        if state.graphs.is_capturing() {
+            return Ok(());
+        }
+        let stream = state.graphs.stream(&self.device);
+        // SAFETY: `stream` is live.
+        let _ = unsafe { sys::nvidia::stream_reset_l2_persist_window(stream) };
+        Ok(())
+    }
+
+    fn release_l2_persist_cache(&self) -> CoreResult<()> {
+        if self.device.l2_persist_limit() == 0 {
+            return Ok(());
+        }
+        self.device.bind()?;
+        let stream = {
+            let state = self.state.lock();
+            if state.graphs.is_capturing() {
+                return Ok(());
+            }
+            state.graphs.stream(&self.device)
+        };
+        // SAFETY: `stream` is live and context is bound.
+        let _ = unsafe { sys::nvidia::ctx_release_persisting_l2_cache(stream) };
+        Ok(())
+    }
+
     fn as_graph(&self) -> Option<&dyn GraphBackend> {
         self.options.decode_graphs.then_some(self)
     }

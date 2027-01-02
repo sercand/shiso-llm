@@ -63,6 +63,14 @@ pub(crate) struct GraphCache {
     warned_full: bool,
     /// Whether launches go to the branch stream a fork opened.
     branch: bool,
+    /// Whether launches in the current branch should be scheduled at high
+    /// priority inside captured graphs.
+    branch_priority_high: bool,
+    /// Functions launched on the low-priority branch during the active capture.
+    captured_low_funcs: HashSet<usize>,
+    /// Functions launched on the main stream or high-priority branch during
+    /// the active capture.
+    captured_high_funcs: HashSet<usize>,
 }
 
 impl GraphCache {
@@ -160,11 +168,46 @@ impl GraphCache {
     /// Records that a capture into `key` has started.
     fn arm(&mut self, key: GraphKey) {
         self.capturing = Some(key);
+        self.branch_priority_high = false;
+        self.captured_low_funcs.clear();
+        self.captured_high_funcs.clear();
     }
 
     /// Records that no capture is running, whatever the outcome was.
     fn disarm(&mut self) {
         self.capturing = None;
+        self.branch_priority_high = false;
+    }
+
+    /// Records a kernel function handle launched during an active capture so
+    /// node priorities can be applied at instantiation.
+    pub(crate) fn record_captured_launch(&mut self, func_raw: usize) {
+        if self.capturing.is_some() {
+            if self.branch && !self.branch_priority_high {
+                self.captured_low_funcs.insert(func_raw);
+            } else {
+                self.captured_high_funcs.insert(func_raw);
+            }
+        }
+    }
+
+    /// Extracts functions launched exclusively on the low-priority branch
+    /// during the capture that just ended.
+    fn take_low_priority_funcs(&mut self) -> HashSet<usize> {
+        let low = self
+            .captured_low_funcs
+            .difference(&self.captured_high_funcs)
+            .copied()
+            .collect();
+        self.captured_low_funcs.clear();
+        self.captured_high_funcs.clear();
+        low
+    }
+
+    /// Sets whether launches inside the active branch should receive high
+    /// priority inside captured graphs.
+    pub(crate) fn set_branch_priority_high(&mut self, high: bool) {
+        self.branch_priority_high = high;
     }
 
     /// Checks that the running capture is the one `key` names.
@@ -295,6 +338,7 @@ pub(crate) fn finish_capture(backend: &CudaBackend, key: GraphKey) -> CoreResult
     // SAFETY: `expect_capturing` proved this stream is the capturing one.
     let ended = unsafe { nvidia::stream_end_capture(stream) };
     state.graphs.disarm();
+    let low_funcs = state.graphs.take_low_priority_funcs();
     let graph = match ended {
         Ok(graph) => graph,
         Err(err) => {
@@ -306,8 +350,22 @@ pub(crate) fn finish_capture(backend: &CudaBackend, key: GraphKey) -> CoreResult
         }
     };
 
-    // SAFETY: the graph came from the capture that just ended and is owned here.
-    let instantiated = unsafe { nvidia::graph_instantiate(graph) };
+    let use_prio =
+        !low_funcs.is_empty() && backend.device.least_prio() != backend.device.greatest_prio();
+    let instantiated = if use_prio {
+        // SAFETY: the graph came from the capture that just ended and is owned here.
+        unsafe {
+            nvidia::graph_instantiate_with_priorities(
+                graph,
+                backend.device.greatest_prio(),
+                backend.device.least_prio(),
+                &low_funcs,
+            )
+        }
+    } else {
+        // SAFETY: the graph came from the capture that just ended and is owned here.
+        unsafe { nvidia::graph_instantiate(graph) }
+    };
     // The instantiated copy does not borrow from the captured graph, so the
     // captured one is released either way.
     // SAFETY: as above; this is the only owner and the only destroy.
@@ -488,6 +546,7 @@ pub(crate) fn resume(backend: &CudaBackend) -> CoreResult<()> {
     // SAFETY: the stream and the event are owned by `backend.device`.
     unsafe { nvidia::event_record(backend.device.join_event(), side) }?;
     state.graphs.branch = false;
+    state.graphs.branch_priority_high = false;
     Ok(())
 }
 

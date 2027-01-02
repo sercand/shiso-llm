@@ -299,20 +299,128 @@ pub(crate) fn stream_create_with_priority(priority: i32) -> SysResult<CuStream> 
     Ok(CuStream::from_raw(stream as usize))
 }
 
-/// Opens a stream.
+/// Maximum persisting L2 cache reservation supported by `device`, in bytes.
 ///
-/// # Errors
+/// Caps the returned ceiling to `16 MiB` on compact devices (`multiprocessors <= 96`)
+/// where larger reservations evict working sets and degrade dense GEMM throughput,
+/// and `64 MiB` on larger devices. Returns `0` when unsupported.
+pub(crate) fn max_persisting_l2_cache_size(device: CuDevice, multiprocessors: u32) -> u64 {
+    let mut raw: c_int = 0;
+    // SAFETY: `raw` is a live local of the type the driver writes.
+    let st = unsafe {
+        cu::cuDeviceGetAttribute(
+            &raw mut raw,
+            cu::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE,
+            device.raw(),
+        )
+    };
+    if st != cu::CUresult::CUDA_SUCCESS || raw <= 0 {
+        return 0;
+    }
+    let cap = if multiprocessors <= 96 {
+        16u64 << 20
+    } else {
+        64u64 << 20
+    };
+    u64::try_from(raw).unwrap_or(0).min(cap)
+}
+
+/// Sets the current context's persisting L2 cache reservation limit if it is
+/// currently below `bytes`.
+pub(crate) fn ctx_ensure_persisting_l2_limit(bytes: u64) -> SysResult<()> {
+    let want = as_size("cuCtxSetLimit", bytes)?;
+    let mut cur: usize = 0;
+    let limit = cu::CUlimit::CU_LIMIT_PERSISTING_L2_CACHE_SIZE;
+    // SAFETY: `cur` is a live local of the type `cuCtxGetLimit` writes.
+    let st = unsafe { cu::cuCtxGetLimit(&raw mut cur, limit) };
+    if st == cu::CUresult::CUDA_SUCCESS && cur >= want {
+        return Ok(());
+    }
+    // SAFETY: `CU_LIMIT_PERSISTING_L2_CACHE_SIZE` takes a byte count <= device max.
+    check("cuCtxSetLimit", unsafe {
+        cu::cuCtxSetLimit(cu::CUlimit::CU_LIMIT_PERSISTING_L2_CACHE_SIZE, want)
+    })
+}
+
+/// Configures a persisting L2 access policy window over `[base, base + bytes)`
+/// on `stream`.
 ///
-/// [`SysError::Driver`] when the device refuses a stream.
-#[allow(dead_code)]
-pub(crate) fn stream_create() -> SysResult<CuStream> {
-    let mut stream: cu::CUstream = std::ptr::null_mut();
-    // SAFETY: `stream` is a live local of the type the driver writes; flag 0 is
-    // the default blocking stream behaviour.
-    check("cuStreamCreate", unsafe {
-        cu::cuStreamCreate(&raw mut stream, 0)
-    })?;
-    Ok(CuStream::from_raw(stream as usize))
+/// # Safety
+///
+/// `stream` must be live and `base` must point to a live device allocation of at
+/// least `bytes` bytes while the window is active.
+pub(crate) unsafe fn stream_set_l2_persist_window(
+    stream: CuStream,
+    base: DevicePtr,
+    bytes: u64,
+) -> SysResult<()> {
+    let num_bytes = as_size("cuStreamSetAttribute", bytes)?;
+    let attr = cu::CUstreamAttrValue {
+        accessPolicyWindow: cu::CUaccessPolicyWindow {
+            base_ptr: base.raw() as *mut c_void,
+            num_bytes,
+            hitRatio: 1.0,
+            hitProp: cu::CUaccessProperty::CU_ACCESS_PROPERTY_PERSISTING,
+            missProp: cu::CUaccessProperty::CU_ACCESS_PROPERTY_STREAMING,
+        },
+    };
+    // SAFETY: `stream` is live and `attr` holds a valid `CUaccessPolicyWindow`.
+    check("cuStreamSetAttribute", unsafe {
+        cu::cuStreamSetAttribute(
+            stream.raw() as cu::CUstream,
+            cu::CUstreamAttrID::CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+            &raw const attr,
+        )
+    })
+}
+
+/// Clears any persisting L2 access policy window on `stream`.
+///
+/// # Safety
+///
+/// `stream` must be live.
+pub(crate) unsafe fn stream_reset_l2_persist_window(stream: CuStream) -> SysResult<()> {
+    let attr = cu::CUstreamAttrValue {
+        accessPolicyWindow: cu::CUaccessPolicyWindow {
+            base_ptr: std::ptr::null_mut(),
+            num_bytes: 0,
+            hitRatio: 0.0,
+            hitProp: cu::CUaccessProperty::CU_ACCESS_PROPERTY_NORMAL,
+            missProp: cu::CUaccessProperty::CU_ACCESS_PROPERTY_NORMAL,
+        },
+    };
+    // SAFETY: `stream` is live and clearing a window sets `num_bytes = 0`.
+    check("cuStreamSetAttribute", unsafe {
+        cu::cuStreamSetAttribute(
+            stream.raw() as cu::CUstream,
+            cu::CUstreamAttrID::CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+            &raw const attr,
+        )
+    })
+}
+
+/// Synchronizes `stream`, resets persisting L2 lines, and returns the context
+/// persisting L2 reservation limit to `0` if currently nonzero.
+///
+/// # Safety
+///
+/// `stream` must be live.
+pub(crate) unsafe fn ctx_release_persisting_l2_cache(stream: CuStream) -> SysResult<()> {
+    let mut cur: usize = 0;
+    let limit = cu::CUlimit::CU_LIMIT_PERSISTING_L2_CACHE_SIZE;
+    // SAFETY: `cur` is a live local for `cuCtxGetLimit`.
+    let st = unsafe { cu::cuCtxGetLimit(&raw mut cur, limit) };
+    if st != cu::CUresult::CUDA_SUCCESS || cur == 0 {
+        return Ok(());
+    }
+    // SAFETY: caller guarantees `stream` is live.
+    unsafe { stream_synchronize(stream) }?;
+    // SAFETY: current context is bound and stream has been synchronized.
+    let _ = unsafe { cu::cuCtxResetPersistingL2Cache() };
+    // SAFETY: setting `CU_LIMIT_PERSISTING_L2_CACHE_SIZE` to `0` releases the partition.
+    check("cuCtxSetLimit", unsafe {
+        cu::cuCtxSetLimit(cu::CUlimit::CU_LIMIT_PERSISTING_L2_CACHE_SIZE, 0)
+    })
 }
 
 /// Closes a stream.
@@ -745,18 +853,19 @@ pub(crate) unsafe fn module_get_function(module: CuModule, entry: &CStr) -> SysR
             entry.as_ptr().cast(),
         )
     })?;
-    // For static-SMEM-heavy kernels (>= 32 KiB, e.g. QMMA MoE, WY GDP, TC MQA), request 100%
-    // SMEM carveout so 2 CTAs/SM remain resident concurrently on 99-100 KiB SMs (e.g. sm_121a).
+    // For static-SMEM-heavy kernels (>= 32 KiB), request 100% SMEM carveout so
+    // 2 CTAs/SM remain resident concurrently on 99-100 KiB SMs.
     let mut static_smem: c_int = 0;
-    if unsafe {
+    // SAFETY: `func` was just returned by `cuModuleGetFunction` and `static_smem` is a live local.
+    let attr_st = unsafe {
         cu::cuFuncGetAttribute(
             &raw mut static_smem,
             cu::CUfunction_attribute::CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES,
             func,
         )
-    } == cu::CUresult::CUDA_SUCCESS
-        && static_smem >= 32 * 1024
-    {
+    };
+    if attr_st == cu::CUresult::CUDA_SUCCESS && static_smem >= 32 * 1024 {
+        // SAFETY: `func` is live; carveout hint `100` requests maximum shared memory.
         let _ = unsafe {
             cu::cuFuncSetAttribute(
                 func,
@@ -1017,6 +1126,97 @@ pub(crate) unsafe fn graph_instantiate(graph: CuGraph) -> SysResult<CuGraphExec>
     // or uploads a graph at instantiation.
     check("cuGraphInstantiateWithFlags", unsafe {
         cu::cuGraphInstantiateWithFlags(&raw mut exec, graph.raw() as cu::CUgraph, 0)
+    })?;
+    Ok(CuGraphExec::from_raw(exec as usize))
+}
+
+/// Assigns per-node scheduling priorities to kernel nodes in `graph` and
+/// instantiates it with `CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY`.
+///
+/// Kernel nodes whose function handle is in `low_funcs` receive `least_prio`;
+/// all other kernel nodes receive `greatest_prio`. Driver/library kernel nodes
+/// that reject parameter queries or attribute writes are skipped rather than
+/// failing instantiation.
+///
+/// # Safety
+///
+/// `graph` must be live.
+///
+/// # Errors
+///
+/// [`SysError::Driver`] when querying graph nodes or instantiating the graph
+/// fails.
+pub(crate) unsafe fn graph_instantiate_with_priorities(
+    graph: CuGraph,
+    greatest_prio: i32,
+    least_prio: i32,
+    low_funcs: &std::collections::HashSet<usize>,
+) -> SysResult<CuGraphExec> {
+    let raw_graph = graph.raw() as cu::CUgraph;
+    let mut num_nodes: usize = 0;
+    // SAFETY: `raw_graph` is live; null buffer queries the node count.
+    check("cuGraphGetNodes", unsafe {
+        cu::cuGraphGetNodes(raw_graph, std::ptr::null_mut(), &raw mut num_nodes)
+    })?;
+    if num_nodes > 0 {
+        let mut nodes: Vec<cu::CUgraphNode> = vec![std::ptr::null_mut(); num_nodes];
+        // SAFETY: `nodes` has space for `num_nodes` handles.
+        check("cuGraphGetNodes", unsafe {
+            cu::cuGraphGetNodes(raw_graph, nodes.as_mut_ptr(), &raw mut num_nodes)
+        })?;
+        let mut n_high = 0usize;
+        let mut n_low = 0usize;
+        for &node in &nodes[..num_nodes] {
+            let mut node_type = cu::CUgraphNodeType::CU_GRAPH_NODE_TYPE_EMPTY;
+            // SAFETY: `node` was returned by `cuGraphGetNodes` for `raw_graph`.
+            if unsafe { cu::cuGraphNodeGetType(node, &raw mut node_type) }
+                != cu::CUresult::CUDA_SUCCESS
+                || node_type != cu::CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL
+            {
+                continue;
+            }
+            // SAFETY: zeroed POD struct filled by `cuGraphKernelNodeGetParams_v2`.
+            let mut params: cu::CUDA_KERNEL_NODE_PARAMS = unsafe { std::mem::zeroed() };
+            // SAFETY: `node` is a kernel node in `raw_graph` and `params` is a live local.
+            let got_params = unsafe { cu::cuGraphKernelNodeGetParams_v2(node, &raw mut params) };
+            let is_low = if got_params == cu::CUresult::CUDA_SUCCESS {
+                low_funcs.contains(&(params.func as usize))
+            } else {
+                false
+            };
+            let prio = if is_low { least_prio } else { greatest_prio };
+            let attr = cu::CUkernelNodeAttrValue { priority: prio };
+            // SAFETY: `node` is a kernel node in `raw_graph` and `attr` carries
+            // a valid priority value returned by `cuCtxGetStreamPriorityRange`.
+            let status = unsafe {
+                cu::cuGraphKernelNodeSetAttribute(
+                    node,
+                    cu::CUkernelNodeAttrID::CU_LAUNCH_ATTRIBUTE_PRIORITY,
+                    &raw const attr,
+                )
+            };
+            if status == cu::CUresult::CUDA_SUCCESS {
+                if is_low {
+                    n_low += 1;
+                } else {
+                    n_high += 1;
+                }
+            }
+        }
+        tracing::debug!(
+            num_nodes,
+            n_high,
+            n_low,
+            greatest_prio,
+            least_prio,
+            "configured CUDA graph kernel node priorities"
+        );
+    }
+    let mut exec: cu::CUgraphExec = std::ptr::null_mut();
+    let flags = cu::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_USE_NODE_PRIORITY as u64;
+    // SAFETY: `raw_graph` is live; `exec` is a live local; `flags` enables per-node priority.
+    check("cuGraphInstantiateWithFlags", unsafe {
+        cu::cuGraphInstantiateWithFlags(&raw mut exec, raw_graph, flags)
     })?;
     Ok(CuGraphExec::from_raw(exec as usize))
 }
@@ -1847,31 +2047,63 @@ struct Mx8PlanKey {
     out_f32: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Mx8BucketKey {
+    m_bucket: i32,
+    n: i32,
+    k: i32,
+    out_f32: bool,
+}
+
+const fn mx8_m_bucket(m: i32) -> i32 {
+    if m >= 12_288 {
+        16_384
+    } else if m >= 6_144 {
+        8_192
+    } else if m >= 3_072 {
+        4_096
+    } else if m >= 1_536 {
+        2_048
+    } else {
+        128
+    }
+}
+
 struct Mx8CachedPlan {
     desc: LtDesc,
     a_desc: LtLayout,
     b_desc: LtLayout,
     c_desc: LtLayout,
     algo: lt::cublasLtMatmulAlgo_t,
+    cands: [lt::cublasLtMatmulAlgo_t; 16],
+    num_cands: usize,
+    tuned: bool,
 }
 
 // SAFETY: `Mx8CachedPlan` is only accessed while holding `mx8_plan_cache()` mutex.
 unsafe impl Send for Mx8CachedPlan {}
 
-type Mx8PlanCache = Mutex<HashMap<Mx8PlanKey, Option<Mx8CachedPlan>>>;
-
-fn mx8_plan_cache() -> &'static Mx8PlanCache {
-    static CACHE: std::sync::OnceLock<Mx8PlanCache> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+struct Mx8CacheState {
+    plans: HashMap<Mx8PlanKey, Option<Mx8CachedPlan>>,
+    bucket_best: HashMap<Mx8BucketKey, lt::cublasLtMatmulAlgo_t>,
 }
 
-fn build_mx8_plan(
-    lt_handle: lt::cublasLtHandle_t,
-    key: Mx8PlanKey,
-    workspace: DevicePtr,
-    workspace_bytes: u64,
-) -> Option<Mx8CachedPlan> {
+// SAFETY: `cublasLtMatmulAlgo_t` is a plain value struct accessed only under the cache mutex.
+unsafe impl Send for Mx8CacheState {}
+
+fn mx8_plan_cache() -> &'static Mutex<Mx8CacheState> {
+    static CACHE: std::sync::OnceLock<Mutex<Mx8CacheState>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(Mx8CacheState {
+            plans: HashMap::new(),
+            bucket_best: HashMap::new(),
+        })
+    })
+}
+
+fn mx8_create_desc(workspace: DevicePtr) -> Option<LtDesc> {
     let mut desc: lt::cublasLtMatmulDesc_t = std::ptr::null_mut();
+    // SAFETY: `desc` is a live local pointer for `cublasLtMatmulDescCreate`.
     let st = unsafe {
         lt::cublasLtMatmulDescCreate(
             &raw mut desc,
@@ -1889,6 +2121,7 @@ fn build_mx8_plan(
     let smode = lt::cublasLtMatmulMatrixScale_t::CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0;
     let dummy_sf = workspace.raw() as *const c_void;
 
+    // SAFETY: `desc.0` is live and each attribute pointer points to a live stack value of matching size.
     let ok_attrs = unsafe {
         lt::cublasLtMatmulDescSetAttribute(
             desc.0,
@@ -1927,15 +2160,28 @@ fn build_mx8_plan(
                 size_of::<*const c_void>(),
             ) == lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS
     };
-    if !ok_attrs {
-        return None;
-    }
+    ok_attrs.then_some(desc)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "cuBLASLt heuristic enumeration and algorithm verification"
+)]
+fn build_mx8_plan(
+    lt_handle: lt::cublasLtHandle_t,
+    key: Mx8PlanKey,
+    workspace: DevicePtr,
+    workspace_bytes: u64,
+    bucket_best: &HashMap<Mx8BucketKey, lt::cublasLtMatmulAlgo_t>,
+) -> Option<Mx8CachedPlan> {
+    let desc = mx8_create_desc(workspace)?;
 
     let make_layout = |dt: lt::cudaDataType, rows: i32, cols: i32, ld: i32| -> Option<LtLayout> {
+        let r = u64::try_from(rows).ok()?;
+        let c = u64::try_from(cols).ok()?;
         let mut l: lt::cublasLtMatrixLayout_t = std::ptr::null_mut();
-        let st = unsafe {
-            lt::cublasLtMatrixLayoutCreate(&raw mut l, dt, rows as u64, cols as u64, i64::from(ld))
-        };
+        // SAFETY: `l` is a live local pointer for `cublasLtMatrixLayoutCreate`.
+        let st = unsafe { lt::cublasLtMatrixLayoutCreate(&raw mut l, dt, r, c, i64::from(ld)) };
         (st == lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS).then_some(LtLayout(l))
     };
 
@@ -1948,7 +2194,53 @@ fn build_mx8_plan(
     let b_desc = make_layout(lt::cudaDataType::CUDA_R_8F_E4M3, key.k, key.m, key.k)?;
     let c_desc = make_layout(out_dt, key.n, key.m, key.ldy)?;
 
+    let mut cands = [lt::cublasLtMatmulAlgo_t { data: [0; 8] }; 16];
+    let bkey = Mx8BucketKey {
+        m_bucket: mx8_m_bucket(key.m),
+        n: key.n,
+        k: key.k,
+        out_f32: key.out_f32,
+    };
+    if let Some(&saved) = bucket_best.get(&bkey) {
+        let mut chk = lt::cublasLtMatmulHeuristicResult_t {
+            algo: lt::cublasLtMatmulAlgo_t { data: [0; 8] },
+            workspaceSize: 0,
+            state: lt::cublasStatus_t::CUBLAS_STATUS_NOT_SUPPORTED,
+            wavesCount: 0.0,
+            reserved: [0; 4],
+        };
+        // SAFETY: all handles are live and `saved`/`chk` are valid stack structs.
+        let chk_st = unsafe {
+            lt::cublasLtMatmulAlgoCheck(
+                lt_handle,
+                desc.0,
+                a_desc.0,
+                b_desc.0,
+                c_desc.0,
+                c_desc.0,
+                &raw const saved,
+                &raw mut chk,
+            )
+        };
+        if chk_st == lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+            && chk.state == lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS
+            && (chk.workspaceSize as u64) <= workspace_bytes
+        {
+            return Some(Mx8CachedPlan {
+                desc,
+                a_desc,
+                b_desc,
+                c_desc,
+                algo: saved,
+                cands,
+                num_cands: 0,
+                tuned: true,
+            });
+        }
+    }
+
     let mut pref: lt::cublasLtMatmulPreference_t = std::ptr::null_mut();
+    // SAFETY: `pref` is a live local pointer.
     if unsafe { lt::cublasLtMatmulPreferenceCreate(&raw mut pref) }
         != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS
     {
@@ -1956,6 +2248,7 @@ fn build_mx8_plan(
     }
     let pref = LtPreference(pref);
     let budget = workspace_bytes;
+    // SAFETY: `pref.0` is live and `budget` has matching size `size_of::<u64>()`.
     let _ = unsafe {
         lt::cublasLtMatmulPreferenceSetAttribute(
             pref.0,
@@ -1973,6 +2266,7 @@ fn build_mx8_plan(
         reserved: [0; 4],
     }; 16];
     let mut found: c_int = 0;
+    // SAFETY: all descriptor handles are live and `results` holds 16 entries.
     let st = unsafe {
         lt::cublasLtMatmulAlgoGetHeuristic(
             lt_handle,
@@ -1987,18 +2281,22 @@ fn build_mx8_plan(
             &raw mut found,
         )
     };
-    if st != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS || found <= 0 {
+    let found_n = usize::try_from(found).unwrap_or(0);
+    if st != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS || found_n == 0 {
         return None;
     }
 
     let mut chosen: Option<lt::cublasLtMatmulAlgo_t> = None;
-    for res in results.iter().take(found as usize) {
+    let mut picked_s1 = false;
+    let mut num_cands = 0usize;
+    for res in results.iter().take(found_n) {
         if res.state != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS
             || (res.workspaceSize as u64) > workspace_bytes
         {
             continue;
         }
         let mut chk = results[0];
+        // SAFETY: all handles and stack structs are live.
         let chk_st = unsafe {
             lt::cublasLtMatmulAlgoCheck(
                 lt_handle,
@@ -2022,6 +2320,7 @@ fn build_mx8_plan(
         }
         let mut splitk: i32 = 1;
         let mut red: i32 = 0;
+        // SAFETY: `res.algo` and stack locals are live with matching sizes.
         let _ = unsafe {
             lt::cublasLtMatmulAlgoConfigGetAttribute(
                 &raw const res.algo,
@@ -2031,6 +2330,7 @@ fn build_mx8_plan(
                 std::ptr::null_mut(),
             )
         };
+        // SAFETY: `res.algo` and stack locals are live with matching sizes.
         let _ = unsafe {
             lt::cublasLtMatmulAlgoConfigGetAttribute(
                 &raw const res.algo,
@@ -2041,8 +2341,14 @@ fn build_mx8_plan(
             )
         };
         if splitk == 1 && red == 0 {
-            chosen = Some(res.algo);
-            break;
+            if !picked_s1 {
+                chosen = Some(res.algo);
+                picked_s1 = true;
+            }
+            if num_cands < cands.len() {
+                cands[num_cands] = res.algo;
+                num_cands += 1;
+            }
         }
     }
     let algo = chosen?;
@@ -2052,7 +2358,157 @@ fn build_mx8_plan(
         b_desc,
         c_desc,
         algo,
+        cands,
+        num_cands,
+        tuned: false,
     })
+}
+
+/// Empirically benchmarks `plan.cands[..plan.num_cands]` on `stream` and selects
+/// the fastest tile, sharing the winner across its `(M_bucket, N, K, out_f32)`
+/// bucket. Must only be called when `stream` is not capturing and `beta == 0.0`.
+///
+/// # Safety
+///
+/// All device pointers in `call` and `workspace` must be live for the duration
+/// of the timed launches on `stream`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "CUDA event timing loop over candidate cuBLASLt algorithms"
+)]
+unsafe fn autotune_mx8_plan(
+    lt_handle: lt::cublasLtHandle_t,
+    plan: &mut Mx8CachedPlan,
+    call: &Mxfp8GemmCall,
+    workspace: DevicePtr,
+    workspace_size: usize,
+    stream: CuStream,
+) {
+    let mut cap_st = cu::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+    let raw_stream = stream.raw() as cu::CUstream;
+    // SAFETY: `stream` is live and `cap_st` is a live local.
+    let cap_rc = unsafe { cu::cuStreamIsCapturing(raw_stream, &raw mut cap_st) };
+    let is_cap_ok = cap_rc == cu::CUresult::CUDA_SUCCESS;
+    if !is_cap_ok || cap_st != cu::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE {
+        return;
+    }
+
+    let mut e0: cu::CUevent = std::ptr::null_mut();
+    let mut e1: cu::CUevent = std::ptr::null_mut();
+    // SAFETY: `e0` and `e1` are live locals; flag `0` enables timing.
+    let ev_ok = unsafe {
+        cu::cuEventCreate(&raw mut e0, 0) == cu::CUresult::CUDA_SUCCESS
+            && cu::cuEventCreate(&raw mut e1, 0) == cu::CUresult::CUDA_SUCCESS
+    };
+    if !ev_ok {
+        if !e0.is_null() {
+            // SAFETY: `e0` was created above.
+            let _ = unsafe { cu::cuEventDestroy_v2(e0) };
+        }
+        if !e1.is_null() {
+            // SAFETY: `e1` was created above.
+            let _ = unsafe { cu::cuEventDestroy_v2(e1) };
+        }
+        return;
+    }
+
+    let alpha: f32 = 1.0;
+    let beta: f32 = 0.0;
+    let mut best_ms = f32::INFINITY;
+    let mut best_idx = 0usize;
+    let cu_stream = stream.raw() as cu::CUstream;
+    let lt_stream = stream.raw() as lt::cudaStream_t;
+
+    for (ci, algo) in plan.cands.iter().take(plan.num_cands).enumerate() {
+        // Warmup launch.
+        // SAFETY: caller guarantees device pointers and handles remain live on `stream`.
+        let wst = unsafe {
+            lt::cublasLtMatmul(
+                lt_handle,
+                plan.desc.0,
+                (&raw const alpha).cast::<c_void>(),
+                call.w_fp8.raw() as *const c_void,
+                plan.a_desc.0,
+                call.x_fp8.raw() as *const c_void,
+                plan.b_desc.0,
+                (&raw const beta).cast::<c_void>(),
+                call.y.raw() as *const c_void,
+                plan.c_desc.0,
+                call.y.raw() as *mut c_void,
+                plan.c_desc.0,
+                std::ptr::from_ref(algo),
+                workspace.raw() as *mut c_void,
+                workspace_size,
+                lt_stream,
+            )
+        };
+        if wst != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+            continue;
+        }
+        // SAFETY: `e0`, `e1`, and `cu_stream` are live.
+        let _ = unsafe { cu::cuEventRecord(e0, cu_stream) };
+        let mut rep_ok = true;
+        for _ in 0..2 {
+            // SAFETY: caller guarantees device pointers and handles remain live on `stream`.
+            let st = unsafe {
+                lt::cublasLtMatmul(
+                    lt_handle,
+                    plan.desc.0,
+                    (&raw const alpha).cast::<c_void>(),
+                    call.w_fp8.raw() as *const c_void,
+                    plan.a_desc.0,
+                    call.x_fp8.raw() as *const c_void,
+                    plan.b_desc.0,
+                    (&raw const beta).cast::<c_void>(),
+                    call.y.raw() as *const c_void,
+                    plan.c_desc.0,
+                    call.y.raw() as *mut c_void,
+                    plan.c_desc.0,
+                    std::ptr::from_ref(algo),
+                    workspace.raw() as *mut c_void,
+                    workspace_size,
+                    lt_stream,
+                )
+            };
+            if st != lt::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
+                rep_ok = false;
+                break;
+            }
+        }
+        // SAFETY: `e0`, `e1`, and `cu_stream` are live.
+        let _ = unsafe { cu::cuEventRecord(e1, cu_stream) };
+        // SAFETY: `e1` was recorded on `cu_stream`.
+        let _ = unsafe { cu::cuEventSynchronize(e1) };
+        if rep_ok {
+            let mut ms = f32::INFINITY;
+            // SAFETY: both events were recorded and `e1` has completed.
+            if unsafe { cu::cuEventElapsedTime_v2(&raw mut ms, e0, e1) }
+                == cu::CUresult::CUDA_SUCCESS
+                && ms < best_ms
+            {
+                best_ms = ms;
+                best_idx = ci;
+            }
+        }
+    }
+
+    // SAFETY: `e0` and `e1` were created in this function and are no longer in use.
+    let _ = unsafe { cu::cuEventDestroy_v2(e0) };
+    // SAFETY: `e1` was created in this function and is no longer in use.
+    let _ = unsafe { cu::cuEventDestroy_v2(e1) };
+
+    plan.algo = plan.cands[best_idx];
+    plan.tuned = true;
+    tracing::debug!(
+        m = call.m,
+        n = call.n,
+        k = call.k,
+        out_f32 = call.out_f32,
+        best_idx,
+        num_cands = plan.num_cands,
+        best_ms = format_args!("{:.3}", best_ms * 0.5),
+        "autotuned cuBLASLt MXFP8 bucket"
+    );
 }
 
 /// Runs one block-scaled MXFP8 (`VEC32_UE8M0`) cuBLASLt matmul.
@@ -2080,17 +2536,31 @@ pub(crate) unsafe fn blas_lt_matmul_mxfp8(
         ldy: call.ldy,
         out_f32: call.out_f32,
     };
+    let bkey = Mx8BucketKey {
+        m_bucket: mx8_m_bucket(call.m),
+        n: call.n,
+        k: call.k,
+        out_f32: call.out_f32,
+    };
 
     let mut cache = mx8_plan_cache().lock();
-    let entry = cache
-        .entry(key)
-        .or_insert_with(|| build_mx8_plan(lt_handle, key, workspace, workspace_bytes));
-    let Some(plan) = entry.as_ref() else {
+    if !cache.plans.contains_key(&key) {
+        let built = build_mx8_plan(
+            lt_handle,
+            key,
+            workspace,
+            workspace_bytes,
+            &cache.bucket_best,
+        );
+        cache.plans.insert(key, built);
+    }
+    let Some(plan) = cache.plans.get_mut(&key).and_then(Option::as_mut) else {
         return Ok(false);
     };
 
     let a_sf = call.w_scale_lt.raw() as *const c_void;
     let b_sf = call.x_scale_lt.raw() as *const c_void;
+    // SAFETY: `plan.desc.0` is live and `a_sf` is a live stack pointer.
     check_lt("cublasLtMatmulDescSetAttribute", unsafe {
         lt::cublasLtMatmulDescSetAttribute(
             plan.desc.0,
@@ -2099,6 +2569,7 @@ pub(crate) unsafe fn blas_lt_matmul_mxfp8(
             size_of::<*const c_void>(),
         )
     })?;
+    // SAFETY: `plan.desc.0` is live and `b_sf` is a live stack pointer.
     check_lt("cublasLtMatmulDescSetAttribute", unsafe {
         lt::cublasLtMatmulDescSetAttribute(
             plan.desc.0,
@@ -2108,9 +2579,28 @@ pub(crate) unsafe fn blas_lt_matmul_mxfp8(
         )
     })?;
 
+    let workspace_size = as_size("cublasLtMatmul", workspace_bytes)?;
+    if !plan.tuned && call.beta == 0.0 && call.m >= 512 && plan.num_cands > 1 {
+        // SAFETY: caller guarantees all device pointers in `call` and `workspace` are live.
+        unsafe { autotune_mx8_plan(lt_handle, plan, call, workspace, workspace_size, stream) };
+        if plan.tuned {
+            let winner = plan.algo;
+            cache.bucket_best.insert(bkey, winner);
+        }
+    }
+
+    let plan = cache
+        .plans
+        .get(&key)
+        .and_then(Option::as_ref)
+        .ok_or(SysError::Host {
+            op: "cublasLtMatmul",
+            what: "cached MXFP8 plan disappeared",
+        })?;
+
     let alpha: f32 = 1.0;
     let beta: f32 = call.beta;
-    let workspace_size = as_size("cublasLtMatmul", workspace_bytes)?;
+    // SAFETY: caller guarantees every device pointer in `call` and `workspace` remains live on `stream`.
     check_lt("cublasLtMatmul", unsafe {
         lt::cublasLtMatmul(
             lt_handle,
