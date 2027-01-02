@@ -1,9 +1,12 @@
 import { state } from "../state.js";
 import { $, $$, esc, api, loadKeys, fmtCost, fmtUsd, fmtInt, fmtCompact, fmtDate } from "../api.js";
-import { setTopbar, updateNavCounts, openDrawer, closeDrawer, openModal, closeModal, formatKeyName, toast } from "../ui.js";
+import { setTopbar, updateNavCounts, openDrawer, closeDrawer, showSecret, formatKeyName, toast } from "../ui.js";
 
 let selectedKeyId = null;
 let drawerState = null;
+// Ids with a regeneration running. Kept here and not on the button, which
+// every repaint of the drawer replaces.
+const regenerating = new Set();
 
 function childrenOf(id) {
   return state.keys.filter(k => k.parent_id === id);
@@ -317,6 +320,17 @@ function paintKeyDrawer() {
         </label>
       </div>
 
+      <div class="s-inset s-stack">
+        <dl class="s-facts">
+          <div><dt>Created</dt><dd>${esc(fmtDate(detail.created_at))}</dd></div>
+          <div><dt>Last regenerated</dt><dd id="kd-regenerated-at">${detail.secret_regenerated_at ? esc(fmtDate(detail.secret_regenerated_at)) : "Never"}</dd></div>
+        </dl>
+        <div class="s-row">
+          <span class="s-hint" style="flex:1">Replaces the secret. The current one stops working immediately.</span>
+          <button type="button" id="kd-regenerate" class="s-btn s-btn--outline" ${regenerating.has(detail.id) ? "disabled" : ""}>${regenerating.has(detail.id) ? "Regenerating…" : "Regenerate key"}</button>
+        </div>
+      </div>
+
       <div class="s-row">
         <button type="button" id="kd-view-logs" class="s-btn s-btn--outline">View request logs</button>
       </div>
@@ -481,6 +495,7 @@ function paintKeyDrawer() {
       if (err.message !== "unauthorized") toast(err.message, { error: true });
     }
   });
+  $("#kd-regenerate")?.addEventListener("click", () => regenerateKey(detail));
   $("#kd-view-logs")?.addEventListener("click", () => {
     Object.assign(state.logFilter, { token_id: detail.id, model: "", backend: "", status: "", statusChip: "all" });
     closeDrawer();
@@ -560,21 +575,8 @@ async function saveKey() {
     if (isNew) {
       const created = await api("/admin/tokens", { method: "POST", body: JSON.stringify(body) });
       closeDrawer();
-      openModal(`
-        <h3 class="s-h3">Key created</h3>
-        <div class="s-alert s-alert--warn">Copy this token now — it is shown exactly once.</div>
-        <div class="s-row">
-          <code id="new-token" class="s-code" style="flex:1; word-break:break-all">${esc(created.token)}</code>
-          <button type="button" id="copy-new-token" class="s-btn s-btn--sm">Copy</button>
-        </div>
-        <div class="s-row" style="justify-content:flex-end">
-          <button type="button" id="done-new-token" class="s-btn s-btn--primary">Done</button>
-        </div>
-      `);
-      $("#copy-new-token")?.addEventListener("click", e => {
-        navigator.clipboard?.writeText(created.token).then(() => { e.target.textContent = "Copied!"; });
-      });
-      $("#done-new-token")?.addEventListener("click", () => { closeModal(); renderKeys({ reload: true }); });
+      await showSecret({ title: "Key created", name: created.name, secret: created.token });
+      if (state.currentTab === "keys") await renderKeys({ reload: true });
     } else {
       await api("/admin/tokens/" + encodeURIComponent(detail.id), { method: "PATCH", body: JSON.stringify(body) });
       closeDrawer();
@@ -584,6 +586,77 @@ async function saveKey() {
   } catch (err) {
     if (err.message !== "unauthorized") toast(err.message, { error: true });
   }
+}
+
+async function regenerateKey(detail) {
+  if (regenerating.has(detail.id)) return;
+  const childCount = (detail.children || []).length;
+  const msg = [
+    `Regenerate key "${detail.name}"?`,
+    "The current key stops working immediately. Every service using it will fail until you give it the new key. Limits and usage history stay.",
+  ];
+  if (childCount > 0) {
+    msg.push(`Its ${childCount} child ${childCount === 1 ? "key keeps" : "keys keep"} working. After a leak, review them too.`);
+  }
+  if (!confirm(msg.join("\n\n"))) return;
+
+  const path = "/admin/tokens/" + encodeURIComponent(detail.id);
+  const before = detail.secret_regenerated_at;
+  let done = null;
+  let failure = null;
+  regenerating.add(detail.id);
+  repaintOverview(detail.id);
+  try {
+    done = await api(path + "/regenerate", { method: "POST" });
+    setRegeneratedAt(detail, done.secret_regenerated_at);
+  } catch (err) {
+    failure = err;
+    // A lost answer is not a refusal: the old key may be dead already, and
+    // only the date can tell.
+    if (err.message !== "unauthorized") {
+      const now = await api(path).catch(() => null);
+      if (now) setRegeneratedAt(detail, now.secret_regenerated_at);
+      failure = new Error(regenerationFailure(detail.name, err, before, now));
+    }
+  } finally {
+    regenerating.delete(detail.id);
+    repaintOverview(detail.id);
+  }
+  if (failure) {
+    if (failure.message !== "unauthorized") alert(failure.message);
+    return;
+  }
+
+  // Counted by the router with the change, so it includes a child created
+  // after this drawer was opened.
+  const kids = (done.warnings || []).find(w => w.code === "child_keys_unchanged");
+  await showSecret({
+    title: "Key regenerated",
+    name: done.name,
+    secret: done.token,
+    note: kids ? `${kids.message} After a leak, review them too.` : "",
+  });
+  $("#kd-regenerate")?.focus();
+}
+
+function regenerationFailure(name, err, before, now) {
+  const head = `Regenerating "${name}" failed: ${err.message}`;
+  if (!now) return `${head}\n\nThe router could not be asked whether the key changed. The current key may have stopped working: check "Last regenerated" before you rely on it.`;
+  if (now.secret_regenerated_at !== before) return `${head}\n\nThe key was replaced, but its new secret did not arrive and cannot be shown again. The old key no longer works. Regenerate it again to get a key you can use.`;
+  return `${head}\n\n"Last regenerated" has not changed, so the current key should still work.`;
+}
+
+// The drawer may have been closed and opened again meanwhile, with a fresh copy
+// of the key read before the change.
+function setRegeneratedAt(detail, at) {
+  detail.secret_regenerated_at = at;
+  if (drawerState?.detail?.id === detail.id) drawerState.detail.secret_regenerated_at = at;
+}
+
+// Only the overview shows regeneration; repainting another tab would take the
+// focus out of a field being edited.
+function repaintOverview(id) {
+  if (drawerState?.detail?.id === id && drawerState.tab === "overview") paintKeyDrawer();
 }
 
 async function deleteKey() {

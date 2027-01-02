@@ -285,7 +285,7 @@ resident, because memory is not the constraint here — compute is.
 
 ## Admin UI
 
-Open `/admin/ui` (on the admin listener if `admin_listen` is set, otherwise the main one) and sign in with the admin token. It covers key management (create with limits, allowlist and forced-flex models; edit, disable, delete), per-key usage stat cards, a 30-day token chart split by input/output, backend, model and exclusive-group editors (including private models, per-kind base URLs, scheduling class, concurrency, token caps and QoS deadlines), and a filterable request log with a detail drawer. The page is a single embedded file that talks to the JSON API below — a custom UI (e.g. Next.js) can use the same API.
+Open `/admin/ui` (on the admin listener if `admin_listen` is set, otherwise the main one) and sign in with the admin token. It covers key management (create with limits, allowlist and forced-flex models; edit, disable, regenerate, delete), per-key usage stat cards, a 30-day token chart split by input/output, backend, model and exclusive-group editors (including private models, per-kind base URLs, scheduling class, concurrency, token caps and QoS deadlines), and a filterable request log with a detail drawer. **Regenerate key** in a key's drawer gives the key a new secret after a confirmation, and the drawer shows when that last happened (not who did it: administrators share one sign-in). A new secret is shown once, in a window that closes only with **Done**. On plain HTTP, other than `localhost`, browsers refuse clipboard access, so **Copy** selects the secret and asks you to copy it by hand. See [Regenerating keys](#regenerating-keys). The page is embedded in the binary and talks to the JSON API below — a custom UI (e.g. Next.js) can use the same API.
 
 ## Admin API
 
@@ -297,6 +297,7 @@ All endpoints require `Authorization: Bearer <admin token>`. When `admin_listen`
 | `GET` | `/admin/tokens` | List keys with limit settings and current-window usage — never secrets. |
 | `GET` | `/admin/tokens/{id}` | Key detail with today / this-week / this-month / all-time usage aggregates. |
 | `PATCH` | `/admin/tokens/{id}` | Update any of name, `disabled`, limits, resets, `allowed_models`, `flex_models` (`null` clears). Takes effect immediately. |
+| `POST` | `/admin/tokens/{id}/regenerate` | Give any key a new secret. No body. Returns the plaintext token once; the old one stops working immediately. See [Regenerating keys](#regenerating-keys). |
 | `DELETE` | `/admin/tokens/{id}` | Delete a key (request logs are retained). Takes effect immediately. |
 | `GET` | `/admin/logs` | Request logs; filters `token_id`, `model`, `status`, `since`/`until` (RFC3339); keyset pagination via `limit` + `cursor`/`next_cursor`. |
 | `GET` | `/admin/logs/{id}` | One log row. |
@@ -325,6 +326,52 @@ Backends additionally accept `scheduling_class`, `exclusive_group_id`, `max_conc
 Catalog writes are validated (unknown backend in a target, zero weight, both key sources set, unset `api_key_env`, …) and are applied to the live routing table before the response returns; the previous table stays in use if the rebuild fails.
 
 Reset intervals are `never` (default), `daily`, `weekly` (Monday 00:00 UTC), or `monthly` — all windows are UTC. There is also an unauthenticated `GET /healthz` on each listener, and `GET /admin/ui` (the page itself carries no data).
+
+## Regenerating keys
+
+Regenerating replaces a key's secret and nothing else: its id, name, limits, usage history, model access and enabled/disabled state stay. There is no grace period. New requests with the old secret get `401` as soon as the call returns; requests already accepted finish.
+
+| Method | Path | Credential | Target |
+|---|---|---|---|
+| `POST` | `/admin/tokens/{id}/regenerate` | admin token | any key |
+| `POST` | `/v1/keys/self/regenerate` | a service's own key | that key |
+| `POST` | `/v1/keys/{id}/regenerate` | a service's own key | a child key it created |
+
+The `/v1/keys` routes are for a service: an enabled top-level key with `can_create_children`.
+
+- A key without `can_create_children` gets `403`, for itself and for children it created earlier. Its secret, and theirs, keep working for normal requests, but only an administrator can replace them.
+- A child key gets `403`, even for itself. The service that created it, or an administrator, replaces it.
+- An id that is not the caller's own child gets `404`, whether or not it exists. That includes the caller's own id: use `self`.
+
+All three take no body and answer `200` with `Cache-Control: no-store`, the key's usual fields and:
+
+```json
+{
+  "secret_regenerated_at": "2027-01-02T16:29:18.225023Z",
+  "token": "sk-...",
+  "warnings": [
+    {
+      "code": "child_keys_unchanged",
+      "child_count": 2,
+      "message": "2 child keys were not changed and keep their current secrets."
+    }
+  ]
+}
+```
+
+`token` is in this response only. Only its hash is stored, and the list, detail and edit responses never contain a secret; they do carry `secret_regenerated_at`, `null` for a key that was never regenerated. `warnings` is empty when the key has no children.
+
+### For client authors
+
+- **Store the new secret before doing anything else.** The old one is already dead and the new one cannot be read again.
+- **Never retry `/v1/keys/self/regenerate` automatically**, including through an HTTP library's retry policy. If its response is lost, the caller may no longer hold a working key, and only an administrator can recover it, by regenerating the key again.
+- If the response for a child key is lost, its parent can regenerate the child again.
+
+### For operators
+
+- **Child keys survive their parent's regeneration.** After a parent key leaks, its existing children stay valid until each is regenerated or deleted. Review them: whoever held the leaked key could have created or regenerated some.
+- **Run one router process per database.** Each process keeps its keys in memory, so a second one would go on accepting the old secret, and refusing the new one, until it restarts.
+- **Restoring an older database backup can revive old secrets**, and drops the newer ones. After a restore, regenerate every key that was regenerated since the backup was taken, and delete again those that were deleted.
 
 ## Behavior details
 
