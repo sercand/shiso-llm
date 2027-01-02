@@ -3,15 +3,15 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderName, StatusCode, header};
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
 
 use crate::error::AppError;
-use crate::key_changes;
+use crate::key_changes::{self, Regenerated};
 use crate::limits::{ResetInterval, UsageSnapshot};
 use crate::state::AppState;
-use crate::tokens::{KeyRecord, generate_token, hash_token};
+use crate::tokens::{ADMIN_KEY_ID, KeyRecord, generate_token, hash_token};
 
 use super::usage::{Filters, usage_windows};
 
@@ -240,6 +240,47 @@ pub(crate) async fn update_token(
     })
     .await?;
     Ok(Json(record))
+}
+
+/// `POST /admin/tokens/{id}/regenerate`: give any key a new secret.
+pub(crate) async fn regenerate_token(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<RegeneratedResponse, AppError> {
+    let token = generate_token();
+    let hash = hash_token(&token);
+    let done = key_changes::run(&state, move |state| {
+        let target = state.db.get(&id)?.ok_or(AppError::NotFound)?;
+        key_changes::regenerate(state, ADMIN_KEY_ID, target, hash)
+    })
+    .await?;
+    Ok(regenerated_response(&done, &token))
+}
+
+pub(crate) type RegeneratedResponse = ([(HeaderName, &'static str); 1], Json<serde_json::Value>);
+
+/// The one response that carries a regenerated secret, for the admin and the
+/// service routes alike. `no-store`, so that no cache keeps a copy.
+pub(crate) fn regenerated_response(done: &Regenerated, token: &str) -> RegeneratedResponse {
+    let warnings = match done.child_count {
+        0 => json!([]),
+        n => {
+            let message = if n == 1 {
+                "1 child key was not changed and keeps its current secret.".to_string()
+            } else {
+                format!("{n} child keys were not changed and keep their current secrets.")
+            };
+            json!([{
+                "code": "child_keys_unchanged",
+                "child_count": n,
+                "message": message,
+            }])
+        }
+    };
+    let mut body = serde_json::to_value(&done.record).expect("KeyRecord serializes");
+    body["token"] = json!(token);
+    body["warnings"] = warnings;
+    ([(header::CACHE_CONTROL, "no-store")], Json(body))
 }
 
 pub(crate) async fn delete_token(

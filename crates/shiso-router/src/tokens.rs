@@ -55,8 +55,9 @@ pub fn synthetic_key_name(token_id: &str) -> Option<&'static str> {
 /// (`backends.provider_type`, `backends.provider_config`) and per-target
 /// failover priority (`model_targets.priority`); version 16 added optional
 /// local per-backend USD credit limits (`backends.budget_limit_usd`,
-/// `backends.budget_reset_interval`).
-const SCHEMA_VERSION: i64 = 16;
+/// `backends.budget_reset_interval`); version 17 added
+/// `tokens.secret_regenerated_at`, when a key last got a new secret.
+const SCHEMA_VERSION: i64 = 17;
 
 /// A client API key as stored — everything except the secret, which exists
 /// only as a SHA-256 hash. Records are immutable snapshots: admin updates
@@ -89,6 +90,9 @@ pub struct KeyRecord {
     pub parent_id: Option<String>,
     /// Whether this top-level key may create child keys via `/v1/keys`.
     pub can_create_children: bool,
+    /// When the secret was last replaced, in RFC3339 format; `None` = the
+    /// key still has the secret it was created with.
+    pub secret_regenerated_at: Option<String>,
 }
 
 impl KeyRecord {
@@ -107,6 +111,7 @@ impl KeyRecord {
             flex_models: None,
             parent_id: None,
             can_create_children: false,
+            secret_regenerated_at: None,
         }
     }
 
@@ -283,7 +288,9 @@ impl Db {
         Ok(record)
     }
 
-    /// Overwrites the mutable columns of a key.
+    /// Overwrites the mutable columns of a key. The secret's hash and
+    /// `secret_regenerated_at` are not among them: only
+    /// [`Self::replace_hash`] writes those.
     ///
     /// Returns `Ok(None)` if the row did not exist.
     pub fn update(&self, record: &KeyRecord) -> Result<Option<[u8; 32]>> {
@@ -313,20 +320,25 @@ impl Db {
         Ok(Some(hash))
     }
 
-    /// Gives a key a new token hash, leaving every other column (and so its
-    /// limits, children and logs, which all hang off the id) untouched.
-    /// Call it inside `AppState::with_key_changes` and hand the returned old
+    /// Gives a key a new token hash and records when, leaving every other
+    /// column (and so its limits, children and logs, which all hang off the
+    /// id) untouched. Call it inside `AppState::with_key_changes` and hand the returned old
     /// hash to [`TokenCache::replace`] before leaving it.
     ///
     /// Returns `Ok(None)` if the key did not exist.
-    pub fn replace_hash(&self, id: &str, new_hash: &[u8; 32]) -> Result<Option<[u8; 32]>> {
+    pub fn replace_hash(
+        &self,
+        id: &str,
+        new_hash: &[u8; 32],
+        regenerated_at: &str,
+    ) -> Result<Option<[u8; 32]>> {
         let conn = self.writer();
         let Some(old_hash) = lookup_hash(&conn, id)? else {
             return Ok(None);
         };
         conn.execute(
-            "UPDATE tokens SET token_hash = ?2 WHERE id = ?1",
-            rusqlite::params![id, hex::encode(new_hash)],
+            "UPDATE tokens SET token_hash = ?2, secret_regenerated_at = ?3 WHERE id = ?1",
+            rusqlite::params![id, hex::encode(new_hash), regenerated_at],
         )?;
         Ok(Some(old_hash))
     }
@@ -386,7 +398,7 @@ impl Db {
 
 const RECORD_COLUMNS: &str = "id, name, created_at, disabled, credit_limit, \
      credit_limit_reset, token_limit, token_limit_reset, allowed_models, flex_models, \
-     parent_id, can_create_children";
+     parent_id, can_create_children, secret_regenerated_at";
 
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -412,7 +424,8 @@ fn migrate(conn: &Connection) -> Result<()> {
             allowed_models      TEXT,
             flex_models         TEXT,
             parent_id           TEXT,
-            can_create_children INTEGER NOT NULL DEFAULT 0
+            can_create_children INTEGER NOT NULL DEFAULT 0,
+            secret_regenerated_at TEXT
         );",
     )?;
 
@@ -450,6 +463,12 @@ fn migrate(conn: &Connection) -> Result<()> {
         (
             "can_create_children",
             "ALTER TABLE tokens ADD COLUMN can_create_children INTEGER NOT NULL DEFAULT 0",
+        ),
+        // Not backfilled from `created_at`: NULL means "never regenerated",
+        // which is true of every key older than the column.
+        (
+            "secret_regenerated_at",
+            "ALTER TABLE tokens ADD COLUMN secret_regenerated_at TEXT",
         ),
     ] {
         if !existing.contains(col) {
@@ -803,6 +822,7 @@ fn record_from_offset_row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::R
         flex_models,
         parent_id: row.get(offset + 10)?,
         can_create_children: row.get(offset + 11)?,
+        secret_regenerated_at: row.get(offset + 12)?,
     })
 }
 
@@ -1083,7 +1103,7 @@ mod tests {
     }
 
     #[test]
-    fn replace_hash_changes_only_the_hash() {
+    fn replace_hash_changes_only_the_hash_and_its_date() {
         let (_dir, db) = temp_db();
         let (old, new, other) = (hash_token("old"), hash_token("new"), hash_token("other"));
         let mut rec = record("id1", "a");
@@ -1093,18 +1113,41 @@ mod tests {
         db.insert(&rec, &old).unwrap();
         db.insert(&record("id2", "b"), &other).unwrap();
 
-        assert_eq!(db.replace_hash("id1", &new).unwrap(), Some(old));
-        assert_eq!(db.replace_hash("missing", &old).unwrap(), None);
+        let at = "2027-01-02T03:04:05Z";
+        assert_eq!(db.replace_hash("id1", &new, at).unwrap(), Some(old));
+        assert_eq!(db.replace_hash("missing", &old, at).unwrap(), None);
         // Another key's hash is refused and changes nothing.
-        assert!(db.replace_hash("id1", &other).is_err());
+        let later = "2027-02-02T03:04:05Z";
+        assert!(db.replace_hash("id1", &other, later).is_err());
 
         let rows: HashMap<_, _> = db.load_all().unwrap().into_iter().collect();
         assert_eq!(rows.len(), 2);
         assert!(!rows.contains_key(&old));
+        assert_eq!(rows[&other].secret_regenerated_at, None);
+        rec.secret_regenerated_at = Some(at.into());
         assert_eq!(
             serde_json::to_value(&rows[&new]).unwrap(),
             serde_json::to_value(&rec).unwrap()
         );
+    }
+
+    #[test]
+    fn an_edit_cannot_change_the_regeneration_date() {
+        let (_dir, db) = temp_db();
+        let (old, new) = (hash_token("old"), hash_token("new"));
+        db.insert(&record("id1", "a"), &old).unwrap();
+        let at = "2027-01-02T03:04:05Z";
+        db.replace_hash("id1", &new, at).unwrap();
+
+        // Even an edit built from a record that is out of date.
+        for stale in [None, Some("2020-01-01T00:00:00Z".to_string())] {
+            let mut rec = record("id1", "b");
+            rec.secret_regenerated_at = stale;
+            assert_eq!(db.update(&rec).unwrap(), Some(new));
+            let got = db.get("id1").unwrap().unwrap();
+            assert_eq!(got.name, "b");
+            assert_eq!(got.secret_regenerated_at.as_deref(), Some(at));
+        }
     }
 
     #[test]
@@ -1754,7 +1797,7 @@ mod tests {
         let version: i64 = db
             .with_read(|conn| Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?))
             .unwrap();
-        assert_eq!(version, 16);
+        assert_eq!(version, SCHEMA_VERSION);
 
         let catalog = crate::catalog::load_all(&db).unwrap();
         assert_eq!(catalog.backends.len(), 1);
@@ -1763,5 +1806,49 @@ mod tests {
             catalog.backends[0].budget_reset_interval,
             ResetInterval::Monthly
         );
+    }
+    #[test]
+    fn v16_to_v17_migration_adds_the_regeneration_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v16.db");
+        let (parent, child) = (hash_token("parent"), hash_token("child"));
+        {
+            let db = Db::open(&path).unwrap();
+            db.insert(&record("p", "parent"), &parent).unwrap();
+            let mut c = record("c", "child");
+            c.parent_id = Some("p".into());
+            c.credit_limit = Some(2.5);
+            db.insert(&c, &child).unwrap();
+            db.with_write(|conn| {
+                conn.execute("ALTER TABLE tokens DROP COLUMN secret_regenerated_at", [])?;
+                conn.pragma_update(None, "user_version", 16i64)?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let version: i64 = db
+            .with_read(|conn| Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let rows: HashMap<_, _> = db.load_all().unwrap().into_iter().collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.values().all(|r| r.secret_regenerated_at.is_none()));
+        assert_eq!(rows[&child].parent_id.as_deref(), Some("p"));
+        assert_eq!(rows[&child].credit_limit, Some(2.5));
+
+        // The migrated column takes a date, and a later open keeps it.
+        let at = now_rfc3339();
+        let new = hash_token("new");
+        assert_eq!(db.replace_hash("p", &new, &at).unwrap(), Some(parent));
+        drop(db);
+        let rows: HashMap<_, _> = Db::open(&path)
+            .unwrap()
+            .load_all()
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(rows[&new].secret_regenerated_at, Some(at));
     }
 }
