@@ -3,14 +3,15 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderName, StatusCode, header};
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
 
 use crate::error::AppError;
+use crate::key_changes::{self, Regenerated};
 use crate::limits::{ResetInterval, UsageSnapshot};
 use crate::state::AppState;
-use crate::tokens::{KeyRecord, generate_token, hash_token};
+use crate::tokens::{ADMIN_KEY_ID, KeyRecord, generate_token, hash_token};
 
 use super::usage::{Filters, usage_windows};
 
@@ -105,10 +106,11 @@ pub(crate) async fn create_token(
     record.flex_models = req.flex_models;
     record.can_create_children = req.can_create_children;
 
-    let db = state.db.clone();
-    let record_clone = record.clone();
-    blocking(move || db.insert(&record_clone, &hash)).await?;
-    state.token_cache.insert(hash, Arc::new(record.clone()));
+    let record = key_changes::run(&state, move |state| {
+        key_changes::insert(state, hash, &record)?;
+        Ok(record)
+    })
+    .await?;
 
     // The plaintext token is returned exactly once; only its hash is stored.
     let mut body = serde_json::to_value(&record).expect("KeyRecord serializes");
@@ -188,94 +190,114 @@ pub(crate) async fn update_token(
     Path(id): Path<String>,
     Json(req): Json<UpdateTokenRequest>,
 ) -> Result<Json<KeyRecord>, AppError> {
-    let db = state.db.clone();
-    let id_clone = id.clone();
-    let before = blocking(move || db.get(&id_clone))
-        .await?
-        .ok_or(AppError::NotFound)?;
-    let mut record = before.clone();
+    let record = key_changes::run(&state, move |state| {
+        let before = state.db.get(&id)?.ok_or(AppError::NotFound)?;
+        let mut record = before.clone();
 
-    if let Some(name) = &req.name {
-        record.name = validate_name(name)?;
-    }
-    if let Some(disabled) = req.disabled {
-        record.disabled = disabled;
-    }
-    if let Some(limit) = req.credit_limit {
-        validate_credit_limit(limit)?;
-        record.credit_limit = limit;
-    }
-    if let Some(reset) = req.credit_limit_reset {
-        record.credit_limit_reset = reset;
-    }
-    if let Some(limit) = req.token_limit {
-        validate_token_limit(limit)?;
-        record.token_limit = limit;
-    }
-    if let Some(reset) = req.token_limit_reset {
-        record.token_limit_reset = reset;
-    }
-    if let Some(models) = req.allowed_models {
-        if let Some(models) = &models {
-            validate_model_list(&state, models, "allowed_models")?;
+        if let Some(name) = &req.name {
+            record.name = validate_name(name)?;
         }
-        record.allowed_models = models;
-    }
-    if let Some(models) = req.flex_models {
-        if let Some(models) = &models {
-            validate_model_list(&state, models, "flex_models")?;
+        if let Some(disabled) = req.disabled {
+            record.disabled = disabled;
         }
-        record.flex_models = models;
-    }
-    if let Some(can_create) = req.can_create_children {
-        if can_create && record.parent_id.is_some() {
-            return Err(AppError::BadRequest(
-                "child keys cannot create child keys".into(),
-            ));
+        if let Some(limit) = req.credit_limit {
+            validate_credit_limit(limit)?;
+            record.credit_limit = limit;
         }
-        record.can_create_children = can_create;
-    }
+        if let Some(reset) = req.credit_limit_reset {
+            record.credit_limit_reset = reset;
+        }
+        if let Some(limit) = req.token_limit {
+            validate_token_limit(limit)?;
+            record.token_limit = limit;
+        }
+        if let Some(reset) = req.token_limit_reset {
+            record.token_limit_reset = reset;
+        }
+        if let Some(models) = req.allowed_models {
+            if let Some(models) = &models {
+                validate_model_list(state, models, "allowed_models")?;
+            }
+            record.allowed_models = models;
+        }
+        if let Some(models) = req.flex_models {
+            if let Some(models) = &models {
+                validate_model_list(state, models, "flex_models")?;
+            }
+            record.flex_models = models;
+        }
+        if let Some(can_create) = req.can_create_children {
+            if can_create && record.parent_id.is_some() {
+                return Err(AppError::BadRequest(
+                    "child keys cannot create child keys".into(),
+                ));
+            }
+            record.can_create_children = can_create;
+        }
 
-    let limits_changed = record.credit_limit != before.credit_limit
-        || record.credit_limit_reset != before.credit_limit_reset
-        || record.token_limit != before.token_limit
-        || record.token_limit_reset != before.token_limit_reset;
-
-    let db = state.db.clone();
-    let record_clone = record.clone();
-    let hash = blocking(move || db.update(&record_clone))
-        .await?
-        .ok_or(AppError::NotFound)?;
-    state.token_cache.insert(hash, Arc::new(record.clone()));
-
-    if limits_changed {
-        // Interval changes move the window boundary; recompute the sums
-        // from request_logs so enforcement matches the new window.
-        let db = state.db.clone();
-        let tracker = Arc::clone(&state.usage_tracker);
-        let record_clone = record.clone();
-        blocking(move || tracker.warm_key(&db, &record_clone, time::OffsetDateTime::now_utc()))
-            .await?;
-    }
-
+        key_changes::update(state, &before, &record)?;
+        Ok(record)
+    })
+    .await?;
     Ok(Json(record))
+}
+
+/// `POST /admin/tokens/{id}/regenerate`: give any key a new secret.
+pub(crate) async fn regenerate_token(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<RegeneratedResponse, AppError> {
+    let token = generate_token();
+    let hash = hash_token(&token);
+    let done = key_changes::run(&state, move |state| {
+        let target = state.db.get(&id)?.ok_or(AppError::NotFound)?;
+        key_changes::regenerate(state, ADMIN_KEY_ID, target, hash)
+    })
+    .await?;
+    Ok(regenerated_response(&done, &token))
+}
+
+pub(crate) type RegeneratedResponse = ([(HeaderName, &'static str); 1], Json<serde_json::Value>);
+
+/// The one response that carries a regenerated secret, for the admin and the
+/// service routes alike. `no-store`, so that no cache keeps a copy.
+pub(crate) fn regenerated_response(done: &Regenerated, token: &str) -> RegeneratedResponse {
+    let warnings = match done.child_count {
+        0 => json!([]),
+        n => {
+            let message = if n == 1 {
+                "1 child key was not changed and keeps its current secret.".to_string()
+            } else {
+                format!("{n} child keys were not changed and keep their current secrets.")
+            };
+            json!([{
+                "code": "child_keys_unchanged",
+                "child_count": n,
+                "message": message,
+            }])
+        }
+    };
+    let mut body = serde_json::to_value(&done.record).expect("KeyRecord serializes");
+    body["token"] = json!(token);
+    body["warnings"] = warnings;
+    ([(header::CACHE_CONTROL, "no-store")], Json(body))
 }
 
 pub(crate) async fn delete_token(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
-    let db = state.db.clone();
-    let id_clone = id.clone();
-    let removed = blocking(move || db.delete_cascade(&id_clone)).await?;
-
-    if removed.is_empty() {
-        return Err(AppError::NotFound);
-    }
-    for (del_id, hash) in removed {
-        state.token_cache.remove(&hash);
-        state.usage_tracker.remove(&del_id);
-    }
+    key_changes::run(&state, move |state| {
+        let removed = state.db.delete_cascade(&id)?;
+        if removed.is_empty() {
+            return Err(AppError::NotFound);
+        }
+        for (id, hash) in &removed {
+            key_changes::evict(state, id, hash);
+        }
+        Ok(())
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

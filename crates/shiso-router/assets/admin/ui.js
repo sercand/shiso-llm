@@ -65,12 +65,30 @@ export function closeDrawer() {
   }, 160);
 }
 
-export function openModal(html) {
+let modalLocked = false;
+export const isModalLocked = () => modalLocked;
+
+const warnBeforeUnload = e => e.preventDefault();
+
+// A locked modal also keeps the keyboard off the page behind it, so that Tab
+// and Enter cannot reach the drawer that opened it.
+function setModalLocked(locked) {
+  modalLocked = locked;
+  for (const el of document.body.children) {
+    if (el.id !== "modal-root" && el.id !== "toast") el.inert = locked;
+  }
+  if (locked) window.addEventListener("beforeunload", warnBeforeUnload);
+  else window.removeEventListener("beforeunload", warnBeforeUnload);
+}
+
+export function openModal(html, { dismissible = true } = {}) {
   const root = $("#modal-root");
   if (!root) return;
   root.innerHTML = `<div class="modal-backdrop" id="modal-bd">
-    <div class="s-card modal-card">${html}</div>
+    <div class="s-card modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-title">${html}</div>
   </div>`;
+  setModalLocked(!dismissible);
+  if (!dismissible) return;
   $("#modal-bd").addEventListener("click", e => {
     if (e.target.id === "modal-bd") closeModal();
   });
@@ -79,6 +97,53 @@ export function openModal(html) {
 export function closeModal() {
   const root = $("#modal-root");
   if (root) root.innerHTML = "";
+  setModalLocked(false);
+}
+
+let lastSecret = Promise.resolve();
+
+// Shows a secret the router will never show again; resolves once the person
+// clicks Done, the only way out. Two secrets that arrive together are shown
+// one after the other: replacing the first window would lose its secret.
+export function showSecret(desc) {
+  lastSecret = lastSecret.then(() => new Promise(done => presentSecret(desc, done)));
+  return lastSecret;
+}
+
+function presentSecret({ title, name, secret, note = "" }, done) {
+  openModal(`
+    <h3 class="s-h3" id="modal-title">${esc(title)}</h3>
+    <div class="s-small s-muted" style="overflow-wrap:anywhere">${esc(name)}</div>
+    <div class="s-alert s-alert--warn">Copy this key now. It is shown exactly once.</div>
+    <div class="s-row" style="flex-wrap:nowrap">
+      <code id="secret-value" class="s-code" style="flex:1; min-width:0; word-break:break-all; user-select:all; -webkit-user-select:all">${esc(secret)}</code>
+      <button type="button" id="secret-copy" class="s-btn s-btn--sm">Copy</button>
+    </div>
+    <div id="secret-manual" role="alert"></div>
+    ${note ? `<div class="s-hint">${esc(note)}</div>` : ""}
+    <div class="s-row" style="justify-content:flex-end">
+      <button type="button" id="secret-done" class="s-btn s-btn--primary">Done</button>
+    </div>
+  `, { dismissible: false });
+
+  const copy = $("#secret-copy");
+  const manual = $("#secret-manual");
+  copy.addEventListener("click", async () => {
+    try {
+      // Browsers offer no clipboard to a page on plain HTTP, except localhost.
+      if (!navigator.clipboard) throw new Error("no clipboard");
+      await navigator.clipboard.writeText(secret);
+      copy.textContent = "Copied!";
+      manual.innerHTML = "";
+    } catch {
+      copy.textContent = "Copy";
+      manual.innerHTML = `<div class="s-alert s-alert--bad">Not copied: the browser does not allow it here. Select the key above and copy it manually (Ctrl+C or ⌘C) before you click Done.</div>`;
+      getSelection()?.selectAllChildren($("#secret-value"));
+    }
+  });
+  $("#secret-done").addEventListener("click", () => { closeModal(); done(); });
+  // Not Done: an Enter still held from the step before would close the window.
+  copy.focus();
 }
 
 export function formatKeyName(name) {

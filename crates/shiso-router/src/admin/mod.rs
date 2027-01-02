@@ -18,7 +18,9 @@ pub(crate) use backends::{
     list_backends, list_providers, refresh_backend_budget, start_backend_login, update_backend,
 };
 pub(crate) use groups::{create_group, delete_group, get_group, list_groups, replace_group};
-pub(crate) use keys::{create_token, delete_token, get_token, list_tokens, update_token};
+pub(crate) use keys::{
+    create_token, delete_token, get_token, list_tokens, regenerate_token, update_token,
+};
 /// Shared with `active`, which formats the same epoch-millis clock.
 pub(crate) use logs::ms_to_rfc3339;
 pub(crate) use logs::{get_log, list_logs};

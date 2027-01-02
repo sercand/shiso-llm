@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -143,10 +143,15 @@ impl UsageTracker {
     }
 
     fn entry(&self, token_id: &str) -> Arc<KeyUsage> {
-        if let Some(u) = self.map.read().unwrap().get(token_id) {
+        if let Some(u) = self
+            .map
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(token_id)
+        {
             return Arc::clone(u);
         }
-        let mut map = self.map.write().unwrap();
+        let mut map = self.map.write().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(map.entry(token_id.to_string()).or_default())
     }
 
@@ -295,12 +300,12 @@ impl UsageTracker {
             sums_since(db, &record.id, token_start)?
         };
         let entry = self.entry(&record.id);
-        *entry.credit.lock().unwrap() = Window {
+        *entry.credit.lock().unwrap_or_else(PoisonError::into_inner) = Window {
             start_ms: credit_start,
             cost: credit_sums.cost,
             ..Window::default()
         };
-        *entry.tokens.lock().unwrap() = Window {
+        *entry.tokens.lock().unwrap_or_else(PoisonError::into_inner) = Window {
             start_ms: token_start,
             cost: 0.0,
             tokens: token_sums.total_tokens,
@@ -314,12 +319,18 @@ impl UsageTracker {
             } else {
                 children_sums_since(db, &record.id, token_start)?
             };
-            *entry.children_credit.lock().unwrap() = Window {
+            *entry
+                .children_credit
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Window {
                 start_ms: credit_start,
                 cost: child_credit_sums.cost,
                 ..Window::default()
             };
-            *entry.children_tokens.lock().unwrap() = Window {
+            *entry
+                .children_tokens
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Window {
                 start_ms: token_start,
                 cost: 0.0,
                 tokens: child_token_sums.total_tokens,
@@ -343,7 +354,10 @@ impl UsageTracker {
     }
 
     pub fn remove(&self, token_id: &str) {
-        self.map.write().unwrap().remove(token_id);
+        self.map
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(token_id);
     }
 }
 

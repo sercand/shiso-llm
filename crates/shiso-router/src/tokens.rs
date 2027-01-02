@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard};
 
 use anyhow::{Context, Result};
 use rand::RngCore;
@@ -55,8 +55,9 @@ pub fn synthetic_key_name(token_id: &str) -> Option<&'static str> {
 /// (`backends.provider_type`, `backends.provider_config`) and per-target
 /// failover priority (`model_targets.priority`); version 16 added optional
 /// local per-backend USD credit limits (`backends.budget_limit_usd`,
-/// `backends.budget_reset_interval`).
-const SCHEMA_VERSION: i64 = 16;
+/// `backends.budget_reset_interval`); version 17 added
+/// `tokens.secret_regenerated_at`, when a key last got a new secret.
+const SCHEMA_VERSION: i64 = 17;
 
 /// A client API key as stored — everything except the secret, which exists
 /// only as a SHA-256 hash. Records are immutable snapshots: admin updates
@@ -89,6 +90,9 @@ pub struct KeyRecord {
     pub parent_id: Option<String>,
     /// Whether this top-level key may create child keys via `/v1/keys`.
     pub can_create_children: bool,
+    /// When the secret was last replaced, in RFC3339 format; `None` = the
+    /// key still has the secret it was created with.
+    pub secret_regenerated_at: Option<String>,
 }
 
 impl KeyRecord {
@@ -107,6 +111,7 @@ impl KeyRecord {
             flex_models: None,
             parent_id: None,
             can_create_children: false,
+            secret_regenerated_at: None,
         }
     }
 
@@ -190,22 +195,31 @@ impl Db {
         })
     }
 
-    /// Runs a closure with the write connection locked.
+    /// The write connection. A panic elsewhere must not end every later key
+    /// change, so a poisoned lock is recovered: a multi-statement write is a
+    /// transaction, which rolls back as the panic unwinds.
+    fn writer(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Runs a closure with the write connection locked.
     pub fn with_write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         f(&conn)
     }
 
     /// Runs a closure with the read-only connection locked.
     pub fn with_read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let conn = self.read_conn.lock().unwrap();
+        let conn = self
+            .read_conn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         f(&conn)
     }
 
     /// Inserts a new key record and its token hash.
     pub fn insert(&self, record: &KeyRecord, token_hash: &[u8; 32]) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         conn.execute(
             "INSERT INTO tokens (id, name, token_hash, created_at, disabled,
                                  credit_limit, credit_limit_reset,
@@ -233,7 +247,7 @@ impl Db {
 
     /// Lists all stored key records.
     pub fn list(&self) -> Result<Vec<KeyRecord>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         let mut stmt = conn.prepare(&format!(
             "SELECT {RECORD_COLUMNS} FROM tokens ORDER BY created_at, id"
         ))?;
@@ -245,7 +259,7 @@ impl Db {
 
     /// Lists all child keys belonging to `parent_id`.
     pub fn list_children(&self, parent_id: &str) -> Result<Vec<KeyRecord>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         let mut stmt = conn.prepare(&format!(
             "SELECT {RECORD_COLUMNS} FROM tokens WHERE parent_id = ?1 ORDER BY created_at, id"
         ))?;
@@ -259,7 +273,7 @@ impl Db {
     ///
     /// Returns `Ok(None)` if no key with the given id exists.
     pub fn get(&self, id: &str) -> Result<Option<KeyRecord>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         let record = conn
             .query_row(
                 &format!("SELECT {RECORD_COLUMNS} FROM tokens WHERE id = ?1"),
@@ -274,11 +288,13 @@ impl Db {
         Ok(record)
     }
 
-    /// Overwrites the mutable columns of a key.
+    /// Overwrites the mutable columns of a key. The secret's hash and
+    /// `secret_regenerated_at` are not among them: only
+    /// [`Self::replace_hash`] writes those.
     ///
     /// Returns `Ok(None)` if the row did not exist.
     pub fn update(&self, record: &KeyRecord) -> Result<Option<[u8; 32]>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         let hash = lookup_hash(&conn, &record.id)?;
         let Some(hash) = hash else { return Ok(None) };
         conn.execute(
@@ -304,11 +320,34 @@ impl Db {
         Ok(Some(hash))
     }
 
+    /// Gives a key a new token hash and records when, leaving every other
+    /// column (and so its limits, children and logs, which all hang off the
+    /// id) untouched. Call it inside `AppState::with_key_changes` and hand the returned old
+    /// hash to [`TokenCache::replace`] before leaving it.
+    ///
+    /// Returns `Ok(None)` if the key did not exist.
+    pub fn replace_hash(
+        &self,
+        id: &str,
+        new_hash: &[u8; 32],
+        regenerated_at: &str,
+    ) -> Result<Option<[u8; 32]>> {
+        let conn = self.writer();
+        let Some(old_hash) = lookup_hash(&conn, id)? else {
+            return Ok(None);
+        };
+        conn.execute(
+            "UPDATE tokens SET token_hash = ?2, secret_regenerated_at = ?3 WHERE id = ?1",
+            rusqlite::params![id, hex::encode(new_hash), regenerated_at],
+        )?;
+        Ok(Some(old_hash))
+    }
+
     /// Deletes a key by id.
     ///
     /// Returns `Ok(None)` if the key did not exist.
     pub fn delete(&self, id: &str) -> Result<Option<[u8; 32]>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         let hash = lookup_hash(&conn, id)?;
         let Some(hash) = hash else { return Ok(None) };
         conn.execute("DELETE FROM tokens WHERE id = ?1", [id])?;
@@ -319,7 +358,7 @@ impl Db {
     /// returning every deleted `(id, token_hash)` pair so the caller can
     /// evict them all from in-memory caches.
     pub fn delete_cascade(&self, id: &str) -> Result<Vec<(String, [u8; 32])>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         let tx = conn.unchecked_transaction()?;
         let rows = {
             let mut stmt =
@@ -342,7 +381,7 @@ impl Db {
 
     /// Loads all key hashes and records into memory.
     pub fn load_all(&self) -> Result<Vec<([u8; 32], KeyRecord)>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.writer();
         let mut stmt = conn.prepare(&format!("SELECT token_hash, {RECORD_COLUMNS} FROM tokens"))?;
         let rows = stmt
             .query_map([], |row| {
@@ -359,7 +398,7 @@ impl Db {
 
 const RECORD_COLUMNS: &str = "id, name, created_at, disabled, credit_limit, \
      credit_limit_reset, token_limit, token_limit_reset, allowed_models, flex_models, \
-     parent_id, can_create_children";
+     parent_id, can_create_children, secret_regenerated_at";
 
 fn migrate(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -385,7 +424,8 @@ fn migrate(conn: &Connection) -> Result<()> {
             allowed_models      TEXT,
             flex_models         TEXT,
             parent_id           TEXT,
-            can_create_children INTEGER NOT NULL DEFAULT 0
+            can_create_children INTEGER NOT NULL DEFAULT 0,
+            secret_regenerated_at TEXT
         );",
     )?;
 
@@ -423,6 +463,12 @@ fn migrate(conn: &Connection) -> Result<()> {
         (
             "can_create_children",
             "ALTER TABLE tokens ADD COLUMN can_create_children INTEGER NOT NULL DEFAULT 0",
+        ),
+        // Not backfilled from `created_at`: NULL means "never regenerated",
+        // which is true of every key older than the column.
+        (
+            "secret_regenerated_at",
+            "ALTER TABLE tokens ADD COLUMN secret_regenerated_at TEXT",
         ),
     ] {
         if !existing.contains(col) {
@@ -776,6 +822,7 @@ fn record_from_offset_row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::R
         flex_models,
         parent_id: row.get(offset + 10)?,
         can_create_children: row.get(offset + 11)?,
+        secret_regenerated_at: row.get(offset + 12)?,
     })
 }
 
@@ -787,7 +834,9 @@ struct CacheMaps {
 
 /// In-memory map of valid token hashes (and key ids) to their key records;
 /// the hot path never touches SQLite. Loaded fully at startup and kept in
-/// sync by key-management handlers (single process, so cache and DB cannot drift).
+/// sync by key-management handlers, which update the database and this map
+/// under one lock (`AppState::with_key_changes`; single process, so cache and
+/// DB cannot drift).
 #[derive(Default, Debug)]
 pub struct TokenCache {
     maps: RwLock<CacheMaps>,
@@ -810,24 +859,42 @@ impl TokenCache {
 
     /// Lookups a key record by its SHA-256 token hash.
     pub fn get(&self, hash: &[u8; 32]) -> Option<Arc<KeyRecord>> {
-        self.maps.read().unwrap().by_hash.get(hash).cloned()
+        let maps = self.maps.read().unwrap_or_else(PoisonError::into_inner);
+        maps.by_hash.get(hash).cloned()
     }
 
     /// Lookups a key record by its key id.
     pub fn get_by_id(&self, id: &str) -> Option<Arc<KeyRecord>> {
-        self.maps.read().unwrap().by_id.get(id).cloned()
+        let maps = self.maps.read().unwrap_or_else(PoisonError::into_inner);
+        maps.by_id.get(id).cloned()
     }
 
-    /// Inserts or replaces a key record in the cache.
+    fn write(&self) -> RwLockWriteGuard<'_, CacheMaps> {
+        self.maps.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Inserts a key record, or swaps the record of a key whose hash is
+    /// unchanged. A key that gets a new hash goes through [`Self::replace`],
+    /// or its old hash would stay valid.
     pub fn insert(&self, hash: [u8; 32], record: Arc<KeyRecord>) {
-        let mut maps = self.maps.write().unwrap();
+        let mut maps = self.write();
         maps.by_id.insert(record.id.clone(), Arc::clone(&record));
         maps.by_hash.insert(hash, record);
     }
 
+    /// Moves a key from `old_hash` to `new_hash`. Both maps change under one
+    /// write lock, so no reader sees the two hashes valid together, or the
+    /// key missing by id (which would reject its children).
+    pub fn replace(&self, old_hash: &[u8; 32], new_hash: [u8; 32], record: Arc<KeyRecord>) {
+        let mut maps = self.write();
+        maps.by_hash.remove(old_hash);
+        maps.by_id.insert(record.id.clone(), Arc::clone(&record));
+        maps.by_hash.insert(new_hash, record);
+    }
+
     /// Removes a token from the cache.
     pub fn remove(&self, hash: &[u8; 32]) {
-        let mut maps = self.maps.write().unwrap();
+        let mut maps = self.write();
         if let Some(rec) = maps.by_hash.remove(hash) {
             maps.by_id.remove(&rec.id);
         }
@@ -1033,6 +1100,73 @@ mod tests {
         assert!(cache.get(&hash).is_none());
         cache.insert(hash, Arc::new(record("id1", "a")));
         assert!(cache.get(&hash).is_some());
+    }
+
+    #[test]
+    fn replace_hash_changes_only_the_hash_and_its_date() {
+        let (_dir, db) = temp_db();
+        let (old, new, other) = (hash_token("old"), hash_token("new"), hash_token("other"));
+        let mut rec = record("id1", "a");
+        rec.disabled = true;
+        rec.credit_limit = Some(5.0);
+        rec.can_create_children = true;
+        db.insert(&rec, &old).unwrap();
+        db.insert(&record("id2", "b"), &other).unwrap();
+
+        let at = "2027-01-02T03:04:05Z";
+        assert_eq!(db.replace_hash("id1", &new, at).unwrap(), Some(old));
+        assert_eq!(db.replace_hash("missing", &old, at).unwrap(), None);
+        // Another key's hash is refused and changes nothing.
+        let later = "2027-02-02T03:04:05Z";
+        assert!(db.replace_hash("id1", &other, later).is_err());
+
+        let rows: HashMap<_, _> = db.load_all().unwrap().into_iter().collect();
+        assert_eq!(rows.len(), 2);
+        assert!(!rows.contains_key(&old));
+        assert_eq!(rows[&other].secret_regenerated_at, None);
+        rec.secret_regenerated_at = Some(at.into());
+        assert_eq!(
+            serde_json::to_value(&rows[&new]).unwrap(),
+            serde_json::to_value(&rec).unwrap()
+        );
+    }
+
+    #[test]
+    fn an_edit_cannot_change_the_regeneration_date() {
+        let (_dir, db) = temp_db();
+        let (old, new) = (hash_token("old"), hash_token("new"));
+        db.insert(&record("id1", "a"), &old).unwrap();
+        let at = "2027-01-02T03:04:05Z";
+        db.replace_hash("id1", &new, at).unwrap();
+
+        // Even an edit built from a record that is out of date.
+        for stale in [None, Some("2020-01-01T00:00:00Z".to_string())] {
+            let mut rec = record("id1", "b");
+            rec.secret_regenerated_at = stale;
+            assert_eq!(db.update(&rec).unwrap(), Some(new));
+            let got = db.get("id1").unwrap().unwrap();
+            assert_eq!(got.name, "b");
+            assert_eq!(got.secret_regenerated_at.as_deref(), Some(at));
+        }
+    }
+
+    #[test]
+    fn cache_replace_moves_the_hash_and_keeps_id_and_children() {
+        let (old, new, child) = (hash_token("old"), hash_token("new"), hash_token("child"));
+        let mut c = record("c1", "child");
+        c.parent_id = Some("p1".into());
+        let cache = TokenCache::new(vec![(old, record("p1", "before")), (child, c)]);
+
+        cache.replace(&old, new, Arc::new(record("p1", "after")));
+
+        assert!(cache.get(&old).is_none());
+        assert_eq!(cache.get(&new).unwrap().name, "after");
+        assert_eq!(cache.get_by_id("p1").unwrap().name, "after");
+        let c = cache.get(&child).unwrap();
+        assert_eq!(c.parent_id.as_deref(), Some("p1"));
+
+        cache.remove(&new);
+        assert!(cache.get_by_id("p1").is_none());
     }
 
     /// A v6 database predates `request_logs.service_tier`; the column has
@@ -1663,7 +1797,7 @@ mod tests {
         let version: i64 = db
             .with_read(|conn| Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?))
             .unwrap();
-        assert_eq!(version, 16);
+        assert_eq!(version, SCHEMA_VERSION);
 
         let catalog = crate::catalog::load_all(&db).unwrap();
         assert_eq!(catalog.backends.len(), 1);
@@ -1672,5 +1806,49 @@ mod tests {
             catalog.backends[0].budget_reset_interval,
             ResetInterval::Monthly
         );
+    }
+    #[test]
+    fn v16_to_v17_migration_adds_the_regeneration_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v16.db");
+        let (parent, child) = (hash_token("parent"), hash_token("child"));
+        {
+            let db = Db::open(&path).unwrap();
+            db.insert(&record("p", "parent"), &parent).unwrap();
+            let mut c = record("c", "child");
+            c.parent_id = Some("p".into());
+            c.credit_limit = Some(2.5);
+            db.insert(&c, &child).unwrap();
+            db.with_write(|conn| {
+                conn.execute("ALTER TABLE tokens DROP COLUMN secret_regenerated_at", [])?;
+                conn.pragma_update(None, "user_version", 16i64)?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let version: i64 = db
+            .with_read(|conn| Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let rows: HashMap<_, _> = db.load_all().unwrap().into_iter().collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.values().all(|r| r.secret_regenerated_at.is_none()));
+        assert_eq!(rows[&child].parent_id.as_deref(), Some("p"));
+        assert_eq!(rows[&child].credit_limit, Some(2.5));
+
+        // The migrated column takes a date, and a later open keeps it.
+        let at = now_rfc3339();
+        let new = hash_token("new");
+        assert_eq!(db.replace_hash("p", &new, &at).unwrap(), Some(parent));
+        drop(db);
+        let rows: HashMap<_, _> = Db::open(&path)
+            .unwrap()
+            .load_all()
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(rows[&new].secret_regenerated_at, Some(at));
     }
 }

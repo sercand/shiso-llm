@@ -32,6 +32,8 @@ pub(crate) mod error;
 pub(crate) mod fal;
 /// The pictures, mask and markup of an image request, for converting targets.
 pub(crate) mod image_inputs;
+/// Serialized API-key changes, shared by the admin and client routes.
+pub(crate) mod key_changes;
 /// Rate and usage limits.
 pub(crate) mod limits;
 /// Request logging and analytics sink.
@@ -117,6 +119,15 @@ pub fn build_router(state: AppState) -> Router {
             get(client_keys::get_child_key)
                 .patch(client_keys::update_child_key)
                 .delete(client_keys::delete_child_key),
+        )
+        // `self` cannot shadow a key: ids are UUIDs.
+        .route(
+            "/v1/keys/self/regenerate",
+            post(client_keys::regenerate_self),
+        )
+        .route(
+            "/v1/keys/{id}/regenerate",
+            post(client_keys::regenerate_child_key),
         )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
@@ -258,6 +269,10 @@ fn admin_routes(state: AppState) -> Router<AppState> {
             get(admin::get_token)
                 .patch(admin::update_token)
                 .delete(admin::delete_token),
+        )
+        .route(
+            "/admin/tokens/{id}/regenerate",
+            post(admin::regenerate_token),
         )
         .route(
             "/admin/models",

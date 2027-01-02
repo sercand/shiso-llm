@@ -9245,3 +9245,568 @@ async fn opencode_go_fails_over_without_subscription() {
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["id"], "other");
 }
+
+// ---- key changes while a request is under way ---------------------------
+
+/// Regenerates a key as the administrator and returns its new secret.
+async fn replace_secret(router: &TestRouter, id: &str) -> String {
+    let path = format!("/admin/tokens/{id}/regenerate");
+    let (status, body) = router.admin(reqwest::Method::POST, &path, None).await;
+    assert_eq!(status, 200, "{body}");
+    body["token"].as_str().unwrap().to_string()
+}
+
+/// Sends a request's head, and returns once the server asks for the body:
+/// by then the caller has been authenticated and its handler is waiting.
+async fn send_head(
+    router: &TestRouter,
+    token: &str,
+    request_line: &str,
+    body: &str,
+) -> tokio::net::TcpStream {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(router.addr).await.unwrap();
+    let head = format!(
+        "{request_line} HTTP/1.1\r\nhost: router\r\nauthorization: Bearer {token}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\
+         expect: 100-continue\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let want = b"HTTP/1.1 100 Continue\r\n\r\n";
+    let mut got = vec![0; want.len()];
+    stream.read_exact(&mut got).await.unwrap();
+    assert_eq!(got, want, "{}", String::from_utf8_lossy(&got));
+    stream
+}
+
+#[tokio::test]
+async fn a_service_request_under_way_is_refused_once_its_key_changes() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for (change, want) in [("replace", "401"), ("delete", "401"), ("disable", "403")] {
+        for edit in [false, true] {
+            let router = TestRouter::start("").await;
+            let (token, id) = router.create_token().await;
+            let admin = router.url(&format!("/admin/tokens/{id}"));
+            let allow = serde_json::json!({"can_create_children": true});
+            let resp = router.client.patch(&admin).bearer_auth(&router.admin_token);
+            assert_eq!(resp.json(&allow).send().await.unwrap().status(), 200);
+            let child = post_json(&router, &token, "/v1/keys", r#"{"name":"child"}"#).await;
+            assert_eq!(child.status(), 201);
+            let child: serde_json::Value = child.json().await.unwrap();
+            let child_id = child["id"].as_str().unwrap();
+
+            let line = if edit {
+                format!("PATCH /v1/keys/{child_id}")
+            } else {
+                "POST /v1/keys".to_string()
+            };
+            let body = r#"{"name":"late"}"#;
+            let mut stream = send_head(&router, &token, &line, body).await;
+
+            let http = &router.client;
+            match change {
+                "replace" => drop(replace_secret(&router, &id).await),
+                "delete" => {
+                    let resp = http.delete(&admin).bearer_auth(&router.admin_token);
+                    assert_eq!(resp.send().await.unwrap().status(), 204);
+                }
+                _ => {
+                    let resp = http.patch(&admin).bearer_auth(&router.admin_token);
+                    let off = serde_json::json!({"disabled": true});
+                    assert_eq!(resp.json(&off).send().await.unwrap().status(), 200);
+                }
+            }
+
+            stream.write_all(body.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).await.unwrap();
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {want} ")),
+                "{change}, edit={edit}: {answer}"
+            );
+            assert!(!answer.contains("sk-"), "no secret is handed out");
+            let keys = router.state.db.list().unwrap();
+            assert!(keys.iter().all(|k| k.name != "late"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_running_model_request_outlives_its_secret() {
+    for delete in [false, true] {
+        let mock = slow_backend(500).await;
+        let config = backend_toml("b1", &mock.uri(), "k")
+            + "[[models]]\nname = \"gpt-test\"\n[[models.targets]]\nbackend = \"b1\"\n";
+        let router = TestRouter::start(&config).await;
+        let (token, id) = router.create_token().await;
+
+        let running = post_json(&router, &token, "/v1/chat/completions", CHAT_BODY);
+        let change = async {
+            // The provider has the request, so the router accepted it.
+            while mock.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let new = if delete {
+                let url = router.url(&format!("/admin/tokens/{id}"));
+                let resp = router.client.delete(url).bearer_auth(&router.admin_token);
+                assert_eq!(resp.send().await.unwrap().status(), 204);
+                None
+            } else {
+                Some(replace_secret(&router, &id).await)
+            };
+            let old = post_json(&router, &token, "/v1/chat/completions", CHAT_BODY).await;
+            assert_eq!(old.status(), 401);
+            new
+        };
+        let (resp, new) = tokio::join!(running, change);
+        assert_eq!(resp.status(), 200);
+        resp.bytes().await.unwrap();
+
+        let mut expected = 1;
+        if let Some(new) = new {
+            let resp = post_json(&router, &new, "/v1/chat/completions", CHAT_BODY).await;
+            assert_eq!(resp.status(), 200);
+            resp.bytes().await.unwrap();
+            expected = 2;
+        }
+        let logs = router.wait_for_logs(expected).await;
+        assert_eq!(logs.len(), expected);
+        for row in &logs {
+            assert_eq!(row["token_id"], id.as_str());
+            assert_eq!(row["status"], 200);
+            assert_eq!(row["total_tokens"], 2);
+        }
+    }
+}
+
+// ---- key regeneration ----------------------------------------------------
+
+/// Sends a body-less request with `token` and returns its status and body.
+async fn call(
+    router: &TestRouter,
+    method: reqwest::Method,
+    path: &str,
+    token: &str,
+) -> (u16, serde_json::Value) {
+    let req = router.client.request(method, router.url(path));
+    let resp = req.bearer_auth(token).send().await.unwrap();
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap();
+    (status, serde_json::from_str(&text).unwrap_or_default())
+}
+
+async fn regenerate(router: &TestRouter, path: &str, token: &str) -> (u16, serde_json::Value) {
+    call(router, reqwest::Method::POST, path, token).await
+}
+
+/// Status an authenticated request gets, with the secret in each of the two
+/// headers a client may use.
+async fn accepts(router: &TestRouter, token: &str) -> u16 {
+    let bearer = call(router, reqwest::Method::GET, "/v1/models", token)
+        .await
+        .0;
+    let req = router.client.get(router.url("/v1/models"));
+    let resp = req.header("x-api-key", token).send().await.unwrap();
+    assert_eq!(resp.status().as_u16(), bearer, "both headers agree");
+    bearer
+}
+
+/// Creates a key as the administrator; returns its secret and id.
+async fn admin_key(router: &TestRouter, body: serde_json::Value) -> (String, String) {
+    let method = reqwest::Method::POST;
+    let (status, key) = router.admin(method, "/admin/tokens", Some(body)).await;
+    assert_eq!(status, 201, "{key}");
+    secret_and_id(&key)
+}
+
+/// Creates a child key of `parent`; returns its secret and id.
+async fn child_key(router: &TestRouter, parent: &str) -> (String, String) {
+    let resp = post_json(router, parent, "/v1/keys", r#"{"name":"child"}"#).await;
+    assert_eq!(resp.status(), 201);
+    secret_and_id(&resp.json().await.unwrap())
+}
+
+fn secret_and_id(key: &serde_json::Value) -> (String, String) {
+    let text = |field: &str| key[field].as_str().unwrap().to_string();
+    (text("token"), text("id"))
+}
+
+async fn patch_key(router: &TestRouter, id: &str, patch: serde_json::Value) {
+    let path = format!("/admin/tokens/{id}");
+    let method = reqwest::Method::PATCH;
+    let (status, body) = router.admin(method, &path, Some(patch)).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+fn service(name: &str) -> serde_json::Value {
+    serde_json::json!({"name": name, "can_create_children": true})
+}
+
+#[tokio::test]
+async fn regeneration_permissions() {
+    let router = TestRouter::start("").await;
+    let r = &router;
+    let (owner, owner_id) = admin_key(r, service("owner")).await;
+    let (child, child_id) = child_key(r, &owner).await;
+    let (sibling, sibling_id) = child_key(r, &owner).await;
+    let (other, other_id) = admin_key(r, service("other")).await;
+    let (foreign, foreign_id) = child_key(r, &other).await;
+    let (plain, plain_id) = admin_key(r, serde_json::json!({"name": "plain"})).await;
+    let all = [&owner, &child, &sibling, &other, &foreign, &plain];
+
+    let of = |id: &str| format!("/v1/keys/{id}/regenerate");
+    let admin_of = |id: &str| format!("/admin/tokens/{id}/regenerate");
+    let own = "/v1/keys/self/regenerate".to_string();
+    let admin = r.admin_token.clone();
+
+    let refused = [
+        // A service reaches itself through `self` and its own children only.
+        (&owner, of(&owner_id), 404),
+        (&owner, of(&other_id), 404),
+        (&owner, of(&foreign_id), 404),
+        (&owner, of("unknown"), 404),
+        // A child key regenerates nothing, not even itself.
+        (&child, own.clone(), 403),
+        (&child, of(&child_id), 403),
+        (&child, of(&sibling_id), 403),
+        (&child, of(&owner_id), 403),
+        // Without the permission, a caller does not learn what exists.
+        (&plain, own.clone(), 403),
+        (&plain, of(&plain_id), 403),
+        (&plain, of(&owner_id), 403),
+        (&plain, of("unknown"), 403),
+        // Each surface takes its own credential.
+        (&admin, own.clone(), 401),
+        (&admin, of(&child_id), 401),
+        (&owner, admin_of(&owner_id), 401),
+        (&owner, admin_of(&child_id), 401),
+        (&admin, admin_of("unknown"), 404),
+    ];
+    for (caller, path, want) in &refused {
+        let (status, body) = regenerate(r, path, caller).await;
+        assert_eq!(status, *want, "{path}: {body}");
+        assert!(body["token"].is_null());
+    }
+    for token in all {
+        assert_eq!(accepts(r, token).await, 200, "a refusal changes no key");
+    }
+
+    // Permission withdrawn: the service and its children keep their secrets
+    // and only the administrator can replace them.
+    patch_key(
+        r,
+        &owner_id,
+        serde_json::json!({"can_create_children": false}),
+    )
+    .await;
+    for path in [own.clone(), of(&child_id), of("unknown")] {
+        assert_eq!(regenerate(r, &path, &owner).await.0, 403, "{path}");
+    }
+    assert_eq!(accepts(r, &owner).await, 200);
+    assert_eq!(accepts(r, &child).await, 200);
+    let child_2 = replace_secret(r, &child_id).await;
+    let owner_2 = replace_secret(r, &owner_id).await;
+    for (old, new) in [(&child, &child_2), (&owner, &owner_2)] {
+        assert_eq!(accepts(r, old).await, 401);
+        assert_eq!(accepts(r, new).await, 200);
+    }
+
+    // Disabled caller, and child of a disabled parent: 403. Replaced: 401.
+    let off = serde_json::json!({"can_create_children": true, "disabled": true});
+    patch_key(r, &owner_id, off).await;
+    for (caller, want) in [(&owner_2, 403), (&child_2, 403), (&owner, 401)] {
+        for path in [own.clone(), of(&child_id)] {
+            assert_eq!(regenerate(r, &path, caller).await.0, want, "{path}");
+        }
+    }
+
+    // The administrator may regenerate a disabled key; it stays disabled.
+    let owner_3 = replace_secret(r, &owner_id).await;
+    assert_eq!(accepts(r, &owner_3).await, 403);
+    assert_eq!(accepts(r, &owner_2).await, 401);
+    patch_key(r, &owner_id, serde_json::json!({"disabled": false})).await;
+    assert_eq!(accepts(r, &owner_3).await, 200);
+
+    // So may a service, for its disabled child.
+    patch_key(r, &child_id, serde_json::json!({"disabled": true})).await;
+    let (status, body) = regenerate(r, &of(&child_id), &owner_3).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["disabled"], true);
+    let child_3 = body["token"].as_str().unwrap();
+    assert_eq!(accepts(r, child_3).await, 403);
+    assert_eq!(accepts(r, &child_2).await, 401);
+
+    // A deleted caller is unknown.
+    let path = format!("/admin/tokens/{other_id}");
+    let (status, _) = r.admin(reqwest::Method::DELETE, &path, None).await;
+    assert_eq!(status, 204);
+    assert_eq!(regenerate(r, &own, &other).await.0, 401);
+}
+
+#[tokio::test]
+async fn a_regenerated_secret_is_shown_once() {
+    let router = TestRouter::start("").await;
+    let r = &router;
+    let limits = serde_json::json!({
+        "name": "owner", "can_create_children": true, "credit_limit": 5.0,
+        "credit_limit_reset": "monthly", "token_limit": 100, "token_limit_reset": "daily",
+    });
+    let (mut owner, owner_id) = admin_key(r, limits).await;
+    let (mut child, child_id) = child_key(r, &owner).await;
+    let admin = r.admin_token.clone();
+    let mut secrets = vec![owner.clone(), child.clone()];
+    let mut last_date = String::new();
+
+    // (route, the child rather than the owner, children the owner has)
+    let steps = [
+        ("self", false, 1),
+        ("admin-owner", false, 2),
+        ("child", true, 0),
+        ("admin-child", true, 0),
+    ];
+    for (route, is_child, children) in steps {
+        if route == "admin-owner" {
+            child_key(r, &owner).await;
+        }
+        let id = if is_child { &child_id } else { &owner_id };
+        let detail = format!("/admin/tokens/{id}");
+        let get = reqwest::Method::GET;
+        let before = r.admin(get.clone(), &detail, None).await.1;
+        let (path, caller) = match route {
+            "self" => ("/v1/keys/self/regenerate".to_string(), &owner),
+            "child" => (format!("/v1/keys/{id}/regenerate"), &owner),
+            _ => (format!("{detail}/regenerate"), &admin),
+        };
+        let req = r.client.post(r.url(&path)).bearer_auth(caller);
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), 200, "{route}");
+        assert_eq!(resp.headers()["cache-control"], "no-store", "{route}");
+        let body: serde_json::Value = resp.json().await.unwrap();
+
+        // Exactly the record as it was, but for the date.
+        let after = r.admin(get, &detail, None).await.1;
+        for (field, value) in body.as_object().unwrap() {
+            match field.as_str() {
+                "token" | "warnings" => assert!(after[field].is_null(), "{field}"),
+                "secret_regenerated_at" => {
+                    let date = value.as_str().unwrap().to_string();
+                    assert!(date.ends_with('Z'), "{date}");
+                    assert!(date > last_date, "{date} after {last_date}");
+                    assert_ne!(before[field], *value);
+                    assert_eq!(after[field], *value);
+                    last_date = date;
+                }
+                _ => {
+                    assert_eq!(before[field], *value, "{field}");
+                    assert_eq!(after[field], *value, "{field}");
+                }
+            }
+        }
+
+        let message = match children {
+            0 => None,
+            1 => Some("1 child key was not changed and keeps its current secret."),
+            _ => Some("2 child keys were not changed and keep their current secrets."),
+        };
+        let warnings = message.map_or_else(
+            || serde_json::json!([]),
+            |message| {
+                serde_json::json!([{
+                    "code": "child_keys_unchanged",
+                    "child_count": children,
+                    "message": message,
+                }])
+            },
+        );
+        assert_eq!(body["warnings"], warnings, "{route}");
+
+        let new = body["token"].as_str().unwrap().to_string();
+        let old = std::mem::replace(if is_child { &mut child } else { &mut owner }, new.clone());
+        assert_eq!(accepts(r, &old).await, 401, "{route}");
+        assert_eq!(accepts(r, &new).await, 200, "{route}");
+        assert_eq!(accepts(r, &child).await, 200, "children keep working");
+        secrets.push(new);
+    }
+
+    // No other response carries a secret or a hash.
+    let child_path = format!("/v1/keys/{child_id}");
+    let admin_path = format!("/admin/tokens/{owner_id}");
+    for (method, path, token) in [
+        ("GET", "/v1/keys", &owner),
+        ("GET", child_path.as_str(), &owner),
+        ("PATCH", child_path.as_str(), &owner),
+        ("GET", "/admin/tokens", &admin),
+        ("GET", admin_path.as_str(), &admin),
+        ("PATCH", admin_path.as_str(), &admin),
+    ] {
+        let req = r.client.request(method.parse().unwrap(), r.url(path));
+        let req = req.bearer_auth(token);
+        let req = if method == "PATCH" {
+            req.json(&serde_json::json!({"name": "renamed"}))
+        } else {
+            req
+        };
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), 200, "{method} {path}");
+        let text = resp.text().await.unwrap();
+        assert!(text.contains("\"secret_regenerated_at\":\"20"), "{text}");
+        assert!(!text.contains("\"token\""), "{method} {path}");
+        for secret in &secrets {
+            assert!(!text.contains(secret.as_str()), "{method} {path}");
+            let hash = hex::encode(shiso_router::tokens::hash_token(secret));
+            assert!(!text.contains(&hash), "{method} {path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn simultaneous_regenerations_leave_one_secret() {
+    let router = TestRouter::start("").await;
+    let r = &router;
+    let own = "/v1/keys/self/regenerate";
+    let (mut owner, owner_id) = admin_key(r, service("owner")).await;
+    for round in 0..25 {
+        let (a, b) = tokio::join!(regenerate(r, own, &owner), regenerate(r, own, &owner));
+        let mut statuses = [a.0, b.0];
+        statuses.sort_unstable();
+        assert_eq!(statuses, [200, 401], "round {round}");
+        let won = if a.0 == 200 { a.1 } else { b.1 };
+        assert_eq!(accepts(r, &owner).await, 401);
+        owner = won["token"].as_str().unwrap().to_string();
+        assert_eq!(accepts(r, &owner).await, 200);
+    }
+
+    for round in 0..25 {
+        let (a, b) = tokio::join!(replace_secret(r, &owner_id), replace_secret(r, &owner_id));
+        let mut statuses = [accepts(r, &a).await, accepts(r, &b).await];
+        statuses.sort_unstable();
+        assert_eq!(statuses, [200, 401], "round {round}");
+        assert_eq!(accepts(r, &owner).await, 401);
+        owner = if accepts(r, &a).await == 200 { a } else { b };
+    }
+
+    // An overlapping edit, either way round, undoes neither change.
+    for round in 0..25 {
+        let name = format!("round-{round}");
+        let patch = serde_json::json!({"name": name});
+        let (new, ()) = tokio::join!(replace_secret(r, &owner_id), patch_key(r, &owner_id, patch));
+        assert_eq!(accepts(r, &owner).await, 401);
+        assert_eq!(accepts(r, &new).await, 200);
+        let record = r.state.token_cache.get_by_id(&owner_id).unwrap();
+        assert_eq!(record.name, name);
+        let stored = r.state.db.get(&owner_id).unwrap().unwrap();
+        assert_eq!(record.secret_regenerated_at, stored.secret_regenerated_at);
+        owner = new;
+    }
+}
+
+#[tokio::test]
+async fn regeneration_survives_a_restart() {
+    let router = TestRouter::start("").await;
+    let r = &router;
+    let (first, owner_id) = admin_key(r, service("owner")).await;
+    let (child, child_id) = child_key(r, &first).await;
+    let second = replace_secret(r, &owner_id).await;
+    let (status, body) = regenerate(r, "/v1/keys/self/regenerate", &second).await;
+    assert_eq!(status, 200);
+    let latest = body["token"].as_str().unwrap();
+
+    // What a new process loads from the same file.
+    let entries = Db::open(&r.sqlite_path).unwrap().load_all().unwrap();
+    assert_eq!(entries.len(), 2);
+    let cache = shiso_router::tokens::TokenCache::new(entries);
+    let get = |token: &str| cache.get(&shiso_router::tokens::hash_token(token));
+    assert!(get(&first).is_none());
+    assert!(get(&second).is_none());
+    let owner = get(latest).unwrap();
+    assert_eq!(owner.id, owner_id);
+    let date = body["secret_regenerated_at"].as_str();
+    assert_eq!(owner.secret_regenerated_at.as_deref(), date);
+    let child = get(&child).unwrap();
+    assert_eq!(child.id, child_id);
+    assert_eq!(child.parent_id.as_ref(), Some(&owner_id));
+    assert_eq!(child.secret_regenerated_at, None);
+}
+
+#[tokio::test]
+async fn a_spent_budget_and_its_history_outlive_the_secret() {
+    let mock = slow_backend(0).await;
+    let config = backend_toml("b1", &mock.uri(), "k")
+        + "[[models]]\nname = \"gpt-test\"\n[[models.targets]]\nbackend = \"b1\"\n";
+    let router = TestRouter::start(&config).await;
+    let r = &router;
+    // Two tokens a request: one by the owner and one by its child spend it.
+    let limited = serde_json::json!({
+        "name": "owner", "can_create_children": true, "token_limit": 4,
+    });
+    let (owner, owner_id) = admin_key(r, limited).await;
+    let (child, _) = child_key(r, &owner).await;
+    for (n, token) in [(1, &owner), (2, &child)] {
+        let resp = post_json(r, token, "/v1/chat/completions", CHAT_BODY).await;
+        assert_eq!(resp.status(), 200);
+        resp.bytes().await.unwrap();
+        r.wait_for_logs(n).await;
+    }
+    let chat = async |token: &str| {
+        let resp = post_json(r, token, "/v1/chat/completions", CHAT_BODY).await;
+        resp.status().as_u16()
+    };
+    assert_eq!(chat(&owner).await, 429);
+    let logs = r.wait_for_logs(3).await;
+    let detail = format!("/admin/tokens/{owner_id}");
+    let get = reqwest::Method::GET;
+    let before = r.admin(get.clone(), &detail, None).await.1;
+    let usage = "/v1/keys/usage?group_by=token";
+    let (_, totals) = call(r, get.clone(), usage, &owner).await;
+
+    // Key routes check no budget, so a spent key can still be replaced.
+    let (status, body) = regenerate(r, "/v1/keys/self/regenerate", &owner).await;
+    assert_eq!(status, 200, "{body}");
+    let new = body["token"].as_str().unwrap();
+
+    assert_eq!(r.read_logs(), logs, "no row is changed or added");
+    let after = r.admin(get.clone(), &detail, None).await.1;
+    for field in ["usage", "children_usage", "children", "token_limit"] {
+        assert!(!before[field].is_null(), "{field}");
+        assert_eq!(after[field], before[field], "{field}");
+    }
+    assert_eq!(call(r, get, usage, new).await.1, totals);
+    assert_eq!(chat(&owner).await, 401);
+    assert_eq!(chat(new).await, 429, "the budget is still spent");
+    assert_eq!(chat(&child).await, 429, "and still shared with the child");
+}
+
+#[tokio::test]
+async fn regeneration_with_a_separate_admin_listener() {
+    let (router, admin_addr) = TestRouter::start_with_admin_listener("").await;
+    let r = &router;
+    let admin = |path: &str| {
+        let req = r.client.post(format!("http://{admin_addr}{path}"));
+        req.bearer_auth(&r.admin_token)
+    };
+    let resp = admin("/admin/tokens").json(&service("owner")).send();
+    let (owner, id) = secret_and_id(&resp.await.unwrap().json().await.unwrap());
+    let admin_path = format!("/admin/tokens/{id}/regenerate");
+    let own = "/v1/keys/self/regenerate";
+
+    // Each route exists on its own listener only.
+    assert_eq!(regenerate(r, &admin_path, &r.admin_token).await.0, 404);
+    let req = r.client.post(format!("http://{admin_addr}{own}"));
+    let resp = req.bearer_auth(&owner).send().await.unwrap();
+    assert_eq!(resp.status(), 404);
+    let req = r.client.post(format!("http://{admin_addr}{admin_path}"));
+    let resp = req.bearer_auth(&owner).send().await.unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(accepts(r, &owner).await, 200);
+
+    // A change on either one holds on the main listener at once.
+    let resp = admin(&admin_path).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let (second, _) = secret_and_id(&resp.json().await.unwrap());
+    assert_eq!(accepts(r, &owner).await, 401);
+    let (status, body) = regenerate(r, own, &second).await;
+    assert_eq!(status, 200);
+    assert_eq!(accepts(r, &second).await, 401);
+    assert_eq!(accepts(r, body["token"].as_str().unwrap()).await, 200);
+}
